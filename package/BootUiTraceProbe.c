@@ -29,6 +29,8 @@
 #include "BootUiTraceCore.h"
 extern void proc_name(int pid, char *buf, int size);   // bsd/sys/proc.h; the header itself clashes with the Mach types used here
 #include "BootUiTraceDetails.h"
+// Diagnostics, off the hot paths: size over speed (the iOS 27 kernel's code has no room left; 2026-12-19 upstream sync).
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
 static struct bt_entry samples[BT_MAX_THREADS];
 // Hot threads: the context-switch rate of each sampled thread between two snapshots, so a thread that is woken hundreds of times a second
 // shows even though every single stack sample finds it idle in mach_msg.
@@ -497,3 +499,4 @@ out:;
  for(unsigned i=0;i<n;++i)memcpy(rows[i],kt_rows[i],120);
  return n;
 }
+#pragma clang attribute pop

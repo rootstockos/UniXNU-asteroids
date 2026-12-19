@@ -1,7 +1,7 @@
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -99,6 +99,14 @@
+@@ -99,6 +99,20 @@
  #else
  extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
  #endif
@@ -13,10 +13,16 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 + * fires and resumes through arm_init_cpu's wake path, as the virtual platform's test_sleep_in_vm does.
 + */
 +void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
++/*
++ * ArmCpu's PSCI idle hooks (boot-arg armcpu-psci-idle, upstream ArmCpu 3e0b065). Defined so ArmCpu links; this kernel never calls
++ * them, and ArmCpu installs them only with that boot-arg, which the board does not set.
++ */
++boolean_t (*arm64_platform_idle_enter_hook)(cpu_id_t cpu_id, boolean_t no_local_timer, boolean_t (*migrate_local_timers)(void)) = NULL;
++void (*arm64_platform_idle_resume_hook)(cpu_id_t cpu_id) = NULL;
  extern void arm64_force_wfi_clock_gate(void);
  #if defined(APPLETYPHOON)
  // <rdar://problem/15827409>
-@@ -1141,6 +1149,10 @@
+@@ -1141,6 +1155,10 @@
  #if CONFIG_CPU_COUNTERS
  		mt_sleep();
  #endif /* CONFIG_CPU_COUNTERS */
@@ -27,7 +33,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  		/* ARM64-specific preparation */
  #if APPLEVIRTUALPLATFORM
  		extern bool test_sleep_in_vm;
-@@ -1183,6 +1195,9 @@
+@@ -1183,6 +1201,9 @@
  			*(volatile uint32_t *)(cpu_data_ptr->coresight_base[CORESIGHT_ED] + ARM_DEBUG_OFFSET_DBGPRCR) = 0;
  		}
  

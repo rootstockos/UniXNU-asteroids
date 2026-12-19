@@ -175,6 +175,8 @@ extern volatile uint32_t native_mic_port[8] __attribute__((weak_import));
 extern volatile uint32_t native_mic_codec[4] __attribute__((weak_import));
 extern volatile uint32_t native_mic_page[4] __attribute__((weak_import));
 #include "ShengAudioAbi.h"
+// Diagnostics, off the hot paths: size over speed (the iOS 27 kernel's code has no room left; 2026-12-19 upstream sync).
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
 extern const ShengAudioDiag *sheng_audio_diag(void) __attribute__((weak_import));
 extern volatile uint64_t native_audio_pa __attribute__((weak_import));
 extern char native_adsp_text[96] __attribute__((weak_import));
@@ -2267,3 +2269,4 @@ void boot_log_tick(unsigned now) {
   thread_t thread;
   if (kernel_thread_start_priority(writer, 0, BASEPRI_KERNEL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
+#pragma clang attribute pop

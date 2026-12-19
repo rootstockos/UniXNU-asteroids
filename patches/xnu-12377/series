@@ -36,7 +36,10 @@ zzzzzzzzze-board-bluetooth-runtime-mount.patch
 zzzzzzzzzf-board-platform-sleep-hook.patch
 # Kernel events of the IEEE 802.11 class may take one mbuf cluster: the iOS 27 wifid waits for the 540-byte association
 # result (event 9) before it handles the link, and kev_post_msg refused it (EMSGSIZE), which delayed DHCP by about 70 s.
-zzzzzzzzzg-board-wifi-large-kernel-events.patch
+# zzzzzzzzzg-board-wifi-large-kernel-events.patch: upstream native-wifi-association-event.patch (2026-12-18) lets every kernel event use a cluster
 # LaunchServices' database is kept once a full rebuild was seen (ls-store-ok), and lsd's first boot work is skipped then (its
 # container cleanup removes the /Applications union and the OS cryptex path); otherwise it is dropped as before.
 zzzzzzzzzh-board-ls-store-keep.patch
+# UniXNU's native-4k-bootstrap-capacity now reserves 34 bootstrap table pages (>7 GiB windows); this board's 4.75 GiB window needs 16,
+# and the 72 KiB more does not fit the iOS 27 kernel's __DATA_CONST.
+zzzzzzzzzi-board-bootstrap-tables-16.patch

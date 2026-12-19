@@ -379,6 +379,36 @@ extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
+// Weak imports of the 2026-12 core drivers (GopFramebuffer, ArmCpu, AppleKeyStoreState, RamBlock) that only Sheng boards define. An
+// undefined weak symbol does not link on arm64e, so each gets the value its caller reads as absent; a real definition elsewhere wins.
+#define BOARD_WEAK extern "C" __attribute__((weak, visibility("hidden")))
+BOARD_WEAK int native_aks_per_user_not_found(void) {return -1;}
+BOARD_WEAK int native_aks_soft_screen_lock(void) {return -1;}
+BOARD_WEAK void native_aks_call_detail(uint32_t,uint32_t,uint64_t,int32_t) {}
+BOARD_WEAK bool native_dpu_ubwc_ready(void) {return false;}
+BOARD_WEAK void native_dpu_set_scanout_slot(unsigned,uint64_t) {}
+BOARD_WEAK bool native_dpu_retain_ubwc_companion(uint64_t,IOMemoryDescriptor **,uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
+BOARD_WEAK bool native_dpu_ubwc_companion_matches(uint64_t,const IOMemoryDescriptor *,bool) {return false;}
+BOARD_WEAK void sheng_display_standby_notify(bool) {}
+BOARD_WEAK void sheng_display_standby_wait_awake(void) {}
+BOARD_WEAK int sheng_dpu_vblank_register(void (*)(void *),void *) {return -1;}
+BOARD_WEAK void sheng_dpu_vblank_arm(bool) {}
+BOARD_WEAK uint64_t sheng_dpu_vblank_last_abs(void) {return 0;}
+BOARD_WEAK void sheng_gpu_note_display_wait(void) {}
+BOARD_WEAK bool sheng_sched_has_active_gpu_render(void) {return false;}
+// Adreno740 here has no lock-free ring read and no scanout waiters: the display stays on native_adreno_surface_fence.
+BOARD_WEAK bool native_adreno_ring_done_lockfree(uint32_t *,uint32_t *) {return false;}
+BOARD_WEAK bool native_adreno_both_rings_fences(uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
+BOARD_WEAK void native_adreno_scanout_released(void) {}
+extern "C" { __attribute__((weak, visibility("hidden"))) volatile uint32_t native_external_display_active=0; __attribute__((weak, visibility("hidden"))) volatile uint32_t sheng_system_sleeping=0;
+           __attribute__((weak, visibility("hidden"))) volatile uint32_t native_legacy_panel_off=0; }
+// RamBlock's batched store read; ShengUfs here reads one run at a time (nonzero: done).
+struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
+extern "C" int native_ufs_store_read(uint64_t,uint32_t,void *);
+BOARD_WEAK int native_ufs_store_readv(const NativeUfsStoreRun *runs,uint32_t count) {
+    for(uint32_t k=0;k<count;++k) if(!native_ufs_store_read(runs[k].rel,runs[k].blocks,runs[k].dst)) return 0;
+    return 1;
+}
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 # The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.

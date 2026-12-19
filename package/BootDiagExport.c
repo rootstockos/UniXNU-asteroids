@@ -239,6 +239,8 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
 // directory is not there yet, 1 directory without the store, 2 the store (with its size), +4 when the marker exists.
 #include <kern/thread.h>
 #include <kern/clock.h>
+// Diagnostics, off the hot paths: size over speed (the iOS 27 kernel's code has no room left; 2026-12-19 upstream sync).
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
 #define LS_DIR "/private/var/mobile/Containers/Data/InternalDaemon/BC8E4CFB-35A6-438D-9DC6-CED1E710E236/Library/Caches"
 enum {LsMarks = 24};
 struct ls_mark {uint32_t ms, state, kb;};
@@ -292,3 +294,4 @@ unsigned boot_lsstore_row(char *row, unsigned size) {
     at += snprintf(row + at, size - (unsigned)at, " %u:%u(%u)", ls_marks[i].ms, ls_marks[i].state, ls_marks[i].kb);
   return (unsigned)at;
 }
+#pragma clang attribute pop

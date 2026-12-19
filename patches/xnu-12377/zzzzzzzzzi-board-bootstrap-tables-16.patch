@@ -1,0 +1,16 @@
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -116,10 +116,11 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
+ /* Native 4 KiB: two roots plus up to sixteen L2 pages per mapping (34 pages total,
+  * matching ARM_LARGE_MEMORY so optional 4K builds support >7 GiB RAM windows).
++ * Board: the 4.75 GiB window (board.toml owned_memory_size) needs 16; the 18 more pages do not fit the iOS 27 __DATA_CONST.
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */
