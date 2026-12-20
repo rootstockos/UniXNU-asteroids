@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build and sign the version-locked arm64e native capability adapter."""
+import os
 import argparse
 import hashlib
 import json
@@ -8,6 +9,10 @@ from pathlib import Path
 import re
 import subprocess
 import importlib
+# Code-signature page size: the kernel's CPU page size (UNIXNU_PAGE_SIZE, set by the runtime builder), 4 KiB by default.
+SIGN_PAGE_SIZE = os.environ.get('UNIXNU_PAGE_SIZE', '4096')
+if SIGN_PAGE_SIZE not in ('4096', '16384'):
+    raise SystemExit(f'UNIXNU_PAGE_SIZE must be 4096 or 16384, got {SIGN_PAGE_SIZE!r}')
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -33,7 +38,7 @@ command = ['xcrun','--sdk',SDK,'clang','-target',TARGET,'-isysroot',sdk,
            '-fvisibility=hidden','-fstack-protector-strong','-I',str(out)] + \
           (['-DQBT_LAYOUT_HEADER="' + HEADER + '"'] if MACOS else []) + [str(source),'-o',str(binary)]
 subprocess.run(command, check=True)
-subprocess.run(['codesign','--force','--sign','-','--pagesize','4096','--identifier',
+subprocess.run(['codesign','--force','--sign','-','--pagesize',SIGN_PAGE_SIZE,'--identifier',
                 'org.unixnu.bluetooth.Type0',str(binary)], check=True)
 subprocess.run(['codesign','--verify','--strict',str(binary)], check=True)
 detail = subprocess.run(['codesign','--display','--verbose=4',str(binary)],text=True,capture_output=True,check=True).stderr

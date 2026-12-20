@@ -30,6 +30,10 @@ import uuid
 import zlib
 
 import shader_tools
+# Code-signature page size: the kernel's CPU page size (UNIXNU_PAGE_SIZE, set by the runtime builder), 4 KiB by default.
+SIGN_PAGE_SIZE = os.environ.get('UNIXNU_PAGE_SIZE', '4096')
+if SIGN_PAGE_SIZE not in ('4096', '16384'):
+    raise SystemExit(f'UNIXNU_PAGE_SIZE must be 4096 or 16384, got {SIGN_PAGE_SIZE!r}')
 
 DEVICE = Path(__file__).resolve().parents[1]
 OUT = DEVICE / 'build/asteroids-gpu-user'
@@ -94,7 +98,7 @@ run(['strip', '-x', daemon])
 entitlements = OUT / 'asteroidsgpud-entitlements.plist'
 entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True,
                                          'com.apple.security.iokit-user-client-class': ['AGXDeviceUserClient']}))
-run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.rootstockos.asteroidsgpud',
+run(['codesign', '--force', '--sign', '-', '--pagesize', SIGN_PAGE_SIZE, '--identifier', 'org.rootstockos.asteroidsgpud',
      '--entitlements', entitlements, daemon])
 signed = plistlib.loads(subprocess.check_output(['codesign', '-d', '--entitlements', ':-', str(daemon)], stderr=subprocess.DEVNULL))
 if signed != plistlib.loads(entitlements.read_bytes()):
@@ -104,7 +108,7 @@ if signed != plistlib.loads(entitlements.read_bytes()):
 turnip = OUT / 'libvulkan_freedreno.dylib'
 shutil.copyfile(TURNIP, turnip)
 run(['strip', '-x', turnip])
-run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.rootstockos.turnip', turnip])
+run(['codesign', '--force', '--sign', '-', '--pagesize', SIGN_PAGE_SIZE, '--identifier', 'org.rootstockos.turnip', turnip])
 for path in (daemon, turnip):
     run(['codesign', '--verify', '--strict', path])
 hashes = {'daemon_cdhash': cdhash(daemon), 'turnip_cdhash': cdhash(turnip)}

@@ -33,6 +33,10 @@ import uuid
 import zlib
 
 import shader_tools
+# Code-signature page size: the kernel's CPU page size (UNIXNU_PAGE_SIZE, set by the runtime builder), 4 KiB by default.
+SIGN_PAGE_SIZE = os.environ.get('UNIXNU_PAGE_SIZE', '4096')
+if SIGN_PAGE_SIZE not in ('4096', '16384'):
+    raise SystemExit(f'UNIXNU_PAGE_SIZE must be 4096 or 16384, got {SIGN_PAGE_SIZE!r}')
 
 DEVICE = Path(__file__).resolve().parents[1]
 OUT = DEVICE / 'build/asteroids-metal-plugin'
@@ -127,12 +131,12 @@ shutil.copyfile(TURNIP, turnip)
 # T76: kept unstripped beside NativeAdrenoMetal.unstripped, for the encode thread's CPU profile (its A rows are image offsets).
 shutil.copyfile(TURNIP, OUT / 'libvulkan_freedreno.unstripped')
 run(['strip', '-x', turnip])
-run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.rootstockos.turnip', turnip])
+run(['codesign', '--force', '--sign', '-', '--pagesize', SIGN_PAGE_SIZE, '--identifier', 'org.rootstockos.turnip', turnip])
 (bundle / 'Info.plist').write_bytes(plistlib.dumps(dict(
     CFBundleIdentifier='org.rootstockos.NativeAdrenoMetal', CFBundleExecutable='NativeAdrenoMetal', CFBundlePackageType='BNDL',
     CFBundleVersion='1', CFBundleShortVersionString='1', NSPrincipalClass='NativeAdrenoMetalDevice', MinimumOSVersion='17.0'),
     fmt=plistlib.FMT_XML))
-run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.rootstockos.NativeAdrenoMetal', bundle])
+run(['codesign', '--force', '--sign', '-', '--pagesize', SIGN_PAGE_SIZE, '--identifier', 'org.rootstockos.NativeAdrenoMetal', bundle])
 for path in (bundle, turnip):
     run(['codesign', '--verify', '--strict', path])
 hashes = {'plugin_cdhash': cdhash(bundle), 'turnip_cdhash': cdhash(turnip)}

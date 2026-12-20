@@ -20,6 +20,10 @@ import re
 import shutil
 import subprocess
 import sys
+# Code-signature page size: the kernel's CPU page size (UNIXNU_PAGE_SIZE, set by the runtime builder), 4 KiB by default.
+SIGN_PAGE_SIZE = os.environ.get("UNIXNU_PAGE_SIZE", "4096")
+if SIGN_PAGE_SIZE not in ("4096", "16384"):
+    raise SystemExit(f"UNIXNU_PAGE_SIZE must be 4096 or 16384, got {SIGN_PAGE_SIZE!r}")
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -43,7 +47,7 @@ binary.chmod(0o755)
 entitlements = out / "entitlements.plist"
 # iOS puts a daemon without this entitlement in a container.
 entitlements.write_bytes(plistlib.dumps({"com.apple.private.security.no-container": True}))
-subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--identifier", "org.unixnu.wifi.supplicant",
+subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", SIGN_PAGE_SIZE, "--identifier", "org.unixnu.wifi.supplicant",
                 "--entitlements", entitlements, binary], check=True)
 subprocess.run(["codesign", "--verify", "--strict", binary], check=True)
 detail = subprocess.run(["codesign", "--display", "--verbose=4", binary], check=True, capture_output=True, text=True).stderr
@@ -64,7 +68,7 @@ sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"],
 reset = out / "bin/unixnu-icon-cache-reset"
 subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-O2", "-Wall", "-Werror",
                 "-o", reset, root / "package/IconCacheReset.c"], check=True)
-subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--identifier", "org.unixnu.icon-cache.reset",
+subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", SIGN_PAGE_SIZE, "--identifier", "org.unixnu.icon-cache.reset",
                 "--entitlements", entitlements, reset], check=True)
 subprocess.run(["codesign", "--verify", "--strict", reset], check=True)
 (out / "daemons/org.unixnu.icon-cache.reset.plist").write_bytes(plistlib.dumps({

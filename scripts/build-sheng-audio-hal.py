@@ -10,6 +10,7 @@ Writes OUTDIR/ShengAudio.driver and OUTDIR/trust.json (the executable's CDHash, 
 audio server plug-in headers; the macOS SDK's CoreAudio headers declare the same interface and are used for the build only.
 A macOS target makes a macOS bundle (Contents/Info.plist, Contents/MacOS/ShengAudio) with the macOS SDK, for the audio server's
 own driver directory /Library/Audio/Plug-Ins/HAL."""
+import os
 import json
 import plistlib
 import re
@@ -18,6 +19,10 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+# Code-signature page size: the kernel's CPU page size (UNIXNU_PAGE_SIZE, set by the runtime builder), 4 KiB by default.
+SIGN_PAGE_SIZE = os.environ.get('UNIXNU_PAGE_SIZE', '4096')
+if SIGN_PAGE_SIZE not in ('4096', '16384'):
+    raise SystemExit(f'UNIXNU_PAGE_SIZE must be 4096 or 16384, got {SIGN_PAGE_SIZE!r}')
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / 'kits/sheng' if (ROOT / 'kits/sheng').is_dir() else ROOT / 'package'
@@ -49,7 +54,7 @@ if macos:
     (contents / 'Info.plist').write_bytes(plistlib.dumps(info))
 else:
     shutil.copy(ROOT / 'hal/Info.plist', bundle / 'Info.plist')
-subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.unixnu.sheng.audio', str(bundle)], check=True)
+subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', SIGN_PAGE_SIZE, '--identifier', 'org.unixnu.sheng.audio', str(bundle)], check=True)
 subprocess.run(['codesign', '--verify', '--strict', str(bundle)], check=True)
 detail = subprocess.run(['codesign', '--display', '--verbose=4', str(bundle)], capture_output=True, text=True, check=True).stderr
 cdhash = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M).group(1)

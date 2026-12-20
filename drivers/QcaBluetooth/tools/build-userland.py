@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build signed BlueTool, native bluetoothd and its matching capability library."""
+import os
 import argparse
 import hashlib
 import json
@@ -11,6 +12,10 @@ import shutil
 import subprocess
 import sys
 import importlib
+# Code-signature page size: the kernel's CPU page size (UNIXNU_PAGE_SIZE, set by the runtime builder), 4 KiB by default.
+SIGN_PAGE_SIZE = os.environ.get('UNIXNU_PAGE_SIZE', '4096')
+if SIGN_PAGE_SIZE not in ('4096', '16384'):
+    raise SystemExit(f'UNIXNU_PAGE_SIZE must be 4096 or 16384, got {SIGN_PAGE_SIZE!r}')
 
 root = Path(__file__).resolve().parents[1]
 
@@ -58,7 +63,7 @@ def main():
     (out/'config/com.apple.BlueTool.plist').write_bytes(plistlib.dumps(job))
     patched=image.vendor_routing().volatile_root_keys().h4_shutdown().capability_adapter()
     daemon=out/'bin/bluetoothd';daemon.write_bytes(patched.data);daemon.chmod(0o755)
-    subprocess.run(['codesign','--force','--sign','-','--pagesize','4096',
+    subprocess.run(['codesign','--force','--sign','-','--pagesize',SIGN_PAGE_SIZE,
                     '--preserve-metadata=identifier,entitlements,flags',str(daemon)],check=True)
     current_entitlements=entitlements(daemon)
     signed=signature(daemon)

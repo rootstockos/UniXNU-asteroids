@@ -468,7 +468,9 @@ kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_
                "gpu-pool-mib=512",
                # Lazy code-signature checks (patches/xnu-12377-cslazy): authenticate each 16 KiB signed block when one of its 4 KiB
                # pages is first validated, instead of reading and hashing the whole file when its signature is added. Without
-               # it launchd reads the whole 5.25 GB dyld shared cache at every boot (nm88: 5252 MB; nm89 with it: 42 MB).
+               # it launchd reads the whole 5.25 GB dyld shared cache at every boot (nm88: 5252 MB; nm89 with it: 42 MB). Only 4 KiB
+               # kernels derive 4 KiB hashes; with 16 KiB pages (UniXNU sets XNU_NATIVE_CS_HASH_CACHE=0) signatures are checked
+               # natively and the flag does nothing (pg16k: launchd 39 MB).
                "cs-lazy=1",
                # GPU interrupts go to the driver's completion pass (gpu-irq=1; fence waits sleep instead of spinning) and the CP stamps every job
                # (gpu-timeline=1, the [gpu jobs]/[gpu long]/[gpu slow] rows). irq1 2026-11-13: d1 throttled windows 1623 -> 13.
@@ -632,7 +634,9 @@ kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_
                "gpu-pool-mib=512",
                # Lazy code-signature checks (patches/xnu-12377-cslazy): authenticate each 16 KiB signed block when one of its 4 KiB
                # pages is first validated, instead of reading and hashing the whole file when its signature is added. Without
-               # it launchd reads the whole 5.25 GB dyld shared cache at every boot (nm88: 5252 MB; nm89 with it: 42 MB).
+               # it launchd reads the whole 5.25 GB dyld shared cache at every boot (nm88: 5252 MB; nm89 with it: 42 MB). Only 4 KiB
+               # kernels derive 4 KiB hashes; with 16 KiB pages (UniXNU sets XNU_NATIVE_CS_HASH_CACHE=0) signatures are checked
+               # natively and the flag does nothing (pg16k: launchd 39 MB).
                "cs-lazy=1",
                # GPU interrupts go to the driver's completion pass (gpu-irq=1; fence waits sleep instead of spinning) and the CP stamps every job
                # (gpu-timeline=1, the [gpu jobs]/[gpu long]/[gpu slow] rows). irq1 2026-11-13: d1 throttled windows 1623 -> 13.
