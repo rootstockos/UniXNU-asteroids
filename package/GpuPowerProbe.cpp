@@ -1395,7 +1395,8 @@ bool dramPage(uint64_t pa, uint32_t *out) {
     const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa), 0x1000, 0x7 /* VM_WIMG_IO */);
     if (!page) return false;
     for (unsigned i = 0; i < 1024; ++i) out[i] = reinterpret_cast<const volatile uint32_t *>(page)[i];
-    ml_io_unmap(page, 0x1000);
+    // The mapping is whole kernel pages; on a 16 KiB kernel the pointer sits inside one (unmap from its start).
+    ml_io_unmap(trunc_page(page), round_page((page & PAGE_MASK) + 0x1000));
     return true;
 }
 bool cpFence(const uint32_t *words, size_t count) {

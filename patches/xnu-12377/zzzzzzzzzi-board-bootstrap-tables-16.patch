@@ -14,3 +14,17 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
  #else /* defined(ARM_LARGE_MEMORY) */
  #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
  #endif /* defined(ARM_LARGE_MEMORY) */
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -83,5 +83,11 @@
+  * perspective, but it is only modified before we actually switch away from
+  * the bootstrap page tables.
+  */
++#if __ARM_16K_PG__
++/* Board: at 16 KiB pages the eight table pages (128 KiB) and their alignment do not fit the iOS 27 __DATA_CONST (0x118000 below
++ * the first retained kext); keep them file-backed in __DATA. */
++__attribute__((section("__DATA,__data"))) uint8_t bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE] __attribute__((aligned(ARM_PGBYTES))) = {0};
++#else
+ SECURITY_READ_ONLY_LATE(uint8_t) bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE] __attribute__((aligned(ARM_PGBYTES)));
++#endif
+ 

@@ -35,6 +35,12 @@ static uint64_t psci(uint64_t fid, uint64_t a1) {
 // map lock held (int-105 hung launchd that way). Mappings that are unmapped again must be unmappable ones (flags 7 = VM_WIMG_IO).
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
 static volatile uint32_t *map(uint64_t phys, uint64_t size) {return (volatile uint32_t *)ml_io_map_unmappable((vm_offset_t)phys, (vm_size_t)size, 7);}
+// The mapping covers whole kernel pages and the pointer keeps the window's offset inside the first one (cnfg 0xc42d000 is 4 KiB but not
+// 16 KiB aligned): unmap from the page start, or vm_map_delete panics on a 16 KiB kernel.
+static void unmap(volatile uint32_t *va, uint64_t size) {
+  const vm_offset_t off = (vm_offset_t)va & PAGE_MASK;
+  ml_io_unmap((vm_offset_t)va - off, round_page((vm_size_t)size + off));
+}
 
 struct reset_maps {
   struct br_arbiter a;
@@ -44,10 +50,10 @@ struct reset_maps {
   int find;   // br_find's result, -1 before it ran
 };
 static void unmap_all(struct reset_maps *m) {
-  if (m->a.core) ml_io_unmap((vm_offset_t)m->a.core, SpmiCoreSize);
-  if (m->a.cnfg) ml_io_unmap((vm_offset_t)m->a.cnfg, SpmiCnfgSize);
-  if (m->obs) ml_io_unmap((vm_offset_t)m->obs, (vm_size_t)m->obs_size);
-  if (m->chn) ml_io_unmap((vm_offset_t)m->chn, (vm_size_t)m->chn_size);
+  if (m->a.core) unmap(m->a.core, SpmiCoreSize);
+  if (m->a.cnfg) unmap(m->a.cnfg, SpmiCnfgSize);
+  if (m->obs) unmap(m->obs, m->obs_size);
+  if (m->chn) unmap(m->chn, m->chn_size);
   memset(m, 0, sizeof *m);
 }
 // Maps the arbiter, finds the SDAM's APID and maps its observer (and, when asked, read/write) channels. 0 = ready.
