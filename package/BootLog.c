@@ -214,6 +214,7 @@ extern volatile int32_t native_touch_extent[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_vm_phase_us[2][8] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_vm_kind_us[5][3] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_obs3_stats[2][26] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_map_fail[7][2] __attribute__((weak_import));
 // T64: user BOs from system memory (sheng's Adreno740 882f4bf): [0] made, [1] their spans, [2] refused, [3] last refusal, [4] MiB now,
 // [5] peak MiB, [6] kernel-owned allocations, [7] import spans.
@@ -726,6 +727,37 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                     (unsigned long long)v[2]);
     }
     if (native_adreno_vm_kind_us[0][0] || native_adreno_vm_kind_us[1][0] || native_adreno_vm_kind_us[2][0]) at = put(out, at, cap, row, sizeof row);
+  }
+  // [gpu manifest] the buffer lists NativeMetal sent with its submissions (NativeAdrenoVm.cpp obs3AuditSubmit), for all processes and the
+  // render server: submissions, with a list, complete ones (cache maintenance limited to the listed ranges); why the rest were not (r6 no
+  // list: Method 5, r4 over 40 entries, r0 unresolved lease, r5 alias uncertain, r8 bad handle, r1-r3/r7 other client reasons); KiB the
+  // full path cleans vs the listed ranges at submission, and at completion; the most entries in one list.
+  if (&native_adreno_obs3_stats && native_adreno_obs3_stats[0][0]) {
+    char row[300];
+    for (unsigned k = 0; k < 2; ++k) {
+      const volatile uint64_t *s = native_adreno_obs3_stats[k];
+      if (!s[0]) continue;
+      snprintf(row, sizeof row,
+               "[gpu manifest %s] n=%llu listed=%llu complete=%llu | r6=%llu r4=%llu r0=%llu r5=%llu r8=%llu r1=%llu r2=%llu r3=%llu r7=%llu"
+               " | submit KiB full=%llu listed=%llu | complete KiB full=%llu listed=%llu | max entries %llu",
+               k ? "ws" : "all", (unsigned long long)s[0], (unsigned long long)s[1], (unsigned long long)s[2], (unsigned long long)s[3],
+               (unsigned long long)s[8], (unsigned long long)s[4], (unsigned long long)s[9], (unsigned long long)s[11], (unsigned long long)s[5],
+               (unsigned long long)s[6], (unsigned long long)s[7], (unsigned long long)s[10], (unsigned long long)s[12], (unsigned long long)s[13],
+               (unsigned long long)s[16], (unsigned long long)s[17], (unsigned long long)s[19]);
+      at = put(out, at, cap, row, sizeof row);
+    }
+  }
+  // [gpu maint] cache-maintenance time by path (native_adreno_perf from [3045], NativeAdrenoVm.h native_adreno_maint_note): calls/total
+  // us/slowest us for submissions on the listed ranges and on every mapping, retires likewise (+jobs), and the batched acquires done
+  // outside the lock (+items).
+  if (&native_adreno_perf && native_adreno_perf) {
+    const volatile uint32_t *m = native_adreno_perf + 3045;
+    static const char *const paths[5] = {"submit listed", "submit full", "retire listed", "retire full", "unlocked"};
+    char row[300];
+    int n = snprintf(row, sizeof row, "[gpu maint]");
+    for (unsigned k = 0; k < 5; ++k, m += 4)
+      n += snprintf(row + n, sizeof row - (size_t)n, " | %s %u/%uus/%u +%u", paths[k], m[0], m[1], m[2], m[3]);
+    if (native_adreno_perf[3045] || native_adreno_perf[3049]) at = put(out, at, cap, row, sizeof row);
   }
   if (&native_adreno_bo_memory) {
     char row[200];
