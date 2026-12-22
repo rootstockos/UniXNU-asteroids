@@ -7,7 +7,8 @@ SM7635 "Volcano"). Work in progress: not hardware-complete, and nothing here is 
 | Repository | Contents |
 |---|---|
 | [filipnavara/uefi-asteroids](https://github.com/filipnavara/uefi-asteroids) (branch `asteroids-8gb`) | Mu-Silicium UEFI port: `VolcanoPkg` and `asteroidsPkg` |
-| [filipnavara/UniXNU](https://github.com/filipnavara/UniXNU) (branch `asteroids-resync`) | the UniXNU core fork the port builds with: v3/v4 boot images, the payload carried in the kernel image, bring-up patches, CI |
+| [filipnavara/UniXNU](https://github.com/filipnavara/UniXNU) (branch `asteroids-rebase-20261219`) | the UniXNU core fork the port builds with: v3/v4 boot images, the payload carried in the kernel image, bring-up patches, CI |
+| [filipnavara/NativeMetal](https://github.com/filipnavara/NativeMetal) (branch `asteroids-a810`) | the Metal driver, with the Adreno 810 port; built separately and packaged by the runtime step |
 | [rootstockos/UniXNU-sm7635-common](https://github.com/rootstockos/UniXNU-sm7635-common) | the shared SM7635 profile (device format 2): CPUs, GIC, UFS and Adreno 810 resources |
 | this repository | `board.toml`, `dts/asteroids.dts`, kernel defconfigs, board XNU patches, device package (`kits/asteroids`), device scripts |
 
@@ -75,28 +76,116 @@ lists them and why.
 
 ## Build
 
-From the UniXNU checkout, with UniXNU-sm7635-common next to this repository (`local.toml` points the SoC source at
-`../UniXNU-sm7635-common` until `feeds.toml`'s pin is published):
+These are the steps for iOS 27.0.1 (24A446), the profile in daily use. `board.toml` still defaults to iPadOS 17.7.11, so every
+command names the OS.
+
+### Sources
+
+Check the repositories out next to each other. The board's own driver forks and UniXNU's modules are submodules; `./unixnu`
+updates them and fetches the SoC profile pinned in `feeds.toml`.
 
 ```sh
-./unixnu defconfig asteroids_defconfig -D ../UniXNU-asteroids
-./unixnu status --json -D ../UniXNU-asteroids
-./unixnu build kernel -D ../UniXNU-asteroids
-./unixnu build payload -D ../UniXNU-asteroids --uefi ../uefi-asteroids --edk2 ../uefi-asteroids/Mu_Basecore
-./unixnu bootimg -D ../UniXNU-asteroids --uefi ../uefi-asteroids --dtb /path/to/live.dtb
+git clone --recursive -b asteroids-rebase-20261219 https://github.com/filipnavara/UniXNU
+git clone --recursive -b asteroids-resync https://github.com/filipnavara/UniXNU-asteroids
+git clone --recursive -b asteroids-a810 https://github.com/filipnavara/NativeMetal
+git clone --recursive -b asteroids-8gb https://github.com/filipnavara/uefi-asteroids
 ```
 
-Outputs are under `out/asteroids/ipados-17.7.11-21H461/asteroids/`.
+### Requirements
 
-For iPadOS 27 add `--os ipados-27.0.1-24A446` to each command (outputs under `out/asteroids/ipados-27.0.1-24A446/asteroids_ios27/`).
-The GPU add-on build needs on `PATH` bison 3.8.2 (Xcode's 2.3 fails ir3_parser), glslang's `glslangValidator`, a `glslc`, and
-the Rust `rust-src` component. A first boot, or one after the data protection settings change, needs a payload built with
-`--kernel-arg data-reset=1`. The kernel builds in CI (rootstockos/UniXNU's macOS
-workflow, with `scripts/ci-bootstrap-candidate.sh` as its pre-build step); the payload step compiles `dts/asteroids.dts`
-with `dtc` and writes the ADT with UniXNU's shared generator.
+- Xcode with the iOS 27 SDK (27.3 is used) and Python 3.11 or newer as `python3` (3.12 is used).
+- `dtc`, `ipsw`, `ninja`, `llvm-objcopy`, `glslangValidator` and `glslc`, and bison 3.7 or newer (3.8.2 is used; Xcode's 2.3
+  fails `ir3_parser`).
+- The Rust toolchain 1.98.0 with its `rust-src` component (`build_ios_bundle.py` builds the standard library for arm64e).
+- The phone's live device tree, a copy of `/sys/firmware/fdt`. It carries the `splash_region` the bootloader needs to keep the
+  panel on.
+- Root policies for the OS and SystemOS windows of the userdata image on the phone. The kernel step needs
+  `manifest.header.bin` and `trusted-key.bin` in `scripts/policies/ios-27.0.1-24A446/{OS,SystemOS}/`. They belong to one
+  installation and its owner key, so they are not in this repository. `scripts/sign-root-policies.py` makes them from the
+  userdata image and `scripts/verify-root-policies.py` writes the matching `verification.json`. Never commit the owner key.
 
-`live.dtb` is the phone's `/sys/firmware/fdt`. It carries the `splash_region` the bootloader needs to keep the
-panel on.
+### Setup
+
+From the UniXNU checkout, in one shell (bash or zsh):
+
+```sh
+OUT=$PWD/out/asteroids/ios-27.0.1-24A446/asteroids_ios27
+NM=$PWD/out/native-metal
+A=(--os ios-27.0.1-24A446 -D ../UniXNU-asteroids --uefi ../uefi-asteroids --edk2 ../uefi-asteroids/Mu_Basecore)
+export UNIXNU_GPU_BACKEND=m2v
+```
+
+`m2v` is deliberate: it makes the runtime step build Mesa and the plug-in bundle. The driver inside the bundle is then replaced
+by NativeMetal's through `NATIVE_METAL_EXECUTABLE` (below). UniXNU's own `native` backend is not used on this board.
+
+### First build only: the Data seed and Mesa
+
+```sh
+./unixnu build kernel runtime --init-data "${A[@]}"
+mkdir -p ../seed && cp "$OUT/runtime/data.dbr" ../seed/data-ios27.dbr
+```
+
+This needs `NATIVE_METAL_EXECUTABLE` unset. It creates the Data seed for a first installation and the Mesa build the next step
+links against. Keep the seed: every later build for the same installation must use the same file. A seed made before UniXNU
+1f3f2a8 also needs `scripts/seed-data-prefs.py` (see State).
+
+### Every build
+
+```sh
+A+=(--data-ramdisk ../seed/data-ios27.dbr)
+
+# 1. The kernel
+./unixnu build kernel "${A[@]}"
+
+# 2. The Mesa libraries, then the NativeMetal driver for the Adreno 810
+ninja -C "$OUT/tree/build/mesa-tu-ios27" \
+  src/freedreno/ir3/libfreedreno_ir3.a src/freedreno/isa/libir3encode.a src/freedreno/isa/libir3decode.a \
+  src/freedreno/common/libfreedreno_common.a src/compiler/nir/libnir.a src/compiler/isaspec/libisaspec.a \
+  src/compiler/libcompiler.a src/util/libmesa_util.a src/c11/impl/libmesa_util_c11.a \
+  src/util/libmesa_util_simd.a src/util/blake3/libblake3.a
+PAC=$PWD/scripts/rust-pac-rewrite.py   # the tool runs in the NativeMetal checkout, where cargo finds its .cargo/config.toml
+(cd ../NativeMetal && python3 tools/build_ios_bundle.py --mesa-src "$OUT/tree/.cache/mesa-work" \
+  --mesa-build "$OUT/tree/build/mesa-tu-ios27" --pac-rewrite "$PAC" --out "$NM")
+export NATIVE_METAL_EXECUTABLE=$NM/NativeAdrenoMetal.bundle/NativeAdrenoMetal
+
+# 3. The runtime packages the driver, so it comes after step 2
+./unixnu build runtime "${A[@]}"
+
+# 4. The payload and the boot image
+./unixnu build payload "${A[@]}"
+./unixnu bootimg "${A[@]}" --dtb /path/to/live.dtb -o boot-ios27.img
+```
+
+A change to the kernel, its drivers or `package/` needs steps 1 and 4; a change to NativeMetal needs steps 2 to 4. Add
+`--kernel-arg NAME=VALUE` to the payload command for extra boot arguments.
+
+A first boot, or one after the Data seed or the data protection settings change, needs a payload built with
+`--kernel-arg data-reset=1`. **This erases everything in the phone's Data volume**, so build the next image without it.
+
+### Boot
+
+```sh
+fastboot boot boot-ios27.img
+```
+
+This does not flash anything. Do not flash the image to `boot`: the recovery uses the kernel in that partition and stops
+working.
+
+### Other OS profiles
+
+- iPadOS 27.0.1: `--os ipados-27.0.1-24A446`, with its own Data seed and root policies. The outputs are under
+  `out/asteroids/ipados-27.0.1-24A446/asteroids_ios27/`.
+- iPadOS 17.7.11, the default profile, has no NativeMetal step:
+
+  ```sh
+  ./unixnu build kernel -D ../UniXNU-asteroids
+  ./unixnu build payload -D ../UniXNU-asteroids --uefi ../uefi-asteroids --edk2 ../uefi-asteroids/Mu_Basecore
+  ./unixnu bootimg -D ../UniXNU-asteroids --uefi ../uefi-asteroids --dtb /path/to/live.dtb
+  ```
+
+  The outputs are under `out/asteroids/ipados-17.7.11-21H461/asteroids/`.
+
+The payload step compiles `dts/asteroids.dts` with `dtc` and writes the ADT with UniXNU's shared generator.
 
 ## Third-party sources in `package/`
 
