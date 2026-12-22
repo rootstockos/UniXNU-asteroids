@@ -63,7 +63,7 @@ job = {"Label": "org.unixnu.wifi.supplicant", "ProgramArguments": [
 (out / "daemons/org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(job))
 # The one-shot icon store reset (package/IconCacheReset.c) rides on this add-on's bin/ and daemons/ (the board's only iOS 27 channel for
 # owner jobs): it clears iconservicesagent's store once per generation. Bump ICON_CACHE_GENERATION to drop the store on every phone again.
-ICON_CACHE_GENERATION = "6"
+ICON_CACHE_GENERATION = os.environ.get("UNIXNU_ICON_CACHE_GENERATION", "8")
 sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
 reset = out / "bin/unixnu-icon-cache-reset"
 subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-O2", "-Wall", "-Werror",

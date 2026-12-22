@@ -448,7 +448,7 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 # IOMFBDisplay::framebuffer_pixel_format branch at the same place (0x184461928, dyld_shared_cache_arm64e.01 file offset 0x4061928, checked
 # 2026-11-13 in the D48 SystemOS cryptex 043-69270-710).
 text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5"]
-kernel_args = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
+kernel_args = ["offline-legacy-unit-scale=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
                "ml-timeout-lock-panic-scale=40", "native-source-storage=1", "native-ufs-root=1",
                "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=0", "offline-legacy-register=1", "offline-legacy-gop=1",
                "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
