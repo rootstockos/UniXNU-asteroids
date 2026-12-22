@@ -33,6 +33,8 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 extern "C" {volatile int32_t native_buttons_stats[10];}
 // Taps (sheng-buttons-taps=1): presses whose release came before the thread read the levels, reported as a press and a release.
 extern "C" {volatile int32_t native_buttons_taps;}
+// Presses reported to iOS by button: power, volume up, volume down; [3] the time of the last one (ms since boot).
+extern "C" {volatile uint32_t native_buttons_presses[4];}
 
 namespace {
 constexpr uint64_t kCore = 0xc400000, kObsrvr = 0xc440000, kChnls = 0xc500000, kIntr = 0xc4c0000, kCnfg = 0xc42d000, kPdc = 0xb220000;
@@ -223,7 +225,13 @@ void buttonsThread(void *, wait_result_t) {
                 absolutetime_to_nanoseconds(mach_absolute_time() - pressedAt, &heldNs);
                 if (heldNs < (uint64_t)gHoldMs * 1000000) IOSleep((uint32_t)(gHoldMs - heldNs / 1000000));
             }
-            if (mask & ~last) pressedAt = mach_absolute_time();
+            if (mask & ~last) {
+                pressedAt = mach_absolute_time();
+                uint64_t ns = 0;
+                absolutetime_to_nanoseconds(pressedAt, &ns);
+                native_buttons_presses[3] = (uint32_t)(ns / 1000000);
+                for (unsigned i = 0; i < 3; ++i) if (mask & ~last & (kReportPower << i)) native_buttons_presses[i] = native_buttons_presses[i] + 1;
+            }
             last = mask;
             native_buttons_stats[3] = (int32_t)mask;
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);

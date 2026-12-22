@@ -84,5 +84,23 @@ typedef struct {
     volatile uint32_t count;
     volatile uint32_t entry[SHENG_AUDIO_TRACE_SLOTS][2];
 } ShengAudioTrace;
+/* After that, the output volume as the audio server uses it: every change of the volume and of the mute, and every stretch of playback
+ * with the peaks before and after the volume. Times are ms since boot. */
+#define SHENG_AUDIO_VOLUME_OFFSET 3648u
+#define SHENG_AUDIO_VOLUME_EVENTS 20u
+#define SHENG_AUDIO_VOLUME_PLAYS 10u
+#define SHENG_AUDIO_VOLUME_MUTED 1            /* event values above 0: the mute control set to on or off; others are thousandths of a dB */
+#define SHENG_AUDIO_VOLUME_UNMUTED 2
+typedef struct {
+    volatile uint32_t element;               /* the element the volume control answers for */
+    volatile int32_t millidb;                /* the volume in use */
+    volatile uint32_t mute_sets, muted;
+    volatile uint32_t events, plays;         /* how many so far; the last ones are kept, entry n at n % slots */
+    struct {volatile uint32_t ms; volatile int32_t value;} event[SHENG_AUDIO_VOLUME_EVENTS];
+    struct {volatile uint32_t start_ms, end_ms, peak_mix, peak_out; volatile int32_t millidb;} play[SHENG_AUDIO_VOLUME_PLAYS];
+} ShengAudioVolume;
+_Static_assert(SHENG_AUDIO_DIAG_OFFSET + sizeof(ShengAudioDiag) <= SHENG_AUDIO_TRACE_OFFSET, "the diagnostics reach into the trace");
+_Static_assert(SHENG_AUDIO_TRACE_OFFSET + sizeof(ShengAudioTrace) <= SHENG_AUDIO_VOLUME_OFFSET, "the trace reaches into the volume record");
+_Static_assert(SHENG_AUDIO_VOLUME_OFFSET + sizeof(ShengAudioVolume) <= 4096, "the volume record does not fit the control page");
 
 #endif

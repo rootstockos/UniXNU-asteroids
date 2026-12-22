@@ -60,6 +60,7 @@ extern volatile int native_ls_store_status __attribute__((weak_import));
 extern volatile uint64_t native_data_persist_present __attribute__((weak_import));
 extern volatile int native_staged_apps_stage __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
+extern volatile uint32_t native_buttons_presses[4] __attribute__((weak_import));
 // The wall clock (ArmDTPlatform, QcomPmicRtc, the kernel's offset file on Data): see the RTC row below.
 extern volatile int32_t armdt_platform_rtc_stats[5] __attribute__((weak_import)), qcom_pmic_rtc_stats[7] __attribute__((weak_import));
 extern volatile int32_t native_rtc_offset_status[3] __attribute__((weak_import));
@@ -546,6 +547,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              native_buttons_stats[2], native_buttons_stats[3], native_buttons_stats[4], native_buttons_stats[5], native_buttons_stats[6],
              native_buttons_stats[7], native_buttons_stats[8], native_buttons_stats[9]);
     at = put(out, at, cap, row, sizeof row);
+    // Presses reported to iOS: power, volume up, volume down, and when the last one was (ms since boot).
+    if (&native_buttons_presses) {
+      snprintf(row, sizeof row, "[buttons] power=%u up=%u down=%u last=%u", native_buttons_presses[0], native_buttons_presses[1],
+               native_buttons_presses[2], native_buttons_presses[3]);
+      at = put(out, at, cap, row, sizeof row);
+    }
   }
   // The wall clock, UTC: ArmDTPlatform's RTC forwarding (1 an RTC declared, 2 found, 3 found read-only; reads, offset restores, offset
   // stores, the last store's result), QcomPmicRtc (stage, APID, counter, failed reads) and the kernel's offset file on Data (restore result,
@@ -1898,6 +1905,37 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       }
       at = put(out, at, cap, row, sizeof row);
     }
+    // The output volume (hal/ShengAudioPlugIn.c): the control's element, the volume in thousandths of a dB, how often iOS set it and the mute;
+    // the last changes (ms since boot:thousandths of a dB, or mute / unmute); the last stretches of playback: start+length in ms (-1 still
+    // playing), the peak iOS delivered > the peak after the volume, at which volume.
+    if (&sheng_audio_diag && sheng_audio_diag()) {
+      const uint8_t *page = (const uint8_t *)sheng_audio_diag() - SHENG_AUDIO_DIAG_OFFSET;
+      const ShengAudioVolume *v = (const ShengAudioVolume *)(page + SHENG_AUDIO_VOLUME_OFFSET);
+      const uint32_t events = v->events, plays = v->plays;
+      snprintf(row, sizeof row, "[audio-volume] element=%u mdb=%d sets=%u mute=%u mutesets=%u changes=%u plays=%u", v->element, v->millidb,
+               sheng_audio_diag()->volume_sets, v->muted, v->mute_sets, events, plays);
+      at = put(out, at, cap, row, sizeof row);
+      for (uint32_t i = events > SHENG_AUDIO_VOLUME_EVENTS ? events - SHENG_AUDIO_VOLUME_EVENTS : 0; i < events;) {
+        int n = snprintf(row, sizeof row, "[audio-set]");
+        for (unsigned k = 0; k < 10 && i < events; ++k, ++i) {
+          const uint32_t ms = v->event[i % SHENG_AUDIO_VOLUME_EVENTS].ms;
+          const int32_t value = v->event[i % SHENG_AUDIO_VOLUME_EVENTS].value;
+          if (n <= 0 || n >= (int)sizeof row - 24) continue;
+          if (value > 0) n += snprintf(row + n, sizeof row - (size_t)n, " %u:%s", ms, value == SHENG_AUDIO_VOLUME_MUTED ? "mute" : "unmute");
+          else n += snprintf(row + n, sizeof row - (size_t)n, " %u:%d", ms, value);
+        }
+        at = put(out, at, cap, row, sizeof row);
+      }
+      for (uint32_t i = plays > SHENG_AUDIO_VOLUME_PLAYS ? plays - SHENG_AUDIO_VOLUME_PLAYS : 0; i < plays;) {
+        int n = snprintf(row, sizeof row, "[audio-play]");
+        for (unsigned k = 0; k < 4 && i < plays; ++k, ++i) {
+          const uint32_t s = i % SHENG_AUDIO_VOLUME_PLAYS, start = v->play[s].start_ms, end = v->play[s].end_ms;
+          if (n <= 0 || n >= (int)sizeof row - 52) continue;
+          n += snprintf(row + n, sizeof row - (size_t)n, " %u+%d:%u>%u@%d", start, end ? (int)(end - start) : -1, v->play[s].peak_mix,
+                        v->play[s].peak_out, v->play[s].millidb);
+        }
+        at = put(out, at, cap, row, sizeof row);
+      }
     }
     // The audio service (ShengAudioService.cpp): state, opens, closes, requests, refused requests, memory maps, the lock sound press, the
     // playback / capture peak, playback periods taken before the plug-in had written them, and the plug-in's write position (frames).

@@ -82,6 +82,10 @@ public:
         uint32_t transport = 0;
         if (PE_parse_boot_argn("audio-transport", &transport, sizeof transport) && transport)
             setProperty("ShengAudioTransport", transport, 32);
+        // asteroids: the element of the plug-in's volume control, 4 (the built-in speaker's) without the argument, 0 the main element.
+        uint32_t element = 4;
+        PE_parse_boot_argn("audio-volume-element", &element, sizeof element);
+        setProperty("ShengAudioVolumeElement", element, 32);
         registerService();
         return true;
     }
