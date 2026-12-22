@@ -29,7 +29,7 @@ import shader_tools
 
 DEVICE = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument('--unixnu', type=Path, required=True, help='the UniXNU tree (rootstockos/UniXNU asteroids-dev)')
+parser.add_argument('--unixnu', type=Path, required=True, help='the UniXNU tree (rootstockos/UniXNU asteroids)')
 parser.add_argument('--fetch-only', action='store_true', help='prepare the source and tools, do not build')
 args = parser.parse_args()
 ROOT = args.unixnu.resolve()

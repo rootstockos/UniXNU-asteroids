@@ -6,9 +6,9 @@ SM7635 "Volcano"). Work in progress: not hardware-complete, and nothing here is 
 
 | Repository | Contents |
 |---|---|
-| [filipnavara/uefi-asteroids](https://github.com/filipnavara/uefi-asteroids) (branch `asteroids-8gb`) | Mu-Silicium UEFI port: `VolcanoPkg` and `asteroidsPkg` |
-| [filipnavara/UniXNU](https://github.com/filipnavara/UniXNU) (branch `asteroids-rebase-20261219`) | the UniXNU core fork the port builds with: v3/v4 boot images, the payload carried in the kernel image, bring-up patches, CI |
-| [filipnavara/NativeMetal](https://github.com/filipnavara/NativeMetal) (branch `asteroids-a810`) | the Metal driver, with the Adreno 810 port; built separately and packaged by the runtime step |
+| [rootstockos/uefi-asteroids](https://github.com/rootstockos/uefi-asteroids) (branch `asteroids`) | Mu-Silicium UEFI port: `VolcanoPkg` and `asteroidsPkg` |
+| [rootstockos/UniXNU](https://github.com/rootstockos/UniXNU) (branch `asteroids`) | the UniXNU core fork the port builds with: v3/v4 boot images, the payload carried in the kernel image, bring-up patches, CI |
+| [rootstockos/NativeMetal](https://github.com/rootstockos/NativeMetal) (branch `asteroids`) | the Metal driver, with the Adreno 810 port; built separately and packaged by the runtime step |
 | [rootstockos/UniXNU-sm7635-common](https://github.com/rootstockos/UniXNU-sm7635-common) | the shared SM7635 profile (device format 2): CPUs, GIC, UFS and Adreno 810 resources |
 | this repository | `board.toml`, `dts/asteroids.dts`, kernel defconfigs, board XNU patches, device package (`kits/asteroids`), device scripts |
 
@@ -18,12 +18,12 @@ UniXNU's:
 
 | Module | Repository | Use |
 |---|---|---|
-| `drivers/ShengUfs` | [filipnavara/NativeUfs](https://github.com/filipnavara/NativeUfs) (branch `asteroids`) | UFS root in `userdata` |
-| `drivers/Adreno740` | [filipnavara/NativeAdreno](https://github.com/filipnavara/NativeAdreno) (branch `asteroids`) | Adreno 810 (gen8): GMU, ring, submits and the user client |
-| `drivers/ArmDTPlatform` | [filipnavara/ArmDTPlatform](https://github.com/filipnavara/ArmDTPlatform) (branch `asteroids`) | Platform expert; forwards the wall clock to the PMIC RTC (counter + offset on Data) |
+| `drivers/ShengUfs` | [rootstockos/NativeUfs](https://github.com/rootstockos/NativeUfs) (branch `asteroids`) | UFS root in `userdata` |
+| `drivers/Adreno740` | [rootstockos/NativeAdreno](https://github.com/rootstockos/NativeAdreno) (branch `asteroids`) | Adreno 810 (gen8): GMU, ring, submits and the user client |
+| `drivers/ArmDTPlatform` | [rootstockos/ArmDTPlatform](https://github.com/rootstockos/ArmDTPlatform) (branch `asteroids`) | Platform expert; forwards the wall clock to the PMIC RTC (counter + offset on Data) |
 | `drivers/ShengHidInput` | [UniXNU/ShengHidInput](https://github.com/UniXNU/ShengHidInput) | HID touch and buttons |
-| `drivers/GopFramebuffer` | [filipnavara/GopFramebuffer](https://github.com/filipnavara/GopFramebuffer) (branch `asteroids-27`: UniXNU's current driver with this board's scanout pipes; `asteroids` holds the iPadOS 17 fork) | GOP framebuffer, zero-copy scanout and the GPU copy presenter |
-| `kits/AdrenoFirmware` | [filipnavara/AdrenoFirmware](https://github.com/filipnavara/AdrenoFirmware) (branch `asteroids`) | GMU/HFI kit with the A8xx performance table and votes |
+| `drivers/GopFramebuffer` | [rootstockos/GopFramebuffer](https://github.com/rootstockos/GopFramebuffer) (branch `asteroids`: UniXNU's current driver with this board's scanout pipes; `archive/2026-12-22/ipados-17` holds the iPadOS 17 fork) | GOP framebuffer, zero-copy scanout and the GPU copy presenter |
+| `kits/AdrenoFirmware` | [rootstockos/AdrenoFirmware](https://github.com/rootstockos/AdrenoFirmware) (branch `asteroids`) | GMU/HFI kit with the A8xx performance table and votes |
 
 ## State (2026-12-02)
 
@@ -85,10 +85,10 @@ Check the repositories out next to each other. The board's own driver forks and 
 updates them and fetches the SoC profile pinned in `feeds.toml`.
 
 ```sh
-git clone --recursive -b asteroids-rebase-20261219 https://github.com/filipnavara/UniXNU
-git clone --recursive -b asteroids-resync https://github.com/filipnavara/UniXNU-asteroids
-git clone --recursive -b asteroids-a810 https://github.com/filipnavara/NativeMetal
-git clone --recursive -b asteroids-8gb https://github.com/filipnavara/uefi-asteroids
+git clone --recursive -b asteroids https://github.com/rootstockos/UniXNU
+git clone --recursive https://github.com/rootstockos/UniXNU-asteroids
+git clone --recursive -b asteroids https://github.com/rootstockos/NativeMetal
+git clone --recursive -b asteroids https://github.com/rootstockos/uefi-asteroids
 ```
 
 ### Requirements

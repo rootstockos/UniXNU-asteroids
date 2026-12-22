@@ -17,7 +17,7 @@ on:
       unixnu_ref:
         description: rootstockos/UniXNU ref (seed scripts)
         required: true
-        default: asteroids-dev
+        default: asteroids
       os_profile:
         description: OS profile whose OS volume seeds Data
         type: choice

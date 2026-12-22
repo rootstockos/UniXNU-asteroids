@@ -13,7 +13,7 @@ on:
       unixnu_ref:
         description: rootstockos/UniXNU ref (Turnip, bridge and Metal frontend sources)
         required: true
-        default: asteroids-dev
+        default: asteroids
       runner:
         description: Hosted runner (macos-26 is arm64; macos-26-intel when the arm64 pool has no capacity)
         type: choice
