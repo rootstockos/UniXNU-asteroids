@@ -448,8 +448,8 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 # IOMFBDisplay::framebuffer_pixel_format branch at the same place (0x184461928, dyld_shared_cache_arm64e.01 file offset 0x4061928, checked
 # 2026-11-13 in the D48 SystemOS cryptex 043-69270-710).
 text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5"]
-kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
-               "ml-timeout-lock-panic-scale=40", "armcpu-diagnostics=1", "native-source-storage=1", "native-ufs-root=1",
+kernel_args = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
+               "ml-timeout-lock-panic-scale=40", "native-source-storage=1", "native-ufs-root=1",
                "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=0", "offline-legacy-register=1", "offline-legacy-gop=1",
                "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
                "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "offline-hid-input=1", "offline-hid-home=1",
@@ -485,7 +485,7 @@ kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_
                # Bluetooth (the WCN6750 on QUPv3 wrapper 1 SE4: package/BluetoothProbe.cpp, drivers/QcaBluetooth for QCA_WCN6750), as
                # sheng's iPadOS 27 board: the kernel starts the controller and the OS's own bluetoothd (native-routed, from the add-on's
                # bluetooth-bin/) talks to it. log-bluetooth=1 adds the controller's log lines; 2 the boot capture rows.
-               "bluetooth=1", "log-bluetooth=1",
+               "bluetooth=1",
                # wpa_supplicant (an owner-trusted binary at /usr/libexec) fails AMFI's launch constraints, which only platform binaries
                # meet; UniXNU's zzyc-owner-skip-launch-constraints patch skips the check with this (sheng's board runs with it too).
                "no-lc=1"]

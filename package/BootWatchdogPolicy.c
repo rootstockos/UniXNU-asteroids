@@ -59,11 +59,13 @@ volatile int sheng_watchdog_policy_status=-1;
 // - owner-dataprotect=1: the unencrypted Data volume keeps the protection class a caller sets; PosterBoard found its store's class
 //   missing, judged it not viable and showed no wallpaper.
 // - disable-jobs=com.apple.cameracaptured: the camera capture daemon has no camera here and its Metal client failed in every boot.
-// - sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040: the DEVELOPMENT kernel's
+// - sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x311ec: the DEVELOPMENT kernel's
 //   preemption-disabled and interrupt-masked timing checks (their iPhone limits are 24 MHz tick counts: 625 us and 6.25 ms on this
-//   19.2 MHz timer; the GPU and display paths exceed them) and madvise's free-page zero filling, off as on a release kernel. The
-//   checks that find kernel defects (assertions 0x800, mapping list 0x4, process reference tracking 0x20000) stay on.
-char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040";
+//   19.2 MHz timer; the GPU and display paths exceed them) and madvise's free-page zero filling, off as on a release kernel. Also
+//   off, as on a release kernel: a backtrace stored for every process reference (0x20000), a walk of the page's whole mapping list on
+//   every unmap (0x4; a shared cache page is mapped by every process), the register access trace (0x100), compressor checksums (0x20),
+//   0x80 and 0x8. Assertions (0x800) stay on: that bit flips static_if sites, which the POST seal does not model.
+char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x311ec";
 // asteroids T16b: with the GPU addon (sheng-gpu-addon=1) its test daemon takes the bluetoothd job name (UniXNU's
 // build-adreno-metal-plugin.py: that job is RunAtLoad and was seen to run on every boot), so sheng-lite leaves that one label enabled.
 static const char lite_kept_for_addon[]="com.apple.bluetoothd";
