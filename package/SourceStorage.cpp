@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// asteroids: UniXNU/UniXNU-sheng 965460a package/SourceStorage.cpp, unchanged, for the iOS 27 source storage runtime (build-sheng-source-storage.py).
+// asteroids: UniXNU/UniXNU-sheng 965460a package/SourceStorage.cpp, with the call of boot_lab_early added, for the iOS 27 source storage runtime (build-sheng-source-storage.py).
 // Start the source-built UFS adapter after the original storage family loads.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -25,6 +25,10 @@ extern "C" const char *volatile native_ufs_root_failure;
 // minimal kernel does not include it; a weak definition keeps the archive
 // linkable and is replaced when the diagnostic component is built in.
 extern "C" __attribute__((weak)) void boot_progress_poll(void) {}
+// asteroids: BenchProbe.c defines it in lab kernels (mark-bootloader=1), before anything here can panic.
+// Without the lab's code nobody takes over the watchdog of a loader built with BOOT_GUARD, so it ends here.
+extern "C" int boot_reset_watchdog_off(char *text, unsigned cap);
+extern "C" __attribute__((weak)) void boot_lab_early(void) {char text[64]; boot_reset_watchdog_off(text, sizeof text);}
 // Starts the sheng-log writer (BootLog.c); the board page calls it when that page is built in.
 extern "C" void boot_log_tick(unsigned now);
 extern "C" volatile uint32_t boot_log_state, boot_log_rounds, boot_log_errors;
@@ -87,6 +91,7 @@ extern "C" void native_source_storage_start(void)
     if (!PE_parse_boot_argn("native-source-storage", &enabled, sizeof(enabled)) || enabled != 1 || attempted)
         return;
     attempted = true;
+    boot_lab_early();
     OSReturn status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
     if (status != kOSReturnSuccess)
         panic("SourceStorage: IOStorageFamily load failed %x", status);

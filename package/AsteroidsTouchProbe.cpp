@@ -30,6 +30,10 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#if ASTEROIDS_BENCH
+#include "BenchProbe.h"
+#include "TouchLog.h"
+#endif
 extern "C" {
 #include "GeniSpi.h"
 #include "QcomRpmh.h"
@@ -75,7 +79,7 @@ constexpr unsigned kHeader = 7, kReport = 84;
 constexpr uint8_t kRegReport = 0x01, kRegChipHi = 0xA3, kRegChipLo = 0x9F, kRegFirmware = 0xA6, kRegVendor = 0xA8;
 // The panel (display-coords 0 0 1080 2392) and TouchState's range.
 constexpr int kPanelW = 1080, kPanelH = 2392, kStateW = 30480, kStateH = 20320;
-constexpr unsigned kSlots = 12;
+constexpr unsigned kSlots = 12, kFingers = 10;
 
 struct Region {OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0;};
 bool mapRegion(uint64_t phys, uint64_t length, Region &region, bool readOnly) {
@@ -658,50 +662,64 @@ bool identify(Session &x) {
 }
 
 // ---- Stages 5-6: reports ----
-// Decoded contact in panel pixels.
+// Decoded contact in sixteenths of a panel pixel, as the panel gives it.
+constexpr int kPart = 16;
 struct Contact {int id, x, y;};
-unsigned decode(const uint8_t *b, unsigned &type, Contact *out) {
+// The fingers that touch in a frame, which is always the whole set; -1: not a frame to go by.
+int decode(const uint8_t *b, unsigned &type, Contact *out) {
     // b[0] is the first data byte (register 0x01's content).
     type = b[1] >> 4;
-    unsigned n = 0;
+    int n = 0;
     if (type == 2) {                     // protocol v2: count in b[1] & 15, 8-byte records from b[4]
         const unsigned count = b[1] & 15;
-        for (unsigned i = 0; i < count && i < 10 && n < kSlots; ++i) {
+        if (!count || count > kFingers) return -1;       // the last finger's lift is a record too
+        for (unsigned i = 0; i < count; ++i) {
             const uint8_t *r = b + 4 + 8 * i;
+            if ((r[2] >> 4) >= kFingers) return -1;
             if ((r[0] >> 6) == 1) continue;  // lifted
             out[n].id = r[2] >> 4;
-            out[n].x = (((r[0] & 15) << 12) | (r[1] << 4) | (r[4] >> 4)) / 16;
-            out[n].y = (((r[2] & 15) << 12) | (r[3] << 4) | (r[4] & 15)) / 16;
+            out[n].x = (((r[0] & 15) << 12) | (r[1] << 4) | (r[4] >> 4));
+            out[n].y = (((r[2] & 15) << 12) | (r[3] << 4) | (r[4] & 15));
             ++n;
         }
     } else if (type == 0) {              // legacy: 6-byte records from b[2], 12-bit pixels, event in the top bits of x, id 15 ends
-        for (unsigned i = 0; i < 10 && n < kSlots; ++i) {
+        for (unsigned i = 0; i < kFingers; ++i) {
             const uint8_t *r = b + 2 + 6 * i;
             const int id = r[2] >> 4;
             if (id >= 15) break;
             if ((r[0] >> 6) == 1) continue;  // lifted
             out[n].id = id;
-            out[n].x = ((r[0] & 15) << 8) | r[1];
-            out[n].y = ((r[2] & 15) << 8) | r[3];
+            out[n].x = (((r[0] & 15) << 8) | r[1]) * kPart;
+            out[n].y = (((r[2] & 15) << 8) | r[3]) * kPart;
             ++n;
         }
-    }
+    } else return -1;
     return n;
 }
+// What to publish after a frame: its fingers, or -1 to leave them as they are. A frame with a wrong checksum or without sense says nothing
+// about the fingers; it used to lift them all. Ten in a row do, so that none stays down for good.
+constexpr unsigned kSenseless = 10;
+int accept(int decoded, bool checksum, unsigned &senseless) {
+    if (checksum && decoded >= 0) {senseless = 0; return decoded;}
+    return ++senseless < kSenseless ? -1 : 0;
+}
+// The panel numbers its fingers from 0, and an unused finger collection of the HID report is all zeros: contact 0, not touching, at 0,0.
+// IOHIDEventDriver goes by the contact, not by the collection, so when another finger had left, the zeros behind it lifted finger 0 there.
+constexpr int kFirstContact = 1;
 void publish(Session &x, const Contact *c, unsigned n) {
     uint32_t seq = __atomic_load_n(&native_touch_seq, __ATOMIC_RELAXED);
     __atomic_store_n(&native_touch_seq, seq + 1, __ATOMIC_RELEASE);
     __asm__ volatile("dmb ish" ::: "memory");
     for (unsigned i = 0; i < n; ++i) {
-        int px = c[i].x, py = c[i].y, w = kPanelW, h = kPanelH;
-        if (x.orient & 1) {const int t = px; px = py; py = t; w = kPanelH; h = kPanelW;}
+        int px = c[i].x, py = c[i].y, w = kPanelW * kPart, h = kPanelH * kPart;
+        if (x.orient & 1) {const int t = px; px = py; py = t; const int side = w; w = h; h = side;}
         if (x.orient & 2) px = w - 1 - px;
         if (x.orient & 4) py = h - 1 - py;
         if (px < 0) px = 0;
         if (py < 0) py = 0;
         native_touch_xs[i] = static_cast<int>(int64_t(px) * kStateW / w);
         native_touch_ys[i] = static_cast<int>(int64_t(py) * kStateH / h);
-        native_touch_ids[i] = c[i].id;
+        native_touch_ids[i] = c[i].id + kFirstContact;
     }
     native_touch_count = n;
     __asm__ volatile("dmb ish" ::: "memory");
@@ -709,10 +727,31 @@ void publish(Session &x, const Contact *c, unsigned n) {
     native_touch_published();
     ++x.published;
 }
+#if ASTEROIDS_BENCH
+// Lab images: the played gesture's step, at the end of each round. A real contact (published just before) ends it.
+constexpr int kBenchContact = 11;   // the panel numbers its fingers 0..9
+void benchStep(Session &x, bool realFinger) {
+    Contact c[2] = {{kBenchContact, 0, 0}, {}};
+    unsigned n = 1;
+    const int step = bench_round(realFinger, &c[0].x, &c[0].y);
+    if (step == BENCH_CONTACT && bench_pinch(&native_bench->player.t)) {     // the numbers the panel would give; -1: published as 0, as once
+        const bench_player &p = native_bench->player;
+        c[0].id = p.t.kind == BENCH_PINCH_OLD ? -kFirstContact : 0;
+        c[1] = {c[0].id + 1, p.second_x, p.second_y};
+        n += p.second;
+    }
+    for (Contact &finger : c) {finger.x *= kPart; finger.y *= kPart;}      // gestures are in pixels
+    if (step == BENCH_CONTACT) publish(x, c, n);
+    else if (step == BENCH_LIFT) publish(x, nullptr, 0);
+}
+#endif
 void reportLoop(Session &x, bool publishing) {
+#if ASTEROIDS_BENCH
+    if (publishing) bench_start();
+#endif
     mark(x, 50);
     uint8_t frame[kReport];
-    unsigned logged = 0, lastPublished = 0;
+    unsigned logged = 0, lastPublished = 0, senseless = 0;
     uint64_t round = 0;
     uint64_t lastRead = 0;
     // T47b: the controller pulses the line (nm70: the first touch-down read the level high), so let TLMM latch falling edges:
@@ -737,6 +776,9 @@ void reportLoop(Session &x, bool publishing) {
             ++x.skipped;
             if (!(round % 10)) rows(x);
             if (!(round % 1000)) logSummary("loop", x);
+#if ASTEROIDS_BENCH
+            if (publishing) benchStep(x, false);
+#endif
             IOSleep(10);
             continue;
         }
@@ -749,29 +791,39 @@ void reportLoop(Session &x, bool publishing) {
                 // All 0xFF: idle, or the firmware just (re)started.
                 ++x.idle;
                 if (frame[0] == 0xff) ++x.initFrames;
+#if ASTEROIDS_BENCH
+                touch_log_note(TOUCH_LOG_RESTARTED | (latched ? TOUCH_LOG_LATCHED : 0) | (rc ? TOUCH_LOG_CHECKSUM : 0), frame);
+#endif
                 if (publishing && lastPublished) {publish(x, nullptr, 0); lastPublished = 0;}
             } else {
                 Contact c[kSlots];
                 unsigned type = 0;
-                const unsigned n = decode(frame, type, c);
+                const int fingers = accept(decode(frame, type, c), !rc, senseless);
+                const unsigned n = fingers > 0 ? fingers : 0;
+#if ASTEROIDS_BENCH
+                touch_log_note((latched ? TOUCH_LOG_LATCHED : 0) | (rc ? TOUCH_LOG_CHECKSUM : 0) | (fingers < 0 ? TOUCH_LOG_LEFT_OUT : 0), frame);
+#endif
                 x.lastType = type; x.lastCount = n;
                 memcpy(x.last, frame, sizeof x.last);
-                if (n) {++x.active; x.lastX = c[0].x; x.lastY = c[0].y;}
+                if (n) {++x.active; x.lastX = c[0].x / kPart; x.lastY = c[0].y / kPart;}
                 if (n && !lastPublished && !x.gateOff) {   // a touch-down: was it signalled on the line?
                     if (lineLow) ++x.downLow; else ++x.downHigh;
                     if (safety) {++x.gateMiss; x.gated = false; x.gateOff = true;}
                 }
                 if (logged < 32) {
                     ++logged;
-                    IOLog("ASTEROIDS TOUCH: frame %u type %x n %u %d,%d raw %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                          x.reads, type, n, n ? c[0].x : -1, n ? c[0].y : -1, frame[0], frame[1], frame[2], frame[3], frame[4],
+                    IOLog("ASTEROIDS TOUCH: frame %u type %x n %d %d,%d raw %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                          x.reads, type, fingers, n ? c[0].x / kPart : -1, n ? c[0].y / kPart : -1, frame[0], frame[1], frame[2], frame[3], frame[4],
                           frame[5], frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
                 }
-                if (publishing && (n || lastPublished)) {publish(x, c, n); lastPublished = n;}
+                if (publishing && fingers >= 0 && (n || lastPublished)) {publish(x, c, n); lastPublished = n;}
             }
         }
         if (!(round % 10)) rows(x);
         if (!(round % 1000)) logSummary("loop", x);   // every ~10 s
+#if ASTEROIDS_BENCH
+        if (publishing) benchStep(x, lastPublished != 0);
+#endif
         IOSleep(10);
     }
 }

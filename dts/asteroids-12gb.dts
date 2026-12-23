@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Nothing Phone (3a), 12 GB: the board with the whole 9 GiB high bank (board.toml variant 12gb-256gb).
+/include/ "asteroids.dts"
+
+/ {
+    memory@8c0000000 {
+        reg = <0x8 0xc0000000 0x2 0x3fe00000>;
+    };
+};

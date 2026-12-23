@@ -1,0 +1,86 @@
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+index 111a523..6b3f803 100644
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -553,7 +553,8 @@ LCK_GRP_DECLARE(trust_cache_lck_grp, "trust_cache_lck_grp");
+ decl_lck_rw_data(, trust_cache_rt_lock);
+ 
+ /* Immutable part of the runtime */
+-SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t) trust_cache_rt_storage;
++/* Lab driver: not read only, because AMFI links a module loaded after lockdown into a list head stored here. */
++TrustCacheRuntime_t trust_cache_rt_storage;
+ SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t*) trust_cache_rt = &trust_cache_rt_storage;
+ 
+ /* Mutable part of the runtime */
+@@ -810,6 +811,15 @@ xnu_check_trust_cache_runtime_for_uuid(
+ 
+ #endif /* CONFIG_SPTM */
+ 
++#include <kern/locks.h>
++#include <libkern/crypto/rsa.h>
++#include <libkern/crypto/sha2.h>
++#include <mach-o/loader.h>
++#include <sys/kauth.h>
++#include <sys/random.h>
++#include "lab_driver_key.inc"
++#include "lab_driver.inc"
++
+ kern_return_t
+ check_trust_cache_runtime_for_uuid(
+ 	const uint8_t check_uuid[kUUIDSize])
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 8cef4f2..d793017 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -86,6 +86,7 @@
+ #include <stdbool.h>
+ #include <stdatomic.h>
+ #include <libkern/amfi/amfi.h>
++#include <mach-o/loader.h>
+ 
+ extern void Debugger(const char *message);
+ 
+@@ -163,6 +164,9 @@ struct cs_hash {
+ 	cs_md_final         cs_final;
+ };
+ 
++extern bool lab_driver_noted(const uint8_t cdhash[20]);
++extern void lab_driver_admit(const uint8_t cdhash[20], uint8_t hash_type, const char *identifier, bool entitlements, uint32_t file_type);
++
+ uint8_t
+ cs_hash_type(
+ 	struct cs_hash const * const cs_hash)
+@@ -4851,6 +4855,17 @@ ubc_cs_blob_add(
+ 	tmp_blob.csb_ro_addr = blob_ro;
+ 	tmp_blob.csb_vnode = vp;
+ 
++	/* Lab driver (bsd/kern/lab_driver.inc): a hash the lab key approved becomes trusted here if the file is the driver bundle. */
++	if (lab_driver_noted(tmp_blob.csb_cdhash)) {
++		struct mach_header header = {0};
++		int unread = 0;
++		int failed = vn_rdwr(UIO_READ, vp, (caddr_t)&header, sizeof(header), base_offset, UIO_SYSSPACE, 0,
++		    vfs_context_ucred(vfs_context_kernel()), &unread, vfs_context_proc(vfs_context_kernel()));
++		lab_driver_admit(tmp_blob.csb_cdhash, cs_hash_type(tmp_blob.csb_hashtype), csblob_get_identity(&tmp_blob),
++		    tmp_blob.csb_entitlements_blob != NULL || tmp_blob.csb_der_entitlements_blob != NULL,
++		    failed || unread || header.magic != MH_MAGIC_64 ? 0 : header.filetype);
++	}
++
+ 	/* AMFI needs to see the current blob state at the RO address */
+ 	zalloc_ro_update_elem(ZONE_ID_CS_BLOB, blob_ro, &tmp_blob);
+ 
+diff --git a/bsd/miscfs/bindfs/bind_subr.c b/bsd/miscfs/bindfs/bind_subr.c
+--- a/bsd/miscfs/bindfs/bind_subr.c
++++ b/bsd/miscfs/bindfs/bind_subr.c
+@@ -284,6 +284,12 @@
+ 	vnfs_param.vnfs_filesize   = 0; // set this to 0 since we should only be shadowing non-regular files
+ 	vnfs_param.vnfs_cnp        = cnp;
+ 	vnfs_param.vnfs_flags      = VNFS_ADDFSREF;
++	/* Lab images: the driver under the add-on view is replaced while the phone runs. A name in the cache would go on leading to the old file,
++	 * and the source file's own changes do not reach this entry. The root vnode is made before the mount has its private data. */
++	if (!root && MOUNTTOBINDMOUNT(mp) != NULL && (MOUNTTOBINDMOUNT(mp)->bindm_flags & BINDM_FORCE_ROOT) &&
++	    strcmp(vfs_statfs(mp)->f_mntfromname, "/private/var/ngpu/addons") == 0) {
++		vnfs_param.vnfs_flags |= VNFS_CANTCACHE;
++	}
+ 
+ 	error = vnode_create_ext(VNCREATE_FLAVOR, VCREATESIZE, &vnfs_param, vpp, VNODE_CREATE_DEFAULT);
+ 	if (error == 0) {

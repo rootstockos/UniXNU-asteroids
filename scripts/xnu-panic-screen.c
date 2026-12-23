@@ -222,6 +222,13 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   u32 row, col;
 
   __asm__ volatile ("msr daifset, #15");
+  /* The first panic takes the text buffer before anything that can park or fault (no frame buffer, an old marker, the fill): the
+   * watchdog thread ends its pings at the first byte (BootReset.c), so the hardware restarts the phone. The message replaces the '?'. */
+  g.log = 0;
+  if (PANIC_TEXT && *(volatile u8 *)PANIC_TEXT == 0) {
+    g.log = (u8 *)PANIC_TEXT;
+    *(volatile u8 *)PANIC_TEXT = '?';
+  }
   g.base = (u8 *)v->v_baseaddr;
   g.rb   = v->v_rowbytes;
   g.w    = v->v_width;
@@ -238,7 +245,6 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   }
   g.x = 0;
   g.y = g.h / 8;
-  g.log = 0;
   g.logn = 0;
   for (row = g.y; row < g.h; row++) {
     for (col = 0; col < g.w; col++) {
@@ -247,10 +253,7 @@ __attribute__((noreturn, used, section(".text.b_main"))) void panic_screen_main 
   }
   g.y += 8;
   /* The board's live banner keeps showing this text after the next swap paints over the screen (BootProgress.c,
-   * boot_progress_panic_text). The first panic's text is kept: a buffer that already holds one is left alone. */
-  if (PANIC_TEXT && *(volatile u8 *)PANIC_TEXT == 0) {
-    g.log = (u8 *)PANIC_TEXT;
-  }
+   * boot_progress_panic_text). The first panic's text is kept: a buffer that already held one is left alone (above). */
   format (&g, fmt, args);
   g.log = 0;
   __asm__ volatile ("dsb sy");

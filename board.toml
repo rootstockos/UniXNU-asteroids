@@ -380,6 +380,11 @@ BUILDID_STRING = "asteroids-bringup"
 # uke's value (SHA-384 of "UkeBringup.BootSet.v1\0"), kept for parity with the port that boots past this point.
 boot-manifest-hash = "5fd2fc139b688ddf071aa815c1ea75d26bcd994a528cf02e365661eab5139ec7b580d63ca9319e218962a2236f23faca"
 
+[adt.chosen.u32]
+# Dots per inch, for the display driver's dot-pitch (package/LegacyDisplayProbe.cpp). Stock device tree, both panels of the 3a:
+# qcom,mdss-pan-physical-width-dimension 71 and -height-dimension 157 (mm) for 1080 x 2392: 386.4 and 387.0. 0: not named to iOS.
+display-dot-pitch = 387
+
 [adt.product.string]
 model = "nothing,asteroids"
 
@@ -440,6 +445,9 @@ archives = [
 ]
 
 [os_overrides."ios-27.0.1-24A446".payload]
+# Lab images (UNIXNU_LIVE_ACCESS): what the kernel must contain to go into one, the UI tests' side (package/BenchProbe.c) and the signed
+# driver swap (the lab-driver patch, UNIXNU_EXTRA_PATCHES).
+live_kernel_marks = ["ASTEROIDS BENCH", "UniXNU lab driver v1"]
 # The arm64e fileset kernel (about 96 MB) makes the payload volume larger than iPadOS 17's 80 MiB; the wallpaper overlays and the
 # launchd cache in the add-on take it past 112 MiB.
 size_mib = 128
@@ -447,13 +455,64 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 # The render server composites in 8-bit BGRA (see the iPadOS 27 payload): the iPhone17,4 cache has QuartzCore's
 # IOMFBDisplay::framebuffer_pixel_format branch at the same place (0x184461928, dyld_shared_cache_arm64e.01 file offset 0x4061928, checked
 # 2026-11-13 in the D48 SystemOS cryptex 043-69270-710).
-text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5"]
-kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
-               "ml-timeout-lock-panic-scale=40", "armcpu-diagnostics=1", "native-source-storage=1", "native-ufs-root=1",
+# The brightness slider, two more in CoreBrightness (dyld_shared_cache_arm64e.38), which backboardd runs:
+# - -[BrightnessSystemInternal initBLControl:] (0x22aa60138): `b.eq` to VMBLControl when IsVirtualDevice is set, a control for a virtual
+#   machine's host that knows no slider and never asks the panel. NOP: the control for a real panel (BLControl).
+# - ___DisplaySetProperty, DisplaySyncBrightnessTransactions (0x22a9f3290): `cset w8, ne` becomes `mov w8, #0`, so CoreBrightness steps its
+#   fades with its own timer and not with a CADisplayLink inside backboardd, which never fired on fuxi (its fades stood still).
+# The picture of an app that iOS shows while the app opens, one in SplashBoard (dyld_shared_cache_arm64e.67), which SpringBoard runs:
+# - +[XBApplicationSnapshotManifestImpl _outputFormatForSnapshot:] (0x2ace06e64): `ldrb w9, wideColorDisplay` becomes `mov w9, #1`, so a new
+#   picture is always saved as an ASTC texture (.ktx), as on iPhones with a P3 screen. We report sRGB (artwork-display-gamut), and there iOS
+#   saves opaque pictures as JPEG for the hardware decoder of those iPhones. Without one SpringBoard's main thread decoded it in every
+#   opening: 23-26 ms and 1518 page faults of a gap of about 175 ms. The flag is this function's own: nothing else gets wide color. Pictures
+#   load by their content, so old JPEGs and these textures work with and without this line.
+# The wallpaper behind the home screen, one in SpringBoard (dyld_shared_cache_arm64e.36):
+# - -[SBHomeScreenController _updateRequireWallpaperRasterization] (0x224b35a68): `cbz w8`, the branch that gives the request for a rasterized
+#   wallpaper back when no blur needs it, becomes a NOP: the request is made at the first call and kept. The render server then keeps the
+#   drawn wallpaper and uses that picture; without it nearly every home screen frame drew its 6 layers again (3.3-4.4 ms of GPU time), and
+#   each gesture had one pass of 10-12 ms that makes the picture. Costs about 10 MB. A wallpaper that moves would get slower by this.
+# - CA::Render::CompressedImage::new_image_with_texture_data (0x1844ca560): CoreAnimation takes no compressed texture on a virtual device
+#   (IsVirtualDevice, true here because of vmm-present) and has the CPU unpack it. The branch becomes a NOP; the check of
+#   DeviceSupportsASTC behind it stays.
+# Kept instead of made again at every use, on SpringBoard's main thread:
+# - -[CCUIOverlayStatusBarPresentationProvider cleanupForDismissal], its block for every module (0x2245d3f90, ControlCenterUI): `mov x2, #0`
+#   becomes `mov x2, #2`, the value the opening sets: UIKit keeps the modules' glass while Control Center is hidden. With 0 it was dropped at
+#   every closing and made again at every opening, 15-24 ms of a gap of about 170 ms. The first opening still makes it.
+# - -[SBHLibraryViewController setShouldPrewarmContent:] (0x1c4f9e194, SpringBoardHome): `b.ne` becomes `b.lo`, so the App Library beside the
+#   last page is prepared once and stays prepared. Every swipe towards it prepared it again, 7.5 ms in the middle of the gesture.
+# - -[SBFluidSwitcherViewController _updateHomeScreenContentRequirement] (0x224b025a8, SpringBoard): the call of
+#   endRequiringContentForReason: becomes a NOP, so the icons, the dock and the widgets stay in place behind an open app. They were hidden
+#   after every opening and brought back at every closing, 15-17 ms before its first picture. Widgets still pause under an app: that goes
+#   by the icon occlusion reasons, not by this.
+# - -[SBSwitcherController updateWindowVisibilityForSwitcherContentController:] (0x224b2784c, SpringBoard): the question isWindowVisible gets
+#   the answer 1, so the switcher's window, which carries the open app, is hidden only while the phone is locked and no longer on the home
+#   screen. Showing it again took part of every opening of an app (0-15 ms, 9 on average).
+# Pictures that Apple ships only for P3 screens, two in CoreUI (dyld_shared_cache_arm64e.15), which every app runs:
+# - -[CUICatalog _private_resolvedRenditionKeyFromThemeRef:...] (0x1bb4c5da0, seven instructions): asked for P3, the lookup tries sRGB when there
+#   is no P3 picture; asked for sRGB, it gives up. The system image of the iPhone17,4 carries 4295 pictures only in P3 (the needle of Maps'
+#   compass, most of Messages' pictures), and we report sRGB (artwork-display-gamut), so they were missing. Now each of the two falls
+#   back to the other: `cbz x22` goes and the value set is `eor x2, x22, #1` instead of 0. Asked for P3 nothing changes. The pictures are
+#   16 bits per channel; the screen still counts as sRGB, so layers stay 8-bit. The two lines belong together: one alone breaks the lookup.
+text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5",
+               "dyld_shared_cache_arm64e.38,2660138,c0030054,1f2003d5",
+               "dyld_shared_cache_arm64e.38,25f3290,e8079f1a,08008052",
+               "dyld_shared_cache_arm64e.67,4a06e64,09a55339,29008052",
+               "dyld_shared_cache_arm64e.36,4735a68,88020034,1f2003d5",
+               "dyld_shared_cache_arm64e.01,40ca560,08030037,1f2003d5",
+               "dyld_shared_cache_arm64e.36,41d3f90,020080d2,420080d2",
+               "dyld_shared_cache_arm64e.17,4b9e194,41000054,43000054",
+               "dyld_shared_cache_arm64e.36,47025a8,721cd794,1f2003d5",
+               "dyld_shared_cache_arm64e.36,472784c,e1ccd694,20008052",
+               "dyld_shared_cache_arm64e.15,30c5da0,960200b4e00313aafe952e951f0016eb,e00313aaff952e951f0016eb21020054",
+               "dyld_shared_cache_arm64e.15,30c5db0,0102005411060094,c20240d2e00313aa"]
+# The line may have 1000 characters. Left out because they change nothing here: gpu-irq=1, offline-hid-home=1, gpu-dcvs-up=85 and
+# offline-key-events=1 (the defaults in the one place that reads each), and memlimit-scale and cs-lazy, which no code of this OS's kernel reads.
+kernel_args = ["offline-legacy-unit-scale=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
+               "ml-timeout-lock-panic-scale=40", "native-source-storage=1", "native-ufs-root=1",
                "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=0", "offline-legacy-register=1", "offline-legacy-gop=1",
                "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
-               "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "offline-hid-input=1", "offline-hid-home=1",
-               "touch-hid=1", "buttons=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "memlimit-scale=4", "cpufreq=4",
+               "offline-legacy-phase=4", "aks=1", "aks-sls=3", "offline-hid-input=1",
+               "touch-hid=1", "buttons=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "cpufreq=4",
                "vsync=120", "asteroids-panel=3", "disable-watchdogd=1", "lite=1",
                # Wi-Fi (WCN6750, drivers/Ath11kWifi on the WPSS, package/AsteroidsWifi.cpp): wifid, Settings' networks and joins (porting.toml network).
                "wifi=5",
@@ -462,19 +521,20 @@ kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_
                # drivers/GopFramebuffer asteroids). It needs the 8-bit framebuffer of the text fixup below: half-float frames fall back to
                # the GPU copy (fb-gpu=1). Earlier on 27 every frame was half float, so no swap was flipped.
                "dpu-scanout=2", "dpu-linux=1", "dpu-flush=1",
-               "gpu-addon=1", "fb-gpu=1", "gpu-dcvs=1", "gpu-dcvs-min=6", "gpu-dcvs-max=7", "gpu-dcvs-thermal=1",
+               "gpu-addon=1", "fb-gpu=1",
+               # The GPU's clock: between level 6 (763 MHz) and 7 (895 MHz) while it works, level 3 when idle. A touch holds level 6 for
+               # 250 ms, the level is picked for a 75 % busy GPU, and more than 85 % asks for the ceiling. Measured against 0,1000,6,9,85,50
+               # on one start: 854 instead of 1038 MHz on average, 2-4 C cooler, at most 7 % fewer frames.
+               "gpu-dcvs=1", "gpu-dcvs-min=6", "gpu-dcvs-max=7", "gpu-dcvs-idle=3", "gpu-dcvs-thermal=1",
+               "gpu-dcvs-boost-level=6", "gpu-dcvs-boost-ms=250", "gpu-dcvs-target=75",
+               # The GPU starts at once instead of after 10 s (the default): it is up before backboardd asks for it. chronod gave up after 5 s.
+               "gpu-start-ms=0",
                # The GPU BO pool is wired out of XNU's 4.75 GiB at boot (default 1536 MiB) but peaked at 237 MiB (nm86), while the VM
                # evicted the file cache and re-read 8 GiB of root in 158 s; a BO past the pool comes from the system.
-               "gpu-pool-mib=512",
-               # Lazy code-signature checks (patches/xnu-12377-cslazy): authenticate each 16 KiB signed block when one of its 4 KiB
-               # pages is first validated, instead of reading and hashing the whole file when its signature is added. Without
-               # it launchd reads the whole 5.25 GB dyld shared cache at every boot (nm88: 5252 MB; nm89 with it: 42 MB). Only 4 KiB
-               # kernels derive 4 KiB hashes; with 16 KiB pages (UniXNU sets XNU_NATIVE_CS_HASH_CACHE=0) signatures are checked
-               # natively and the flag does nothing (pg16k: launchd 39 MB).
-               "cs-lazy=1",
-               # GPU interrupts go to the driver's completion pass (gpu-irq=1; fence waits sleep instead of spinning) and the CP stamps every job
+               "gpu-pool-mib=256",
+               # GPU interrupts go to the driver's completion pass (gpu-irq, on by default; fence waits sleep instead of spinning) and the CP stamps every job
                # (gpu-timeline=1, the [gpu jobs]/[gpu long]/[gpu slow] rows). irq1 2026-11-13: d1 throttled windows 1623 -> 13.
-               "gpu-irq=1", "gpu-timeline=1",
+               "gpu-timeline=1",
                # The speakers (and microphone) through the audio DSP, as on iPadOS 17 (T40k-spk-sd1): the kernel's audio service, which the
                # add-on's audio server plug-in opens. sheng's iPadOS 27 board runs it the same way; adsp=2 (the DSP) is the package default.
                "audio=1",
@@ -485,10 +545,15 @@ kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_
                # Bluetooth (the WCN6750 on QUPv3 wrapper 1 SE4: package/BluetoothProbe.cpp, drivers/QcaBluetooth for QCA_WCN6750), as
                # sheng's iPadOS 27 board: the kernel starts the controller and the OS's own bluetoothd (native-routed, from the add-on's
                # bluetooth-bin/) talks to it. log-bluetooth=1 adds the controller's log lines; 2 the boot capture rows.
-               "bluetooth=1", "log-bluetooth=1",
+               "bluetooth=1",
                # wpa_supplicant (an owner-trusted binary at /usr/libexec) fails AMFI's launch constraints, which only platform binaries
                # meet; UniXNU's zzyc-owner-skip-launch-constraints patch skips the check with this (sheng's board runs with it too).
                "no-lc=1"]
+
+[os_overrides."ios-27.0.1-24A446".payload.display]
+# The panel's pixels across. display-dot-pitch and display-corner-radius are given for a picture of this size; with ui-points the tool
+# converts both.
+panel_width = 1080
 
 [os_overrides."ios-27.0.1-24A446".payload.runtime]
 tool = "scripts/build-boot-runtime.py"
@@ -533,6 +598,14 @@ bluetooth_target = "ios27"
 # The compositor's multi-tile passes in SYSMEM. Without VSC binning every GMEM tile replays every draw and loads/stores its slice; 96%
 # of backboardd's area was in passes of 17+ tiles. nm66: jobs over 16 ms 13.6% -> 4.2%, GPU ms per megapixel -18%.
 NATIVE_METAL_PREFER_SYSMEM_1X = "1"
+# The compositor draws its screen buffers compressed and copies what changed to the surface (NativeMetal, NMV2ScanTwin): GPU ms per frame
+# -20 to -45% in every gesture. A job's own variables win over launchctl setenv, so this is only the default: NATIVE_METAL_SCANOUT_TWIN=0 or 1
+# in the environment decides over it.
+NATIVE_METAL_SCANOUT_TWIN_DEFAULT = "1"
+# Fills and pictures that a later opaque draw of the same pass covers completely are not drawn (NativeMetal): 1 is fills only, 3 both.
+# app.close, first GPU job: 20.1 -> 15.6 ms with 3. The default only, as above: NATIVE_METAL_DROP_HIDDEN=0, 1 or 3 in the environment
+# decides over it. A driver that does not know the name ignores it.
+NATIVE_METAL_DROP_HIDDEN_DEFAULT = "3"
 
 [os_overrides."ios-27.0.1-24A446".payload.adt]
 chip_id = "8140"
@@ -553,6 +626,11 @@ artwork-display-gamut = "sRGB"   # P3 made WebKit/SpringBoard render wide-color 
 artwork-dynamic-displaymode = "0"
 graphics-featureset-class = "APPLE9"
 graphics-featureset-fallbacks = "APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0"
+
+[os_overrides."ios-27.0.1-24A446".adt.product.bytes]
+# Two u32, numerator and denominator, in points: 100 px at scale 3. Stock overlay FrameworksResCommon_Sys_Asteroids.apk, rounded_corner_radius
+# 100px; the outline in its config_mainDisplayShape fits a circle of 99.5 px at 45 degrees. Without it iOS takes square corners.
+display-corner-radius = "6400000003000000"
 
 [os_overrides."ios-27.0.1-24A446".adt.chosen.u32]
 # This SoC has no CTRR: kernel text stays writable by hardware.
@@ -701,3 +779,30 @@ kernel-ctrr-to-be-enabled = 0
 [os_overrides."ipados-27.0.1-24A446"]
 # The iPadOS 17 identity: its boot manifest hash.
 remove = ["adt.chosen.bytes"]
+
+# ---- The 12 GB / 256 GB phone: ./unixnu ... --variant 12gb-256gb, merged over everything above. The board as written
+# is the 8 GB / 128 GB phone. The board name gives the variant its own output directory, out/asteroids-12gb-256gb. ---------------------------------
+[variants."12gb-256gb".board]
+name = "asteroids-12gb-256gb"
+description = "Nothing Phone (3a), 12 GB / 256 GB"
+
+# uefi-asteroids: the memory map with the whole 9 GiB high bank; without it the bank ends at 0xA00000000, as on the 8 GB phone.
+[variants."12gb-256gb".firmware.defines]
+HIGH_DRAM_12GB = "1"
+
+[variants."12gb-256gb".device_tree]
+source = "device:dts/asteroids-12gb.dts"
+
+[variants."12gb-256gb".userdata]
+last_lba = 0x3a8bffa                   # 58940851 blocks, 224.84 GiB (native-ufs-probe=10, 2026-10-23)
+
+[variants."12gb-256gb".payload]
+dram_size = "0x23FE00000"              # the whole bank, 0x8C0000000-0xAFFE00000
+
+# owned_memory_size stays at 4.75 GiB, the window iOS 27 is known to boot with. 6 GiB (0x180000000) ran iPadOS 17 on
+# a 12 GB unit (T64) and fits the bootstrap tables: at 16 KiB one L2 page maps 64 GiB, so it takes 4 of the 8 pages. To use it, set
+# payload.adt.owned_memory_size here and "kern.maxvnodes" = 99328 (memory/64K + 1024) in the OS overrides; only the payload changes.
+
+# The Data store ends below the 1 GiB log reserve; beside the 15.14 GiB root image of iOS 27 the partition has room for 208.7 GiB.
+[variants."12gb-256gb".os_overrides."ios-27.0.1-24A446".payload.runtime]
+data_gib = 200

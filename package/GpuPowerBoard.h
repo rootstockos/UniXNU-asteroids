@@ -897,6 +897,7 @@ static inline void gpb_hw_init(const struct gpb_gx_io *io, struct gpb_hw *h) {
 #define GPB_SCM_PAS_IS_SUPPORTED 0x07u
 #define GPB_SCM_INFO_IS_CALL_AVAIL 0x01u
 #define GPB_SCM_INTERRUPTED 1u
+#define GPB_SCM_EBUSY ((uint64_t)-12)   // QCOM_SCM_V2_EBUSY: retry after a pause
 #define GPB_SCM_ARGS_1 0x01u                    // one value
 #define GPB_SCM_ARGS_3 0x03u                    // three values
 #define GPB_SCM_ARGS_INIT_IMAGE 0x82u           // a value, then a read-write buffer

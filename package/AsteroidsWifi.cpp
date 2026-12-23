@@ -922,7 +922,7 @@ void wifiThread(void *, wait_result_t) {
     if (uint8_t m[6]; boardMac(m)) publishMac(m, false);
     // The WPSS comes up on the ADSP thread once the firmware partition is readable: wait for its "ready" (up to three minutes).
     for (unsigned waited = 0; native_wpss_stats[0] < 7; waited += 250) {
-        if (native_wpss_stats[0] < 0 || waited >= 180000) {fail(StWpss, native_wpss_stats[0]); return;}
+        if ((asteroids_wpss_decided && native_wpss_stats[0] < 0) || waited >= 180000) {fail(StWpss, native_wpss_stats[0]); return;}
         IOSleep(250);
     }
     gRxLock = IOLockAlloc();

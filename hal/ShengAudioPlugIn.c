@@ -51,7 +51,14 @@ static CFStringRef deviceUID(void) {return codecMode() ? CFSTR("Codec") : CFSTR(
 static ShengAudioControl *gControl;
 static int16_t *gOut, *gIn;
 static UInt32 gIoUsers;
-static Float32 gVolume = 1.0f;   // the volume control's scalar (slider position)
+// The element the volume control answers for. iOS 27's VirtualAudio builds the built-in speaker's volume control for output element 4, as
+// it does the mute, and asks the device for its decibel range and value there. With the control on the main element it found none: the
+// route counted as one without a volume, so the volume buttons showed no bar, the slider did not move and nothing was ever set.
+// audio-volume-element=0 (kernel argument, through the service) puts it back on the main element.
+static UInt32 gVolumeElement = kAudioObjectPropertyElementMain;
+// The volume in dB, exactly as it was set, so that reading it back gives the same number. Until iOS sets one: a quarter of the range down.
+static Float32 gVolumeDb = -9.0f;
+static Float32 toScalar(Float32 db);
 static Float64 gHostTicksPerFrame;
 static void setHostClock(void);
 
@@ -73,6 +80,14 @@ static int connectService(void) {
         if (CFGetTypeID(transport) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)transport, kCFNumberSInt32Type, &gTransport);
         CFRelease(transport);
     }
+    if (codecMode()) {
+        gVolumeElement = 4;
+        CFTypeRef element = IORegistryEntryCreateCFProperty(service, CFSTR("ShengAudioVolumeElement"), kCFAllocatorDefault, 0);
+        if (element) {
+            if (CFGetTypeID(element) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)element, kCFNumberSInt32Type, &gVolumeElement);
+            CFRelease(element);
+        }
+    }
     kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0, &gConnect);
     IOObjectRelease(service);
     if (kr != KERN_SUCCESS) return -1;
@@ -86,6 +101,16 @@ static int connectService(void) {
     gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
     setHostClock();
     return 0;
+}
+static ShengAudioVolume *volumeRecord(void) {return gControl ? (ShengAudioVolume *)((uint8_t *)gControl + SHENG_AUDIO_VOLUME_OFFSET) : NULL;}
+static uint32_t hostMs(void) {return (uint32_t)((Float64)mach_absolute_time() / gHostTicksPerFrame / (kRate / 1000.0));}
+static void noteVolume(int32_t value) {
+    ShengAudioVolume *v = volumeRecord();
+    if (!v) return;
+    const uint32_t n = v->events % SHENG_AUDIO_VOLUME_EVENTS;
+    v->event[n].ms = hostMs();
+    v->event[n].value = value;
+    v->events += 1;
 }
 static kern_return_t call(uint32_t selector) {return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;}
 
@@ -181,7 +206,9 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     if (gControl) {
         ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
         diag->loads += 1;
-        diag->volume_milli = (UInt32)(gVolume * 1000.0f);
+        diag->volume_milli = (UInt32)(toScalar(gVolumeDb) * 1000.0f);
+        volumeRecord()->element = gVolumeElement;
+        volumeRecord()->millidb = (int32_t)(gVolumeDb * 1000.0f);
     }
     return 0;
 }
@@ -224,19 +251,26 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
 static const Float32 kMinDb = -36.0f;
 static Float32 toDb(Float32 scalar) {const Float32 r = 1.0f - (scalar < 0 ? 0 : scalar > 1 ? 1 : scalar); return kMinDb * r * r;}
 static Float32 toScalar(Float32 db) {return db <= kMinDb ? 0.0f : db >= 0 ? 1.0f : 1.0f - sqrtf(db / kMinDb);}
-static Float32 gain(void) {return gVolume <= 0.0f || gMuted ? 0.0f : powf(10.0f, toDb(gVolume) / 20.0f);}
+// Attenuation only: 0 dB, the top of the range, is the level the speakers always played at.
+static Float32 gain(void) {const Float32 db = gVolumeDb; return db <= kMinDb || gMuted ? 0.0f : db >= 0.0f ? 1.0f : powf(10.0f, db / 20.0f);}
 
 static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 size, const void *data) {
     if (o == kVolume && size >= sizeof(Float32)) {
         Float32 v = *(const Float32 *)data;
-        if (a->mSelector == kAudioLevelControlPropertyDecibelValue) v = toScalar(v);
-        else if (a->mSelector != kAudioLevelControlPropertyScalarValue) return kAudioHardwareUnknownPropertyError;
-        gVolume = v < 0 ? 0 : v > 1 ? 1 : v;
+        if (a->mSelector == kAudioLevelControlPropertyScalarValue) v = toDb(v);
+        else if (a->mSelector != kAudioLevelControlPropertyDecibelValue) return kAudioHardwareUnknownPropertyError;
+        if (isnan(v)) return kAudioHardwareIllegalOperationError;
+        v = v < kMinDb ? kMinDb : v > 0 ? 0 : v;
+        const Boolean same = v == gVolumeDb;
+        gVolumeDb = v;
         if (gControl) {
             ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
-            diag->volume_milli = (UInt32)(gVolume * 1000.0f);
+            diag->volume_milli = (UInt32)(toScalar(v) * 1000.0f);
             diag->volume_sets += 1;
+            volumeRecord()->millidb = (int32_t)(v * 1000.0f);
         }
+        if (same) return 0;
+        noteVolume((int32_t)(v * 1000.0f));
         AudioObjectPropertyAddress changed[2] = {{kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
                                                  {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
         gHost->PropertiesChanged(gHost, kVolume, 2, changed);
@@ -244,7 +278,11 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
     }
     if (o == kMute && codecMode() && a->mSelector == kAudioBooleanControlPropertyValue) {
         if (size < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-        gMuted = *(const UInt32 *)data != 0;
+        const Boolean muted = *(const UInt32 *)data != 0, same = muted == gMuted;
+        gMuted = muted;
+        if (gControl) {volumeRecord()->mute_sets += 1; volumeRecord()->muted = muted;}
+        if (same) return 0;
+        noteVolume(muted ? SHENG_AUDIO_VOLUME_MUTED : SHENG_AUDIO_VOLUME_UNMUTED);
         AudioObjectPropertyAddress changed = {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
         gHost->PropertiesChanged(gHost, kMute, 1, &changed);
         return 0;
@@ -428,9 +466,9 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kDevice);
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case kAudioControlPropertyScope: REPLY(AudioObjectPropertyScope, kAudioObjectPropertyScopeOutput);
-        case kAudioControlPropertyElement: REPLY(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
-        case kAudioLevelControlPropertyScalarValue: REPLY(Float32, gVolume);
-        case kAudioLevelControlPropertyDecibelValue: REPLY(Float32, toDb(gVolume));
+        case kAudioControlPropertyElement: REPLY(AudioObjectPropertyElement, gVolumeElement);
+        case kAudioLevelControlPropertyScalarValue: REPLY(Float32, toScalar(gVolumeDb));
+        case kAudioLevelControlPropertyDecibelValue: REPLY(Float32, gVolumeDb);
         case kAudioLevelControlPropertyDecibelRange: REPLY(AudioValueRange, ((AudioValueRange){kMinDb, 0.0}));
         case kAudioLevelControlPropertyConvertScalarToDecibels:
             if (inDataSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
@@ -618,6 +656,13 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
                 const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
                 gZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
                 gZeroSeed++;
+                ShengAudioVolume *v = volumeRecord();
+                const uint32_t n = v->plays % SHENG_AUDIO_VOLUME_PLAYS;
+                v->play[n].start_ms = hostMs();
+                v->play[n].end_ms = 0;
+                v->play[n].peak_mix = v->play[n].peak_out = 0;
+                v->play[n].millidb = v->millidb;
+                v->plays += 1;
             }
         }
     }
@@ -629,7 +674,11 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     (void)d; (void)client;
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
-    if (gIoUsers && --gIoUsers == 0) {call(ShengAudioStopOutput); call(ShengAudioStopInput);}
+    if (gIoUsers && --gIoUsers == 0) {
+        call(ShengAudioStopOutput); call(ShengAudioStopInput);
+        ShengAudioVolume *v = volumeRecord();
+        if (v && v->plays) v->play[(v->plays - 1) % SHENG_AUDIO_VOLUME_PLAYS].end_ms = hostMs();
+    }
     pthread_mutex_unlock(&gLock);
     return 0;
 }
@@ -706,6 +755,12 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         for (UInt32 i = 0; i < 2 * frames; ++i) {const Float32 v = fabsf(src[i]); if (v > peak) peak = v;}
         const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);
         if (p > diag->mix_peak) diag->mix_peak = p;
+        ShengAudioVolume *volume = volumeRecord();
+        if (volume->plays) {
+            const uint32_t n = (volume->plays - 1) % SHENG_AUDIO_VOLUME_PLAYS, out = (uint32_t)((Float32)p * g);
+            if (p > volume->play[n].peak_mix) {volume->play[n].peak_mix = p; volume->play[n].millidb = volume->millidb;}
+            if (out > volume->play[n].peak_out) volume->play[n].peak_out = out;
+        }
         // The audio server runs more than one IO context on the device (i539: 65291 writes of 1024 frames in a 600 s run, 2.3 times the
         // frames that played), each with its own mix. Each is added to what the ring holds, so a context writing silence does not replace
         // another one's sound; the service clears every period it takes.

@@ -31,6 +31,10 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include "GpuDcvs.h"
+#if ASTEROIDS_BENCH
+#include "BenchProbe.h"
+#endif
 extern "C" {
 #include "GpuPowerBoard.h"
 }
@@ -572,6 +576,11 @@ void gpuSurvey() {
     gGpuReady = !bad;
     native_gpu_power_stage = gGpuReady ? 0xbb : 0xbf;
 }
+// The last word of the power-up page, which nothing uses (the list is 1,480 bytes): a GPU program that could write into the private pages leaves
+// its value here (kern.gpu_faults), and harms nothing if the protection should be off.
+extern "C" uint32_t asteroids_gpu_page_mark() {
+    return gGpuCpu[3] ? *reinterpret_cast<volatile uint32_t *>(gGpuCpu[3] + GpuPageBytes - 4) : 0;
+}
 // Mode 13: gpb_hw_init over the same adapter, now allowed to write the GPU block. Nothing starts the CP.
 void gpuHwInit() {
     native_gpu_power_stage = 0xc0;
@@ -587,6 +596,16 @@ void gpuHwInit() {
     IOLog("ASTEROIDS GPU: hw_init check %08x %08x %08x %08x %08x %08x %08x %08x\n", h.check[0], h.check[1], h.check[2],
           h.check[3], h.check[4], h.check[5], h.check[6], h.check[7]);
     IOLog("ASTEROIDS GPU: hw_init rbbm=%08x int=%08x cp_int=%08x xoclk0=%08x\n", h.rbbm, h.int_status, h.cp_global, h.xoclk0);
+    // The privileges the private pages rely on (GpuPowerBoard.h step 7): 6f on BR, f on BV, as the registers hold them.
+    uint32_t apriv[2] = {};
+    if (!h.failed) {
+        for (unsigned i = 0; i < 2; ++i) {
+            gxWrite(nullptr, GPB_WIN_GPU, GPB_GPU_REG(A810_CP_APERTURE_CNTL_HOST), (i ? A810_PIPE_BV : A810_PIPE_BR) << A810_CP_APERTURE_CNTL_HOST_PIPEID_SHIFT);
+            gxRead(nullptr, GPB_WIN_GPU, GPB_GPU_REG(A810_CP_APRIV_CNTL_PIPE), &apriv[i]);
+        }
+        gxWrite(nullptr, GPB_WIN_GPU, GPB_GPU_REG(A810_CP_APERTURE_CNTL_HOST), 0);
+    }
+    IOLog("ASTEROIDS GPU: hw_init apriv br=%x bv=%x, kernel pages %s\n", apriv[0], apriv[1], native_adreno_private_pages ? "private" : "open");
     native_gpu_power_stage = h.failed ? 0xcf : 0xc9;
 }
 // Mode 14: the rest of a8xx hw_init through cp_init, then one command. The secure-mode exit (zap shader or
@@ -769,6 +788,9 @@ void gpuTimeFences() {
         const uint64_t at = gSubmitAt[f & 255];
         gSubmitAt[f & 255] = 0;
         if (!at) {native_gpu_time[15] = native_gpu_time[15] + 1; continue;}
+#if ASTEROIDS_BENCH
+        bench_job(at, now);
+#endif
         uint64_t start = at;
         if (gLastDoneAt > at) {uint64_t q = 0; absolutetime_to_nanoseconds(gLastDoneAt - at, &q); gQueuedNs += q; start = gLastDoneAt;}
         else if (gLastDoneAt) {uint64_t idle = 0; absolutetime_to_nanoseconds(at - gLastDoneAt, &idle); gIdleNs += idle;}
@@ -922,9 +944,16 @@ ScmReply scmCall(const char *what, uint32_t svc, uint32_t cmd, uint32_t arginfo,
     IOLog("ASTEROIDS GPU: zap scm %s (%08x %02x %llx %llx %llx)\n", what, gpb_scm_fn(svc, cmd), arginfo, a0, a1, a2);
     uint64_t r[8] = {gpb_scm_fn(svc, cmd), arginfo, a0, a1, a2, 0, 0, 0};
     ScmReply out{};
+    unsigned busy = 0;
     for (;;) {
         uint64_t x[8] = {r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]};
         sheng_smc_call(x);
+        if (x[0] == GPB_SCM_EBUSY && busy < 20) {   // another driver's call is running (the DSP and WiFi images load at the same time)
+            ++busy;
+            r[0] = gpb_scm_fn(svc, cmd); r[6] = 0;
+            IOSleep(30);
+            continue;
+        }
         if (x[0] != GPB_SCM_INTERRUPTED || out.again >= 1000) {out.status = x[0]; out.value = x[1]; break;}
         ++out.again;
         r[0] = GPB_SCM_INTERRUPTED; r[6] = x[6];
@@ -1736,7 +1765,10 @@ void irqAttach() {
 // which T34 kept below the top three because nothing throttles the GPU for temperature yet. asteroids T40e: `sheng-gpu-dcvs-idle`
 // (default 1, 264 MHz) is the level after the idle drop, below the floor, which then applies only while there is work (or the wake
 // boost runs): with the board's floor at level 6 the GPU otherwise sat at 763 MHz with nothing to draw. Each change is the boot's HFI
-// GX_BW_PERF_VOTE with that level's bandwidth.
+// GX_BW_PERF_VOTE with that level's bandwidth. The rules themselves are in GpuDcvs.h (host test: package/live/tests/dcvs_host.cpp).
+// `gpu-dcvs-boost-level` (default 0, the ceiling) is the level a touch holds: load still goes above it, the thermal cap still below.
+// `gpu-dcvs-target` (default 50) is the busy share the level is picked for and `gpu-dcvs-up` (default 85) the one that asks for the
+// ceiling at once: with a target of 50 % any frame over a third of its time goes to the top whatever the touch level is.
 extern "C" {
 // [0] 1 running, [1] level now, [2] changes, [3] failed votes, [4] busy % over the last 10 s, [5..12] % of those 10 s at the eight
 // highest levels (2..9, 362..1050 MHz on the 3a's bin), [13] touch boosts, [14] wake boosts (sheng's layout, which BootLog.c reads)
@@ -1773,11 +1805,6 @@ bool gpuVote(unsigned level) {
     native_gpu_perf_vote[0] = perf; native_gpu_perf_vote[1] = bw;
     native_gpu_mhz = uint32_t(gpuMHz(perf));
     return true;
-}
-unsigned gpuLevelFor(uint64_t mhz, unsigned ceiling) {
-    unsigned l = 1;
-    while (l < ceiling && gpuMHz(l) < mhz) ++l;
-    return l;
 }
 // asteroids T45: GPU thermal ceiling (`gpu-dcvs-thermal=1`). The governor reads the SM7635's two TSENS v2 controllers (stock DT
 // tsens0@c228000 / tsens1@c229000, SROT at c222000 / c223000; read-only, no interrupt) every 16th window (~256 ms) and lowers its
@@ -1840,6 +1867,34 @@ int32_t tsensSample(const TsensWindows &w, volatile int32_t *s) {
 }
 }  // namespace
 extern "C" volatile uint32_t native_adreno_submit_ibs[4] __attribute__((weak_import));   // [0] submissions (NativeAdrenoSubmit.cpp)
+// For the CPUs' DDR vote (MemVotes.h): the SH0 and MC0 commands of the GPU's bandwidth row `level`, as the GMU sends them. ACV, the
+// third resource, is the GPU's own; MC0 closes the request, so it carries the commit bit even where the table leaves that to ACV.
+extern "C" unsigned native_gpu_ddr_votes(unsigned level, uint32_t *addresses, uint32_t *values) {
+    if (native_gpu_cmd_db_status[1] != 0x0c0330dbu || native_gpu_cmd_db_status[2] != ShengGmuDbSuccess || native_gpu_cmd_db_status[3] || gStartup.ddr_count < 2 || !level ||
+        level >= gStartup.bandwidth_count) return 0;
+    for (unsigned j = 0; j < 2; ++j) {addresses[j] = gStartup.ddr_addresses[j]; values[j] = gStartup.ddr_data[level][j];}
+    values[1] |= 1u << 30;
+    return addresses[0] && addresses[1] ? 2 : 0;
+}
+// The rest of a request with the DDR's performance mode (DdrVote.h), from the phone's command database: the eight bytes of a BCM's aux data
+// are u32 unit, u16 width, u8 VCD, u8 reserved.
+extern "C" bool native_gpu_ddr_acv(uint32_t *address, uint8_t *vcd) {
+    if (native_gpu_cmd_db_status[1] != 0x0c0330dbu || native_gpu_cmd_db_status[2] != ShengGmuDbSuccess || native_gpu_cmd_db_status[3] || gStartup.ddr_count != 3 ||
+        !gVoteInputs.acv.address || gVoteInputs.acv.address != gStartup.ddr_addresses[2]) return false;
+    const ShengGmuBcmInput *const bcm[3] = {&gVoteInputs.sh0, &gVoteInputs.mc0, &gVoteInputs.acv};
+    for (unsigned i = 0; i < 3; ++i) {
+        if (bcm[i]->aux.bytes != 8) return false;
+        vcd[i] = bcm[i]->aux.data[6];
+    }
+    *address = gVoteInputs.acv.address;
+    return true;
+}
+// MHz of the level counted in native_gpu_dcvs[5 + slot].
+extern "C" uint32_t native_gpu_dcvs_mhz(unsigned slot) {
+    if (gStartup.gpu_count < 2 || gStartup.gpu_count > 16) return 0;
+    const unsigned top = unsigned(gStartup.gpu_count) - 1, level = (top > 8 ? top - 7 : 1) + slot;
+    return level <= top ? uint32_t(gpuMHz(level)) : 0;
+}
 void gpuDcvsThread(void *, wait_result_t) {
     if (gStartup.gpu_count < 2 || gStartup.gpu_count > 16) return;
     const unsigned top = unsigned(gStartup.gpu_count) - 1;
@@ -1852,18 +1907,26 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned idleLevel = bootArg("gpu-dcvs-idle", 1);
     if (idleLevel < 1) idleLevel = 1;
     if (idleLevel > floor) idleLevel = floor;
+    GpuDcvsTune boot = {};
+    boot.floor = floor; boot.ceiling = ceiling; boot.boostLevel = bootArg("gpu-dcvs-boost-level", 0);
+    boot.up = bootArg("gpu-dcvs-up", 85); boot.target = bootArg("gpu-dcvs-target", 50);
+    if (boot.up < kGpuDcvsMinUp || boot.up > 100) boot.up = 85;
+    if (boot.target < kGpuDcvsMinTarget || boot.target > kGpuDcvsMaxTarget) boot.target = 50;
+    const unsigned boostMs = bootArg("gpu-dcvs-boost-ms", 1000);
+    nanoseconds_to_absolutetime((uint64_t)boostMs * 1000000, &boot.boostAbs);
+    GpuDcvsTune tune = boot;
     const unsigned base = top > 8 ? top - 7 : 1;   // the eight highest levels go to [5..12]
     unsigned cur = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : ceiling;
     native_gpu_dcvs[0] = 1; native_gpu_dcvs[1] = cur; native_gpu_windows[7] = ceiling;
-    uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
-    uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[16] = {};
-    unsigned down = 0, hold = 0;
+    uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time();
+    uint64_t winBusy = 0, winNs = 0, atLevel[16] = {};
+    GpuDcvsState state = {};
+    state.cur = cur; state.idleSince = lastT;
     uint32_t lastSubmits = &native_adreno_submit_ibs ? native_adreno_submit_ibs[0] : 0;
-    uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
-    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 1000) * 1000000, &boostAbs);
-    nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
+    GpuDcvsTimes times = {};
+    nanoseconds_to_absolutetime(80000000ull, &times.idleAbs);
+    nanoseconds_to_absolutetime(50000000ull, &times.wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
-    bool idle = false;
     // T45: thermal ceiling (see native_gpu_thermal above)
     TsensWindows tsens = {};
     volatile int32_t *therm = nullptr;
@@ -1880,6 +1943,23 @@ void gpuDcvsThread(void *, wait_result_t) {
     }
     for (;;) {
         IOSleep(16);
+#if ASTEROIDS_BENCH
+        // Settings held for a test (kern.bench_governor); without one, or when its time is over, those of the boot arguments.
+        if (native_bench && !native_bench->boot_governor.version)
+            native_bench->boot_governor = {BENCH_VERSION, boot.boostLevel, boostMs, boot.floor, boot.ceiling, boot.up, boot.target, 0};
+        bench_governor held;
+        tune = boot;
+        if (bench_governor_held(&held)) {
+            tune.boostLevel = held.boost_level; tune.floor = held.floor; tune.ceiling = held.ceiling; tune.up = held.up; tune.target = held.target;
+            nanoseconds_to_absolutetime((uint64_t)held.boost_ms * 1000000, &tune.boostAbs);
+            gpuDcvsFit(tune, top, gpuMHz, BENCH_MAX_GPU_MHZ);
+        }
+        if (tune.ceiling != ceiling) {
+            ceiling = tune.ceiling; native_gpu_windows[7] = ceiling;
+            lim = gpuDcvsLimit(ceiling, tier, thermMin);
+            if (therm) therm[8] = tier ? int32_t(lim) : 0;
+        }
+#endif
         if (therm && (tick++ & 15) == 0) {
             const int32_t temp = tsensSample(tsens, therm);
             unsigned next = tier;
@@ -1892,8 +1972,7 @@ void gpuDcvsThread(void *, wait_result_t) {
                 tier = next; therm[10] = therm[10] + 1;
                 if (int32_t(tier) > therm[11]) therm[11] = int32_t(tier);
             }
-            lim = ceiling > tier ? ceiling - tier : 1;
-            if (tier && lim < thermMin) lim = thermMin < ceiling ? thermMin : ceiling;
+            lim = gpuDcvsLimit(ceiling, tier, thermMin);
             therm[8] = tier ? int32_t(lim) : 0;
         }
         gpuTimeFences();
@@ -1906,6 +1985,12 @@ void gpuDcvsThread(void *, wait_result_t) {
         lastBusy = busy; lastT = t;
         if (!ns) continue;
         winBusy += busyNs; winNs += ns; atLevel[cur] += ns;
+#if ASTEROIDS_BENCH
+        if (native_bench) {
+            native_bench->s.gpu_busy_ns += busyNs; native_bench->s.gpu_level_ns[cur] += ns;
+            native_bench->s.gpu_level_mhz[cur] = uint32_t(gpuMHz(cur));
+        }
+#endif
         // T40e2: activity is new submissions or a busy share over 2 % of the window. busyNs > 0 || rptr != wptr never settled on the 3a:
         // 4 submissions in two minutes at 0 % busy and the idle drop never fired (T40e2 log, 63-194 s).
         const uint32_t submits = &native_adreno_submit_ibs ? native_adreno_submit_ibs[0] : 0;
@@ -1918,48 +2003,26 @@ void gpuDcvsThread(void *, wait_result_t) {
             native_gpu_windows[b] = native_gpu_windows[b] + 1;
             if (b == 4 && cur == lim) native_gpu_windows[5] = native_gpu_windows[5] + 1;
         }
-        const uint64_t need = busyNs * gpuMHz(cur) * 2 / ns;
-        runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
-        if (runNs / 1000000 > native_gpu_windows[6]) native_gpu_windows[6] = (uint32_t)(runNs / 1000000);
-        unsigned want = cur;
-        if (busyNs * 100 > ns * 85 || runNs >= 50000000ull) {
-            want = lim;
-        } else if (gpuLevelFor(need * 11 / 10, lim) > cur) {
-            want = gpuLevelFor(need * 11 / 10, lim);
-        } else if (active) {
-            if (cur > floor && need * 10 <= gpuMHz(cur - 1) * 8) {
-                if (++down >= 4 + hold) want = cur - 1;
-            } else {
-                down = 0;
-            }
-        } else {
-            uint64_t idleNs = 0;
-            absolutetime_to_nanoseconds(t - idleSince, &idleNs);
-            if (idleNs >= 80000000ull) want = idleLevel;
+        const uint32_t reports = &native_hid_input_events ? native_hid_input_events[6] : touches;
+        const GpuDcvsWindow window = {t, ns, busyNs, active, reports != touches};
+        touches = reports;
+        GpuDcvsEvents events = {};
+        state.cur = cur;
+        unsigned want = gpuDcvsStep(tune, state, window, times, gpuMHz, lim, idleLevel < tune.floor ? idleLevel : tune.floor, events);
+        if (state.runNs / 1000000 > native_gpu_windows[6]) native_gpu_windows[6] = (uint32_t)(state.runNs / 1000000);
+        if (events.touchBoost) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+        if (events.wakeBoost) native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
+#if ASTEROIDS_BENCH
+        if (const uint32_t pin = bench_gpu_pin()) {   // a clock held for a test: the highest level up to it; the thermal cap below still wins
+            want = 1;
+            while (want < ceiling && gpuMHz(want + 1) <= pin) ++want;
         }
-        if (active) idleSince = t;
-        if (!active && want == idleLevel) idle = true;
-        if (active && idle) {
-            idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
-        }
-        if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
-            touches = native_hid_input_events[6];
-            if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-            touchEnd = t + boostAbs;
-        }
-        if (t < touchEnd) want = lim;
-        else if (t < wakeEnd) {
-            const unsigned wake = gpuLevelFor(gpuMHz(cur) * 2 > 578 ? gpuMHz(cur) * 2 : 578, lim);
-            if (want < wake) want = wake;
-        }
-        // The floor holds while there is work or the wake boost runs; only an idle GPU goes below it.
-        const unsigned low = active || t < wakeEnd || t < touchEnd ? floor : idleLevel;
-        if (want < low) want = low;
+#endif
         if (want > lim) {if (therm) therm[9] = therm[9] + 1; want = lim;}   // the thermal cap wins over the floor
         if (want != cur) {
-            if (gpuVote(want)) {hold = want > cur; cur = want; native_gpu_dcvs[1] = cur; native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;}
+            if (gpuVote(want)) {state.hold = want > cur; cur = want; native_gpu_dcvs[1] = cur; native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;}
             else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
-            down = 0;
+            state.down = 0;
         }
         if (winNs >= 10000000000ull) {
             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);
@@ -1975,7 +2038,10 @@ void startGpuDcvs() {
     IOLog("ASTEROIDS GPU: dcvs started at level %u (%u MHz)\n", native_gpu_perf_vote[0], native_gpu_mhz);
 }
 void probeThread(void *, wait_result_t) {
-    IOSleep(10000);   // after the console and the late probes, as uke does
+    // After the console and the late probes, as uke does. The display server waits for the GPU: every second here is one of the start.
+    unsigned wait = 10000;
+    PE_parse_boot_argn("gpu-start-ms", &wait, sizeof wait);
+    IOSleep(wait > 60000 ? 60000 : wait);
     native_gpu_power_stage = 2;
     unsigned have = 0;
     for (unsigned w = 0; w < GPB_WINDOWS; ++w) {

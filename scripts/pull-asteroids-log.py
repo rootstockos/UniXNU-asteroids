@@ -19,8 +19,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BLOCK = 4096
 LOG_BLOCKS = 8192
-# board.toml [userdata]: the partition in 4096-byte LBAs.
-USERDATA_FIRST, USERDATA_LAST = 0x256248, 0x1cc0ffa   # 128 GB unit (256 GB: 0x3a8bffa)
 
 
 def adb(*args, check=True):
@@ -35,7 +33,11 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     if adb('shell', 'id -u').decode().strip() != '0':
         sys.exit('adb shell is not root: enable ADB in LineageOS Recovery')
-    partition = USERDATA_LAST - USERDATA_FIRST + 1
+    # The log is at the end of userdata, whose size differs between the 128 GB and 256 GB units: ask the phone.
+    size = adb('shell', f'blockdev --getsize64 {args.device}').decode().strip()
+    if not size.isdigit() or int(size) % BLOCK or int(size) <= LOG_BLOCKS * BLOCK:
+        sys.exit(f'cannot read the size of {args.device}: {size or "no answer"}')
+    partition = int(size) // BLOCK
     # The window goes to the phone's /tmp first and comes over with adb pull: a 32 MiB exec-out stream broke partway on this host's USB link.
     remote = '/tmp/asteroids-log.bin'
     # The shell can end with status 255 after dd has finished (the link drops as the session closes), so the copy is checked by its size.

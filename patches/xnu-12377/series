@@ -43,3 +43,11 @@ zzzzzzzzzh-board-ls-store-keep.patch
 # UniXNU's native-4k-bootstrap-capacity now reserves 34 bootstrap table pages (>7 GiB windows); this board's 4.75 GiB window needs 16,
 # and the 72 KiB more does not fit the iOS 27 kernel's __DATA_CONST.
 zzzzzzzzzi-board-bootstrap-tables-16.patch
+# The PMK8550 RTC driver's IOKit entry, missing from UniXNU's xnu-12377 table, and a floor for the restored clock.
+zzzzzzzzzj-board-rtc-start.patch
+# dasd, gamed and others find their resources in /usr/libexec again (the overlay of zzzzzzzzzc hid the system's entries from readdir).
+zzzzzzzzzk-board-libexec-listing.patch
+# defaults-match=0: AppleImage4 does not start on /defaults, where it waits for ever for an AES accelerator and keeps IOKit busy. Off by default.
+zzzzzzzzzl-board-defaults-match.patch
+# Per-process memory limits up to 32 MB are doubled (kern.memlimit_small_factor, memlimit-small=1: off).
+zzzzzzzzzn-board-small-memlimits.patch

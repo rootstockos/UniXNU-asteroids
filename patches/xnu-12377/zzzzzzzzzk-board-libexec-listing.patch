@@ -1,0 +1,57 @@
+asteroids: /usr/libexec is listed in full although the Wi-Fi supplicant's overlay lies over it (zzzzzzzzzc). A union mount other than the
+root's reported the end of the directory after the upper one (native-union-readdir-eof.patch), and libc's readdir stops there. CFBundle
+lists the directory of a program to find its resources, so dasd (freezer_app_ranking_model.mlmodelc) and gamed (GKCentralCache.momd) got
+nil for files that exist, and aborted at every start. The other overlays keep the short listing. libexec-list=0 switches this off.
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8804,6 +8804,7 @@
+ 		kfree_data(path, 256);
+ 	}
+ }
++extern mount_t native_union_full_listing;       /* vfs_syscalls.c */
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8862,6 +8863,15 @@
+ 	    wifi_bin_point, sizeof(wifi_bin_point), "/usr/libexec/launchd_cache_loader",
+ 	    "/usr/libexec/unixnu-wpa_supplicant", &wifi_bin_stage, &wifi_bin_status);
+ 	printf("wifi: service executable mount stage %d status %d\n", wifi_bin_stage, wifi_bin_status);
++	/* Programs in /usr/libexec look for their resources by listing it (CFBundle): readdir has to go on into the system's directory. The
++	 * overlay adds one new name, so nothing is listed twice. Boot argument libexec-list=0 restores the short listing. */
++	uint32_t libexec_list = 1;
++	vnode_t libexec = NULLVP;
++	PE_parse_boot_argn("libexec-list", &libexec_list, sizeof(libexec_list));
++	if (libexec_list && wifi_bin_stage == 5 && !vnode_lookup(wifi_bin_point, 0, &libexec, vfs_context_current())) {
++		native_union_full_listing = vnode_mount(libexec);
++		vnode_put(libexec);
++	}
+ 	/* Standard system paths retain launchd policy and dyld library lookup. */
+ 	uint32_t bluetooth_enabled = 0;
+ 	if (PE_parse_boot_argn("bluetooth", &bluetooth_enabled, sizeof(bluetooth_enabled)) && bluetooth_enabled == 1) {
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -11152,6 +11152,8 @@
+  * Read a block of directory entries in a file system independent format.
+  */
+ #if CONFIG_UNION_MOUNTS
++/* A union mount other than the root's whose directory is listed together with the one below it (kern_exec.c sets it). */
++mount_t native_union_full_listing = NULL;
+ /*
+  * Measurement (sheng macOS run34): the outcome of continuing a union directory in the one below it, for the first 48 switches:
+  * the upper directory, lookup_traverse_union's error, the step that failed (1 not a directory, 2 MAC open check, 3 vnode_ref,
+@@ -11309,9 +11311,11 @@
+ 	 * union overlays preserve single-load semantics.
+ 	 */
+ 	if (*eofflag && (vp->v_mount->mnt_flag & MNT_UNION) &&
+-	    vp->v_mount->mnt_vnodecovered != NULLVP && (vp->v_mount->mnt_vnodecovered->v_flag & VROOT) &&
++	    vp->v_mount->mnt_vnodecovered != NULLVP &&
++	    (vp->v_mount == native_union_full_listing ||
++	    ((vp->v_mount->mnt_vnodecovered->v_flag & VROOT) &&
+ 	    vp->v_mount->mnt_vnodecovered->v_mount != NULL &&
+-	    (vp->v_mount->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS) &&
++	    (vp->v_mount->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS))) &&
+ 	    (user_ssize_t)bufsize != uio_resid(auio)) {
+ 		*eofflag = 0;
+ 	}

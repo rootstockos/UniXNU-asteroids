@@ -7,6 +7,8 @@ build-boot-runtime.py merges its job into the OS launchd cache and adds its trus
 WPSS image and board data are read from the firmware partition in place), so nothing else is staged, except for unattended testing:
 UNIXNU_WIFI_JOIN names a local file (the network name on the first line, its key on the second) that goes to wifi-test/join.txt, which
 the board joins with wifi-aj=1. Never set for a release: the file holds a network key.
+UNIXNU_LIVE_ACCESS names an ssh-ed25519 public key and adds the live access (build-live-access.py): a root shell over Wi-Fi for the
+holder of the private key. Off when unset, and never set for a release.
 
     build-wifi-userspace.py OUTPUT ios27
 """
@@ -63,7 +65,7 @@ job = {"Label": "org.unixnu.wifi.supplicant", "ProgramArguments": [
 (out / "daemons/org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(job))
 # The one-shot icon store reset (package/IconCacheReset.c) rides on this add-on's bin/ and daemons/ (the board's only iOS 27 channel for
 # owner jobs): it clears iconservicesagent's store once per generation. Bump ICON_CACHE_GENERATION to drop the store on every phone again.
-ICON_CACHE_GENERATION = "6"
+ICON_CACHE_GENERATION = os.environ.get("UNIXNU_ICON_CACHE_GENERATION", "8")
 sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
 reset = out / "bin/unixnu-icon-cache-reset"
 subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-O2", "-Wall", "-Werror",
@@ -74,6 +76,12 @@ subprocess.run(["codesign", "--verify", "--strict", reset], check=True)
 (out / "daemons/org.unixnu.icon-cache.reset.plist").write_bytes(plistlib.dumps({
     "Label": "org.unixnu.icon-cache.reset", "ProgramArguments": ["/usr/libexec/unixnu-icon-cache-reset", ICON_CACHE_GENERATION],
     "RunAtLoad": True, "LaunchOnlyOnce": True, "UserName": "root"}))
+live = os.environ.get("UNIXNU_LIVE_ACCESS")
+live_report = None
+if live:
+    live_report = json.loads(subprocess.run([sys.executable, root / "scripts/build-live-access.py", out, Path(live).resolve()],
+                                            check=True, stdout=subprocess.PIPE, text=True).stdout)
+    print("LAB IMAGE: live access (root shell over Wi-Fi) is included; do not release this build")
 files = [path for name in ("bin", "etc/wifi", "daemons") for path in sorted((out / name).rglob("*")) if path.is_file()]
 (out / "report.json").write_text(json.dumps({
     "built": True, "target": args.target, "cdhash": match[1], "hardware_verified": False,
@@ -81,6 +89,7 @@ files = [path for name in ("bin", "etc/wifi", "daemons") for path in sorted((out
     "firmware_prefix": "wifi-test" if join else None,
     "daemons_prefix": "daemons",
     "join_test": bool(join),
+    "live_access": live_report,
     "files": {str(path.relative_to(out)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files},
     "supplicant": json.loads((component / "out/wpa-ios/report.json").read_text())}, indent=2) + "\n")
 print(f"staged signed native Wi-Fi service: {out}; CDHash {match[1]}" + ("; with the join test's network" if join else ""))

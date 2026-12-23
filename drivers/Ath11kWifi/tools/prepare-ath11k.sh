@@ -193,10 +193,17 @@ old3 = '\tcase ATH11K_STATE_RESTARTING:\n\t\tar->state = ATH11K_STATE_RESTARTED;
 assert s.count(old3) == 1, "mac.c restarting mark"
 s = s.replace(old3, '\tcase ATH11K_STATE_RESTARTING:\n\t\tar->state = ATH11K_STATE_RESTARTED;\n\t\tath11k_mac_wait_reconfigure(ab);\n'
               '\t\tclear_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);\n', 1)
+# mac80211 flushes with the wiphy mutex held, and the shim's dispatcher runs no ordinary work while a mutex is held: the work that sends
+# the queued management frame waited for the flush, and the flush for the frame, until its 5 s timeout. Flushing that work first lets it
+# run, as ath12k's flush does (wiphy_work_flush).
+old4 = '\tif (drop)\n\t\treturn;\n\n\tath11k_mac_flush_tx_complete(ar);\n'
+assert s.count(old4) == 1, "mac.c flush mark"
+s = s.replace(old4, '\tif (drop)\n\t\treturn;\n\n\tflush_work(&ar->wmi_mgmt_tx_work);\n\tath11k_mac_flush_tx_complete(ar);\n', 1)
 assert 'void nw_board_mac' in s
 open(dst, 'w').write(s)
 PY
 grep -q 'nw_board_mac(ar->mac_addr)' $O/mac.c || { echo "mac.c patch missed" >&2; exit 1; }
+grep -q 'flush_work(&ar->wmi_mgmt_tx_work)' $O/mac.c || { echo "mac.c flush patch missed" >&2; exit 1; }
 # The channel list update waits up to 20 s for the 802.11d (country) offload scan whenever ar->state_11d is not IDLE. Creating the
 # station interface sets PREPARING, which only a regular scan ends; each join re-creates the interface and changes the regulatory
 # domain without scanning, so the update waited the whole 20 s every time. Linux runs that work on its own thread; here all ath11k

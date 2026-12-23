@@ -30,6 +30,7 @@ extern volatile unsigned boot_progress_banner_rows __attribute__((weak_import));
 extern char boot_progress_ext[8][48] __attribute__((weak_import));
 extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
+extern char boot_reset_ask_text[112] __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_header __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_gpt __attribute__((weak_import));
@@ -60,6 +61,7 @@ extern volatile int native_ls_store_status __attribute__((weak_import));
 extern volatile uint64_t native_data_persist_present __attribute__((weak_import));
 extern volatile int native_staged_apps_stage __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
+extern volatile uint32_t native_buttons_presses[4] __attribute__((weak_import));
 // The wall clock (ArmDTPlatform, QcomPmicRtc, the kernel's offset file on Data): see the RTC row below.
 extern volatile int32_t armdt_platform_rtc_stats[5] __attribute__((weak_import)), qcom_pmic_rtc_stats[7] __attribute__((weak_import));
 extern volatile int32_t native_rtc_offset_status[3] __attribute__((weak_import));
@@ -148,6 +150,9 @@ extern volatile uint32_t native_dpu_more[40] __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_smmu[24] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_surfaces[14] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[13] __attribute__((weak_import));
+extern volatile uint32_t native_panel_scale_stats[11] __attribute__((weak_import));
+extern volatile uint32_t native_scan_ubwc_setting __attribute__((weak_import)), native_scan_ubwc_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_picture_time_us __attribute__((weak_import)), native_picture_time_stats[7] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_frames[9] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_probe[12] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_probe_ring[24][10] __attribute__((weak_import));
@@ -270,6 +275,14 @@ extern volatile uint64_t native_gpu_idle_spins __attribute__((weak_import));
 extern volatile uint32_t native_adreno_coherent_skips[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_io_coherent __attribute__((weak_import));
 extern char native_cpufreq_row[120] __attribute__((weak_import));
+extern char (*native_perf_rows)[200] __attribute__((weak_import));   // MemVotes.h
+// XNU's memory counters for [mem use] (osfmk/vm/vm_resident.c, vm_compressor.c; bsd/kern/kern_memorystatus.c). The kill counts are
+// [JETSAM_PRIORITY_MAX + 1][JETSAM_REASON_MEMORYSTATUS_MAX - 1]: cause - 1 below idle-exit (9), cause - 2 above it.
+extern unsigned int vm_page_free_count, vm_page_wire_count, vm_page_anonymous_count;
+extern uint32_t c_segment_count, c_swappedout_count, c_swappedout_sparse_count, vm_compressor_pool_size(void);
+extern uint32_t c_segment_pages_compressed;
+extern uint32_t memorystatus_kill_counts[211][16];
+extern uint32_t native_gpu_dcvs_mhz(unsigned slot) __attribute__((weak_import));   // GpuPowerProbe.cpp
 extern uint32_t native_gpu_perf_vote[2] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_windows[8] __attribute__((weak_import));
@@ -453,6 +466,20 @@ static size_t put(char *out, size_t at, size_t cap, const char *text, size_t max
   return at;
 }
 
+// The [UI SIZE] row, also read live as kern.ui_size (BenchProbe.c); returns its length, 0 without ui-points.
+int boot_log_ui_size(char *row, size_t size);
+int boot_log_ui_size(char *row, size_t size) {
+  static const char *const why[7] = {"", "not a size", "no direct scanout", "no mapping", "pipe not as at boot", "no scaler", "DISPLAY CLOCK TOO LOW"};
+  if (!&native_panel_scale_stats || !native_panel_scale_stats[0]) return 0;
+  const volatile uint32_t *s = native_panel_scale_stats;
+  const uint32_t bad = (s[0] >> 16) == 0xdead ? s[0] & 7 : 0;
+  char clock[24] = "NOT READABLE";
+  if (s[4] != 0xffffffff) snprintf(clock, sizeof clock, "%u", s[4]);
+  return scnprintf(row, size, "[UI SIZE] %s%s | %ux%u on %ux%u | clock %s kHz needs %u | UNDERRUNS %u | frames %u by CPU %x switches %u | scaler %x differ %x",
+                   bad ? "REFUSED: " : s[0] == 2 ? "on" : "chosen, no frame yet", bad < 7 ? why[bad] : "", s[1] & 0xffff, s[1] >> 16, s[2] & 0xffff, s[2] >> 16,
+                   clock, s[5], s[8], s[6], s[10], s[7], s[3], s[9]);
+}
+
 static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   size_t at = 0;
   char head[96];
@@ -521,6 +548,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              native_buttons_stats[2], native_buttons_stats[3], native_buttons_stats[4], native_buttons_stats[5], native_buttons_stats[6],
              native_buttons_stats[7], native_buttons_stats[8], native_buttons_stats[9]);
     at = put(out, at, cap, row, sizeof row);
+    // Presses reported to iOS: power, volume up, volume down, and when the last one was (ms since boot).
+    if (&native_buttons_presses) {
+      snprintf(row, sizeof row, "[buttons] power=%u up=%u down=%u last=%u", native_buttons_presses[0], native_buttons_presses[1],
+               native_buttons_presses[2], native_buttons_presses[3]);
+      at = put(out, at, cap, row, sizeof row);
+    }
   }
   // The wall clock, UTC: ArmDTPlatform's RTC forwarding (1 an RTC declared, 2 found, 3 found read-only; reads, offset restores, offset
   // stores, the last store's result), QcomPmicRtc (stage, APID, counter, failed reads) and the kernel's offset file on Data (restore result,
@@ -914,14 +947,15 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     }
   }
   // [gpu passes] NativeMetal's GPU time by encoder (native_adreno_perf[0..31], from NativeAdrenoUserClient.cpp), for the render server and the
-  // other clients: command buffers, render passes (with a clear: until the clears were done; by render area), compute and blit encoders,
+  // other clients: command buffers, render passes (with a clear: until the clears were done; from 1 MP on, and
+  // of those the ones into an uncompressed shared surface), compute and blit encoders,
   // each n/ms, then mean area and the longest pass.
   if (&native_adreno_perf && native_adreno_perf) {
     for (unsigned r = 0; r < 2; ++r) {
       const volatile uint32_t *p = native_adreno_perf + 16 * r;
       if (!p[0]) continue;
       char row[300];
-      snprintf(row, sizeof row, "[gpu passes] %s cbs %u/%ums | passes %u/%ums clear %u/%ums >=1MP %u/%ums <0.1MP %u/%ums mean %ukpx longest %uus | compute %u/%ums blit %u/%ums",
+      snprintf(row, sizeof row, "[gpu passes] %s cbs %u/%ums | passes %u/%ums clear %u/%ums >=1MP %u/%ums (screen buffer %u/%ums) mean %ukpx longest %uus | compute %u/%ums blit %u/%ums",
                r ? "others" : "server", p[0], p[1] / 1000, p[2], p[3] / 1000, p[4], p[5] / 1000, p[6], p[7] / 1000, p[8], p[9] / 1000,
                p[2] ? (uint32_t)((uint64_t)p[10] * 10 / p[2]) : 0, p[15], p[11], p[12] / 1000, p[13], p[14] / 1000);
       at = put(out, at, cap, row, sizeof row);
@@ -1091,6 +1125,36 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
         at = put(out, at, cap, row, sizeof row);
       }
     }
+    // [mem use] MiB now: free, wired, app memory; compressed (what it was, what it takes); compressor segments swapped to storage;
+    // kills since boot by cause: memory short, over its own limit, compressor or cache thrashing, other; of these in the foreground.
+    {
+      uint32_t kills[4] = {0}, front = 0;
+      for (unsigned band = 0; band < 211; ++band) {
+        for (unsigned i = 0; i < 16; ++i) {
+          const uint32_t n = memorystatus_kill_counts[band][i], cause = i < 8 ? i + 1 : i + 2;
+          if (!n) continue;
+          kills[cause == 4 || cause == 14 || cause == 15 ? 0 : cause == 2 || cause == 7 ? 1
+                : cause == 5 || cause == 6 || (cause >= 11 && cause <= 13) ? 2 : 3] += n;
+          if (band >= 100) front += n;
+        }
+      }
+      char line[220];
+      snprintf(line, sizeof line, "[mem use] free %u wired %u app %u | compressed %u in %u | swapped segs %u of %u | kills short %u limit %u thrash %u other %u front %u",
+               vm_page_free_count >> 6, vm_page_wire_count >> 6, vm_page_anonymous_count >> 6, c_segment_pages_compressed >> 6,
+               vm_compressor_pool_size() >> 6, c_swappedout_count + c_swappedout_sparse_count, c_segment_count,
+               kills[0], kills[1], kills[2], kills[3], front);
+      at = put(out, at, cap, line, sizeof line);
+    }
+    // [mem] the CPUs' L3 and DDR votes; [mem bench] the memory timing around the first ones; [ufs link] the UniPro link (MemVotes.h).
+    if (&native_perf_rows && native_perf_rows) {
+      static const char *const kPerf[3] = {"[mem]", "[mem bench]", "[ufs link]"};
+      for (unsigned i = 0; i < 3; ++i) {
+        if (!native_perf_rows[i][0]) continue;
+        char line[220];
+        snprintf(line, sizeof line, "%s %.199s", kPerf[i], native_perf_rows[i]);
+        at = put(out, at, cap, line, sizeof line);
+      }
+    }
     // [irq] interrupts since boot, to find storms and polling: the 16 busiest SPIs (GIC INTID = DT SPI + 32) and per core the
     // architectural timer and IPIs (SGI 0) taken. Rates: difference two rows against their uptime.
     if (&armcpu_spi_count) {
@@ -1166,10 +1230,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       at = put(out, at, cap, row, sizeof row);
     }
     if (&native_gpu_dcvs && native_gpu_dcvs[0]) {
-      snprintf(row, sizeof row, "[gpu dcvs] level=%u changes=%u failed=%u busy=%u%% at 220:%u 295:%u 348:%u 401:%u 475:%u 550:%u 615:%u 680:%u boosts touch=%u wake=%u",
-               native_gpu_dcvs[1], native_gpu_dcvs[2], native_gpu_dcvs[3], native_gpu_dcvs[4], native_gpu_dcvs[5], native_gpu_dcvs[6],
-               native_gpu_dcvs[7], native_gpu_dcvs[8], native_gpu_dcvs[9], native_gpu_dcvs[10], native_gpu_dcvs[11], native_gpu_dcvs[12],
-               native_gpu_dcvs[13], native_gpu_dcvs[14]);
+      // The eight highest levels of the table the GMU was given, by their MHz.
+      int n = snprintf(row, sizeof row, "[gpu dcvs] level=%u changes=%u failed=%u busy=%u%% at", native_gpu_dcvs[1], native_gpu_dcvs[2],
+                       native_gpu_dcvs[3], native_gpu_dcvs[4]);
+      for (unsigned i = 0; i < 8 && n > 0 && n < (int)sizeof row - 60; ++i)
+        n += snprintf(row + n, sizeof row - (size_t)n, " %u:%u", &native_gpu_dcvs_mhz ? native_gpu_dcvs_mhz(i) : 0, native_gpu_dcvs[5 + i]);
+      if (n > 0 && n < (int)sizeof row) snprintf(row + n, sizeof row - (size_t)n, " boosts touch=%u wake=%u", native_gpu_dcvs[13], native_gpu_dcvs[14]);
       at = put(out, at, cap, row, sizeof row);
       if (&native_gpu_windows && native_gpu_windows[0]) {
         const volatile uint32_t *w = native_gpu_windows;
@@ -1578,6 +1644,30 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     }
     at = put(out, at, cap, row, sizeof row);
   }
+  // ui-points: a picture of another size, resized by the display pipe (GopFramebuffer NativePanelScale.h). No row without the argument.
+  {
+    char row[300];
+    if (boot_log_ui_size(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
+  }
+  // ubwc-scanout: compressed frames fetched by the display itself (GopFramebuffer NativeScanUbwc.h). No row until it was switched on once.
+  if (&native_scan_ubwc_stats && (native_scan_ubwc_stats[0] || native_scan_ubwc_setting)) {
+    static const char *const why[9] = {"", "no safe load", "no mapping", "LOAD REFUSED", "decoder not known", "pipe not as at boot", "REGISTER NOT TAKEN", "DECODER ERRORS", "ANOTHER PICTURE"};
+    char row[340];
+    const volatile uint32_t *s = native_scan_ubwc_stats;
+    snprintf(row, sizeof row, "[UBWC SCAN] %s%s set %x | frames %u switches %u | asked: shown %u later %u never %u | OLD PICTURE %u | errors %u last %x"
+             " underruns %u | decoder %x was %x %x %x changed %u | no snapshot %u",
+             (s[0] >> 16) == 0xdead ? "REFUSED: " : s[0] == 2 ? "on" : s[0] ? "ready" : "waiting", (s[0] >> 16) == 0xdead ? why[(s[0] & 15) % 9] : "",
+             native_scan_ubwc_setting, s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[14], s[1], s[2], s[3], s[4], s[13], s[15]);
+    at = put(out, at, cap, row, sizeof row);
+  }
+  // picture-time: when each picture appeared, for iOS's frame timer (GopFramebuffer NativePictureTime.h). No row until it was switched on.
+  if (&native_picture_time_stats && (native_picture_time_us || native_picture_time_stats[0])) {
+    char row[200];
+    const volatile uint32_t *s = native_picture_time_stats;
+    snprintf(row, sizeof row, "[PICTURE TIME] set %u us | asked %u ended %u | reports %u, without a latch %u, NOT SENT %u last %x | age %u us",
+             native_picture_time_us, s[0], s[1], s[2], s[3], s[4], s[5], s[6]);
+    at = put(out, at, cap, row, sizeof row);
+  }
   // T40i: the display bank's registers at the end of NativeUfs dpuEnable (fault or not), and the global fault registers.
   if (&native_ufs_dpu_dump && native_ufs_dpu_dump[18]) {
     char row[300];
@@ -1815,6 +1905,38 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                       (char)(w & 0xff));
       }
       at = put(out, at, cap, row, sizeof row);
+    }
+    // The output volume (hal/ShengAudioPlugIn.c): the control's element, the volume in thousandths of a dB, how often iOS set it and the mute;
+    // the last changes (ms since boot:thousandths of a dB, or mute / unmute); the last stretches of playback: start+length in ms (-1 still
+    // playing), the peak iOS delivered > the peak after the volume, at which volume.
+    if (&sheng_audio_diag && sheng_audio_diag()) {
+      const uint8_t *page = (const uint8_t *)sheng_audio_diag() - SHENG_AUDIO_DIAG_OFFSET;
+      const ShengAudioVolume *v = (const ShengAudioVolume *)(page + SHENG_AUDIO_VOLUME_OFFSET);
+      const uint32_t events = v->events, plays = v->plays;
+      snprintf(row, sizeof row, "[audio-volume] element=%u mdb=%d sets=%u mute=%u mutesets=%u changes=%u plays=%u", v->element, v->millidb,
+               sheng_audio_diag()->volume_sets, v->muted, v->mute_sets, events, plays);
+      at = put(out, at, cap, row, sizeof row);
+      for (uint32_t i = events > SHENG_AUDIO_VOLUME_EVENTS ? events - SHENG_AUDIO_VOLUME_EVENTS : 0; i < events;) {
+        int n = snprintf(row, sizeof row, "[audio-set]");
+        for (unsigned k = 0; k < 10 && i < events; ++k, ++i) {
+          const uint32_t ms = v->event[i % SHENG_AUDIO_VOLUME_EVENTS].ms;
+          const int32_t value = v->event[i % SHENG_AUDIO_VOLUME_EVENTS].value;
+          if (n <= 0 || n >= (int)sizeof row - 24) continue;
+          if (value > 0) n += snprintf(row + n, sizeof row - (size_t)n, " %u:%s", ms, value == SHENG_AUDIO_VOLUME_MUTED ? "mute" : "unmute");
+          else n += snprintf(row + n, sizeof row - (size_t)n, " %u:%d", ms, value);
+        }
+        at = put(out, at, cap, row, sizeof row);
+      }
+      for (uint32_t i = plays > SHENG_AUDIO_VOLUME_PLAYS ? plays - SHENG_AUDIO_VOLUME_PLAYS : 0; i < plays;) {
+        int n = snprintf(row, sizeof row, "[audio-play]");
+        for (unsigned k = 0; k < 4 && i < plays; ++k, ++i) {
+          const uint32_t s = i % SHENG_AUDIO_VOLUME_PLAYS, start = v->play[s].start_ms, end = v->play[s].end_ms;
+          if (n <= 0 || n >= (int)sizeof row - 52) continue;
+          n += snprintf(row + n, sizeof row - (size_t)n, " %u+%d:%u>%u@%d", start, end ? (int)(end - start) : -1, v->play[s].peak_mix,
+                        v->play[s].peak_out, v->play[s].millidb);
+        }
+        at = put(out, at, cap, row, sizeof row);
+      }
     }
     // The audio service (ShengAudioService.cpp): state, opens, closes, requests, refused requests, memory maps, the lock sound press, the
     // playback / capture peak, playback periods taken before the plug-in had written them, and the plug-in's write position (frames).
@@ -2155,6 +2277,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   if (&boot_progress_panic_text && boot_progress_panic_text[0]) {
     at = put(out, at, cap, "[panic]", 8);
     at = put(out, at, cap, boot_progress_panic_text, 2048);
+    if (&boot_reset_ask_text && boot_reset_ask_text[0]) at = put(out, at, cap, boot_reset_ask_text, sizeof boot_reset_ask_text);
   }
   return at;
 }
@@ -2167,7 +2290,8 @@ static uint32_t copy_msgbuf(uint8_t *out) {
   int size = m->msg_size, x = m->msg_bufx;
   if (x < 0 || x >= size) x = 0;
   uint32_t n = 0;
-  for (int i = 0; i < size && n < LogMsgBlocks * LogBlock; ++i) {
+  // A buffer larger than the window (msgbuf=): its newest part.
+  for (int i = size > LogMsgBlocks * LogBlock ? size - LogMsgBlocks * LogBlock : 0; i < size && n < LogMsgBlocks * LogBlock; ++i) {
     char c = m->msg_bufc[(x + i) % size];
     if (c) out[n++] = (uint8_t)c;
   }
@@ -2281,7 +2405,7 @@ void boot_log_tick(unsigned now) {
   boot_log_started = 1;
   // An unattended run must come back however it ends: on the desktop past its deadline (int-229 first suspected) or in a panic seconds
   // after the start, before UFS and this log exist (int-229: a duplicate class at PE_lockdown_iokit). So the first tick, independent of
-  // sheng-log, marks the cell (any restart is fastboot) and arms the hypervisor's watchdog, which bites a minute after the pings stop:
+  // sheng-log, marks the cell (any restart is fastboot) and arms the hypervisor's watchdog, which bites half a minute after the pings stop:
   // after the autoreset deadline, or when a panic parks the cores.
   uint32_t autoreset = 0;
   if (PE_parse_boot_argn("autoreset", &autoreset, sizeof autoreset) && autoreset && &boot_reset_probe &&

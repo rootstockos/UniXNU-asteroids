@@ -1,0 +1,29 @@
+asteroids: defaults-match=0 keeps drivers off the device tree's /defaults node. Apple's AppleImage4 is the only one that matches it, and its
+start() calls waitForMatchingService("IOAESAccelerator") without a time limit. This kernel has no such service, so the node stays busy and
+IOKit is never quiet: configd waits until its time runs out, and MobileGestaltHelper never writes its cache. With 0 the driver does not
+start; until now it never got past that wait either. Off by default (1), because iOS then creates com.apple.MobileGestalt.plist on Data.
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1671,7 +1671,9 @@
+ 	IORegistryEntry *   next;
+ 	IOService *         nub = NULL;
+ 	bool                ok = true;
++	uint32_t            match_defaults = 1;
+ 
++	PE_parse_boot_argn("defaults-match", &match_defaults, sizeof(match_defaults));
+ 	if (iter) {
+ 		while ((next = (IORegistryEntry *) iter->getNextObject())) {
+ 			OSSafeReleaseNULL(nub);
+@@ -1681,6 +1683,11 @@
+ 			}
+ 
+ 			nub->attach( parent );
++			/* Without registerService() no driver is matched to the node; its properties stay readable. */
++			if (!match_defaults && !strcmp(nub->getName(), "defaults")) {
++				IOLog("asteroids: /defaults is not matched to drivers\n");
++				continue;
++			}
+ #if !defined(__x86_64__)
+ 			OSData *tmpData = (OSData *)next->getProperty("device_type");
+ 			if (tmpData == NULL) {

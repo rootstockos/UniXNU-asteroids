@@ -1,0 +1,58 @@
+asteroids: QcomPmicRtc starts on xnu-12377. The xnu-10063 table has its entry (patches/xnu/native-aes-personality.patch); the 12377 copy
+lacks it, so the driver was linked and never matched, and every start began in 1970. The offset file's own time is a floor for the restored
+clock: an RTC that lost its count (an empty battery) cannot take the clock back.
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -105,4 +105,13 @@
+     "     'IOProbeScore'    = 500:32;"
+     "   }"
+ #endif
++#if defined(XNU_QCOM_PMIC_RTC) && XNU_QCOM_PMIC_RTC
++    "   ,{"
++    "     'IOClass'         = QcomPmicRtc;"
++    "     'IOMatchCategory' = QcomPmicRtc;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,spmi-pmic-arb';"
++    "     'IOProbeScore'    = 1000:32;"
++    "   }"
++#endif
+     ")";
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9273,11 +9283,18 @@
+ {
+ 	char text[24] = {0};
+ 	int64_t offset = 0;
++	struct timespec saved = {0};
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	vnode_t vp = NULLVP;
+ 	int error = vnode_open(native_rtc_offset_path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
+ 	if (!error) {
+ 		int resid = 0;
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_modify_time);
++		if (!vnode_getattr(vp, &va, ctx) && VATTR_IS_SUPPORTED(&va, va_modify_time)) {
++			saved = va.va_modify_time;
++		}
+ 		error = vn_rdwr(UIO_READ, vp, text, sizeof(text) - 1, 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
+ 		    vfs_context_proc(ctx));
+ 		vnode_close(vp, FREAD, ctx);
+@@ -9286,7 +9303,14 @@
+ 		}
+ 	}
+ 	clock_sec_t wall = 0;
+-	if (armdt_rtc_restore(!error, offset, &wall)) {
++	int restored = armdt_rtc_restore(!error, offset, &wall);
++	/* The file was written when the clock was last set. An earlier time means that the counter has restarted (an empty battery) or cannot
++	 * be read: go on from the file's time, so that the clock does not run backwards across a restart. */
++	if (!error && saved.tv_sec > 0 && wall < (clock_sec_t)saved.tv_sec) {
++		wall = (clock_sec_t)saved.tv_sec;
++		restored = 1;
++	}
++	if (restored) {
+ 		clock_set_calendar_microtime(wall, 0);
+ 	} else if (!error) {
+ 		error = 1;

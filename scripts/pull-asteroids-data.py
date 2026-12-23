@@ -21,8 +21,6 @@ import sys
 from pathlib import Path
 
 BLOCK = 4096
-# board.toml [userdata]: the partition in 4096-byte LBAs.
-USERDATA_FIRST, USERDATA_LAST = 0x256248, 0x1cc0ffa   # 128 GB unit (256 GB: 0x3a8bffa)
 RESERVE_BLOCKS = 1024 * 256              # sheng-log-reserve default (1024 MiB)
 
 
@@ -73,15 +71,16 @@ def main():
     pages = logical // BLOCK
     bitmap_blocks = (pages + 8 * BLOCK - 1) // (8 * BLOCK)
     window = 1 + bitmap_blocks + pages
-    partition = USERDATA_LAST - USERDATA_FIRST + 1
-    start = partition - RESERVE_BLOCKS - window   # partition-relative
 
     if adb('shell', 'id -u') != '0':
         sys.exit('adb shell is not root: enable ADB in LineageOS Recovery, use adb root (Rooted debugging) or --su')
     device = adb('shell', f'readlink -f {shlex.quote(args.device)}')
     size = int(adb('shell', f'blockdev --getsize64 {shlex.quote(device)}'))
-    if size != partition * BLOCK:
-        sys.exit(f'{device} is {size} bytes, board.toml says {partition * BLOCK}')
+    # The store ends below the log reserve at the end of userdata, whose size differs between the 128 GB and 256 GB units.
+    partition = size // BLOCK
+    start = partition - RESERVE_BLOCKS - window   # partition-relative
+    if size % BLOCK or start <= 0:
+        sys.exit(f'{device} is {size} bytes: no room for the store of this {logical >> 30} GiB seed')
 
     header = dd(device, start, 1)
     if header[:8] != b'SHNGDATA':

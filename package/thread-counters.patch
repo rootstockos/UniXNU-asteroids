@@ -1,0 +1,101 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -766,6 +766,29 @@
+ 	       is_table_walk_error(fault_code);
+ }
+ 
++/*
++ * Lab images only (the board's package/ThreadCounters.c): a system register that is refused between [0] and [1] goes on at [2], where the
++ * caller learns it. All zero until the first use.
++ */
++uintptr_t lab_msr_range[3];
++#if HAS_SET_SAVED_STATE_PC
++volatile uint32_t lab_counts_patch = 1;
++
++static bool
++lab_msr_refused(arm_saved_state_t *state)
++{
++	const uintptr_t pc = (uintptr_t)get_saved_state_pc(state);
++	if (pc < lab_msr_range[0] || pc >= lab_msr_range[1]) {
++		return false;
++	}
++	set_saved_state_pc(state, (register_t)lab_msr_range[2]);
++	return true;
++}
++#else                                            // a RELEASE kernel has no guard, so it never tries a counter
++volatile uint32_t lab_counts_patch = 0;
++#define lab_msr_refused(state) false
++#endif
++
+ void
+ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused bool did_initiate_panic_lockdown)
+ {
+@@ -804,6 +827,10 @@
+ #endif
+ 	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
+ 
++	if (!is_user && (class == ESR_EC_UNCATEGORIZED || class == ESR_EC_MSR_TRAP) && lab_msr_refused(state)) {
++		return;
++	}
++
+ #if CONFIG_SPTM
+ 	// Lockdown should only be initiated for kernel exceptions
+ 	assert(!(is_user && did_initiate_panic_lockdown));
+diff --git a/osfmk/kern/recount.c b/osfmk/kern/recount.c
+--- a/osfmk/kern/recount.c
++++ b/osfmk/kern/recount.c
+@@ -1265,10 +1265,42 @@
+ #endif // !PRECISE_USER_KERNEL_TIME
+ }
+ 
++/*
++ * Lab images only (the board's package/ThreadCounters.c). The hook is called with interrupts disabled at every change between app and
++ * kernel while one thread is being counted, and is NULL otherwise. When an app is left, its exception's registers have not been read
++ * yet: the hook must not take an exception.
++ */
++void (*lab_count_hook)(unsigned entering_app);
++bool lab_visit_cpu(int cpu);
++uint64_t lab_thread_kernel_time(void);
++
++/* Moves the calling thread to this CPU, or with -1 lets it go. False: it is not running there. */
++bool
++lab_visit_cpu(int cpu)
++{
++	processor_t p = cpu < 0 ? PROCESSOR_NULL : cpu_to_processor(cpu);
++	if (cpu >= 0 && (p == PROCESSOR_NULL || p->state == PROCESSOR_OFF_LINE)) {
++		return false;
++	}
++	thread_bind(p);
++	thread_block(THREAD_CONTINUE_NULL);
++	return cpu < 0 || cpu_number() == cpu;
++}
++
++uint64_t
++lab_thread_kernel_time(void)
++{
++	return recount_thread_times(current_thread()).rtm_system;
++}
++
+ PRECISE_TIME_FATAL_FUNC
+ void
+ recount_leave_user(void)
+ {
++	void (*hook)(unsigned) = os_atomic_load(&lab_count_hook, relaxed);
++	if (__improbable(hook != NULL)) {
++		hook(0);
++	}
+ 	recount_transition(RCT_LVL_USER, RCT_LVL_KERNEL);
+ }
+ 
+@@ -1277,6 +1309,10 @@
+ recount_enter_user(void)
+ {
+ 	recount_transition(RCT_LVL_KERNEL, RCT_LVL_USER);
++	void (*hook)(unsigned) = os_atomic_load(&lab_count_hook, relaxed);
++	if (__improbable(hook != NULL)) {
++		hook(1);
++	}
+ }
+ 
+ void
