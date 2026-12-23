@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The kernel's decode test (video=4, VideoProbe.cpp): one H.264 clip through the iris decoder device (drivers/QcomIris
+/* The kernel's decode test (video=4, VideoProbe.cpp): one H.264 or HEVC clip through the iris decoder device (drivers/QcomIris
  * kernel/IrisMedia.h), as the VideoToolbox host will drive it, each picture's checksum against the one a Mac computed for it
  * (scripts/make-video-test-clip.swift, which describes the file). The clip is only in images built with UNIXNU_VIDEO_TEST_CLIP. */
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -20,7 +20,7 @@ const char kClip[] = "/private/var/ngpu/firmware/video-test/clip.bin";
 /* The part of the 64-bit V4L2 interface a decoder client uses, as IrisMedia.cpp and VtHost.cpp have it. */
 enum : uint32_t {
     GFmt = 4, SFmt = 5, Reqbufs = 8, Streamon = 18, Streamoff = 19, DecoderCmd = 96,
-    Capture = 9, Output = 10, UserPtr = 2, FlagError = 0x40, FourccH264 = 0x34363248,
+    Capture = 9, Output = 10, UserPtr = 2, FlagError = 0x40, FourccH264 = 0x34363248, FourccHevc = 0x43564548,
     KindError = 0, KindBuffer = 1, KindEvent = 2, EventEos = 2, EventSourceChange = 5,
 };
 struct Buffer {
@@ -39,8 +39,8 @@ struct Format {
     uint8_t rest[208 - 28 - 160];
 };
 static_assert(sizeof(Format) == 208, "v4l2_format");
-struct Header {char magic[4]; uint32_t width, height, count;};
-struct Unit {uint32_t size, crc;};
+struct Header {char magic[4], codec[4]; uint32_t width, height, count;};
+struct Unit {uint32_t size, display, crc;};   /* crc: of picture i in display order */
 
 constexpr unsigned kInputs = 3, kCaptures = 32, kEvents = 64;
 struct Event {uint32_t kind, session, value; Buffer buffer;};
@@ -106,7 +106,7 @@ int load(Test &t)
     int rc = sheng_fw_open(kClip, &file, &size);
     if (rc) return rc;
     rc = size < sizeof t.clip || size > (32u << 20) || sheng_fw_read(file, 0, &t.clip, sizeof t.clip) ? -1 : 0;
-    if (!rc && (memcmp(t.clip.magic, "IRV1", 4) || !t.clip.count || t.clip.count > 4096 || t.clip.width > 4096 || t.clip.height > 4096 ||
+    if (!rc && (memcmp(t.clip.magic, "IRV2", 4) || !t.clip.count || t.clip.count > 4096 || t.clip.width > 4096 || t.clip.height > 4096 ||
                 size < sizeof t.clip + t.clip.count * sizeof(Unit))) rc = -2;
     if (!rc) {
         t.bytes = (size_t)size - sizeof t.clip;
@@ -180,7 +180,7 @@ int decode(Test &t, int &rc)
 {
     if ((rc = iris_media_open(IrisMediaDecoder, &t.session))) return 1;
     Format f = {};
-    f.type = Output; f.width = t.clip.width; f.height = t.clip.height; f.pixelformat = FourccH264;
+    f.type = Output; f.width = t.clip.width; f.height = t.clip.height; f.pixelformat = memcmp(t.clip.codec, "hvc1", 4) ? FourccH264 : FourccHevc;
     if ((rc = control(t, SFmt, &f, sizeof f))) return 2;
     t.inSize = f.planes[0].sizeimage;
     uint32_t request[5] = {kInputs, Output, UserPtr}, type = Output;
@@ -230,7 +230,7 @@ bool videoDecodeTest(char *summary, size_t size)
         IOLog("[video] %s\n", summary);
         return false;
     }
-    IOLog("[video] decode: %u pictures of %ux%u, %lu bytes\n", t.clip.count, t.clip.width, t.clip.height, (unsigned long)t.bytes);
+    IOLog("[video] decode: %.4s, %u pictures of %ux%u, %lu bytes\n", t.clip.codec, t.clip.count, t.clip.width, t.clip.height, (unsigned long)t.bytes);
     iris_media_set_sink(IrisMediaDecoder, sink, &t);
     uint64_t begin = mach_absolute_time(), ns;
     const int step = decode(t, rc);

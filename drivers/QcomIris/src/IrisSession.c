@@ -403,7 +403,7 @@ static struct qcom_iris_buffer_query query(const struct qcom_iris_session *s)
     q.output_min_count = s->output_min_count;
     q.num_vpp_pipe = s->num_vpp_pipe;
     q.ten_bit = !s->encoder && s->caps[QcomIrisCapBitDepth].value == BIT_DEPTH_10;
-    q.max_mbpf = (8192 * 4352) / 256;
+    q.max_mbpf = s->num_vpp_pipe == 2 ? (4096 * 2176) / 256 : (8192 * 4352) / 256;
     q.stage = cap_value(s, QcomIrisCapStage);
     q.b_frames = cap_value(s, QcomIrisCapBFrame);
     q.ltr_count = cap_value(s, QcomIrisCapLtrCount);

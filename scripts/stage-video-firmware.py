@@ -3,8 +3,8 @@
 the "Video" entry of proprietary-files.txt, extracted beforehand by scripts/extract-files.py into .cache/firmware/ (it never
 enters a repository); this script only checks it against its SHA-256 and copies it. OUTPUT gets <prefix>/ and report.json.
 
-UNIXNU_VIDEO_TEST_CLIP=FILE (made by scripts/make-video-test-clip.swift) also stages the clip of the kernel's decode test (video=4) as
-firmware/video-test/clip.bin; for test images only."""
+UNIXNU_VIDEO_TEST_CLIP=FILE[:FILE...] (made by scripts/make-video-test-clip.swift) also stages clips for the decode tests, as
+firmware/video-test/clip.bin, clip1.bin and so on: the kernel's (video=4) plays the first, package/VtPlay.m all; for test images only."""
 import argparse
 import json
 import os
@@ -22,8 +22,9 @@ clip = os.environ.get('UNIXNU_VIDEO_TEST_CLIP')
 if clip:
     out = a.output.resolve()
     (out / 'firmware/video-test').mkdir(exist_ok=True)
-    shutil.copyfile(clip, out / 'firmware/video-test/clip.bin')
+    for i, file in enumerate(clip.split(':')):
+        shutil.copyfile(file, out / f"firmware/video-test/clip{i or ''}.bin")
     report = json.loads((out / 'report.json').read_text())
     report.update(firmware_prefix='firmware', directory='firmware')   # the whole prefix: both files
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
-    print('Staged the decode test clip: ' + clip)
+    print('Staged the decode test clips: ' + clip)

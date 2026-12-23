@@ -2665,6 +2665,9 @@ bool vp9Offered() {
 }
 
 bool av1Offered() {
+#ifdef QCOM_IRIS_VPU2
+    return false;   // asteroids: the two-pipe VPU has no AV1
+#endif
     static int offered = -1;
     if (offered < 0) {
         int value = 1;

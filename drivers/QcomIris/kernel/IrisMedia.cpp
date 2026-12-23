@@ -72,7 +72,12 @@ struct V4l2Format {   /* struct v4l2_format with v4l2_pix_format_mplane */
 static_assert(sizeof(V4l2Format) == 208, "v4l2_format");
 
 constexpr unsigned MaxSessions = 8, MaxInputs = 8, MaxCaptures = 32, RingSize = 256;
-constexpr uint32_t MinWidth = 96, MinHeight = 96, MaxWidth = 8192, MaxHeight = 4352;   /* platform_inst_cap_sm8550 */
+#ifdef QCOM_IRIS_VPU2
+/* asteroids: platform_inst_cap_milos: 4096 either way, and no more macroblocks than 4096x2176 has. */
+constexpr uint32_t MinWidth = 96, MinHeight = 96, MaxWidth = 4096, MaxHeight = 4096, MaxPixels = 4096 * 2176;
+#else
+constexpr uint32_t MinWidth = 96, MinHeight = 96, MaxWidth = 8192, MaxHeight = 4352, MaxPixels = MaxWidth * MaxHeight;   /* platform_inst_cap_sm8550 */
+#endif
 
 struct Slot {
     QcomIrisBuffer map;          /* the VPU's mapping of the client's memory */
@@ -376,7 +381,7 @@ void encUpdateSizes(Media *m) {
     m->outSize = alignUp(qcom_iris_buffer_size(&q, QcomIrisBufOutput), 4096);
 }
 int encSetFormat(Media *m, V4l2Format *f) {
-    if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight) return Einval;
+    if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight || f->width * f->height > MaxPixels) return Einval;
     if ((f->width & 1) || (f->height & 1)) return Einval;
     if (f->type == TypeCaptureMplane) {
         if (m->outputOn || m->inputOn) return Ebusy;
@@ -604,7 +609,7 @@ int setFormat(Media *m, V4l2Format *f) {
     else if (f->pixelformat == FourccVp9) m->codec = QcomIrisCodecVp9;
     else if (f->pixelformat == FourccAv1) m->codec = QcomIrisCodecAv1;
     else return Einval;
-    if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight) return Einval;
+    if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight || f->width * f->height > MaxPixels) return Einval;
     m->codecSet = true;
     m->width = f->width;
     m->height = f->height;

@@ -8,9 +8,11 @@
  * (asteroids_video_rails, AdspProbe.cpp): it owns the TCS and the WPSS votes the same two rails. The DDR stays with the CPU governor.
  *
  * video=0 (default) nothing; 1 a survey that only reads; 2 also the domain and one power-on and power-off; 3 also the firmware's start,
- * its answer to the system init, an idle suspend and a resume; 4 also one clip decoded and checked (VideoDecodeTest.cpp). The steps
+ * its answer to the system init, an idle suspend and a resume; 4 also one clip decoded and checked (VideoDecodeTest.cpp). These steps
  * run on a thread video-delay=N seconds (default 30) after the Data add-on is up, with a pause before each, so the log names the step
- * a hang belongs to. */
+ * a hang belongs to. 5 is the working mode, without them: the platform starts at once and VideoToolbox's paravirtualized codecs are
+ * published over it (drivers/QcomIris/kernel/VtParavirt.cpp, VtHost.cpp); the VPU powers on at the first session. vt-hevc=0 and
+ * vt-vp9=0 leave those codecs to iOS. */
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -43,6 +45,7 @@ extern volatile int native_gpu_addon_stage;
  * decode test's result. */
 volatile int32_t native_video_stats[24];
 char native_video_text[128];
+int vt_paravirt_attach(void);
 int asteroids_video_rails(uint32_t level);   /* AdspProbe.cpp: 0 once cx and mx are at level at least and MM1 is on */
 }
 
@@ -713,6 +716,11 @@ void bringUp(void *argument, wait_result_t)
     unsigned delay = 30;
     PE_parse_boot_argn("video-delay", &delay, sizeof delay);
     thread_set_thread_name(current_thread(), "video-start");
+    if (mode >= 5) {   // early: each process looks for the service once
+        const bool published = survey() && start() && !vt_paravirt_attach();   // survey: the register windows too
+        IOLog("[video] VideoToolbox: %s, platform stage %d error %d\n", published ? "published" : "not published", native_video_stats[0], native_video_stats[1]);
+        thread_terminate(current_thread());
+    }
     while (native_gpu_addon_stage < 1) IOSleep(1000);
     IOSleep(delay * 1000);
     IOLog("[video] start, mode %u\n", mode);

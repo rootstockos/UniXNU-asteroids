@@ -55,7 +55,14 @@ constexpr uint64_t MaxSendBytes = 64ull << 20;    // a message's limit (a compre
 constexpr uint32_t QueueBytes = 256 * 1024;       // the host's messages waiting for the guest
 constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
 constexpr uint32_t MaxSurfaces = 5;
-constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = 8192;
+#ifdef QCOM_IRIS_HEAP_TABLES
+constexpr unsigned LogEntries = 2;    // asteroids: no room in the kernel's data
+constexpr bool Capture = false;       // nor whole messages kept
+#else
+constexpr unsigned LogEntries = 32;
+constexpr bool Capture = true;
+#endif
+constexpr unsigned CaptureEntries = 32, CaptureBytes = 8192;
 
 uint32_t big32(const uint8_t *p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
 uint64_t big64(const uint8_t *p) { return uint64_t(big32(p)) << 32 | big32(p + 4); }
@@ -320,7 +327,7 @@ VT_LATE_INIT(VtParavirt)
 static int publish(void) {
     if (vt_paravirt_stage != 1) return vt_paravirt_stage == 2 ? 0 : -1;
     if (!vt_host_available()) return -1;   // no codec to stand for: VideoToolbox keeps its own
-    capture = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut) |
+    if (Capture) capture = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut) |
                                                                IOOptionBits(kIOMemoryPhysicallyContiguous),
                                                                CaptureEntries * CaptureBytes, 0x0000fffffffff000ULL);
     captureLock = IOLockAlloc();
