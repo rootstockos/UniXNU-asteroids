@@ -53,7 +53,10 @@ static const char lite_jobs[]=
  "com.apple.fairplayd.H2,com.apple.filesystems.fskitd,com.apple.aonsensed,"
  // lskdd, the helper for protected video, ends again within a second. From about six minutes after the start, when daily work becomes due,
  // launchd runs it again every 1.04 s for as long as the phone is on (1158 starts in 20 minutes); its job has ThrottleInterval 0.
- "com.apple.lskdd";
+ "com.apple.lskdd,"
+ // spotlightknowledged.updater, which prepares documents for Spotlight, crashed in every start seen. It wants its folder's protection class (C)
+ // on a new file in it; owner-dataprotect keeps the class of the folder but gives the new file D, so it deletes the folder and stops itself.
+ "com.apple.spotlightknowledged.updater";
 static char policy[4096],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 

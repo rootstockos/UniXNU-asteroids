@@ -62,6 +62,8 @@ Notes on iOS 27:
 - Lite mode (`lite=1`) also leaves out `fairplayd.H2`, `fskitd` and `aonsensed` (2026-11-15), which kept relaunching;
   no launchd job relaunched in the next boot.
   Since 2026-12-23 also `lskdd`, which restarted every second from the sixth minute on. `lite-keep=com.apple.lskdd` starts it again.
+  Also `spotlightknowledged.updater`, which crashed once in every start: it asks for a file protection class that a new file on
+  our unencrypted Data volume does not get. Search itself stays.
 - Upstream (2026-11-30 and 2026-12-02): UniXNU, Adreno740, GopFramebuffer, ArmDTPlatform, ShengUfs, AdrenoFirmware and
   XnuPrelink are merged with upstream (UniXNU 11837dd). Upstream's metal2vulkan asks for host-cached coherent memory,
   which the Adreno 810 lacks (no IO coherence), so without UniXNU's `patches/metal2vulkan/0101` everything was drawn
