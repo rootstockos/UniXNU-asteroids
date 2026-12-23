@@ -105,6 +105,9 @@ static boolean_t ml_set_interrupts_enabled(boolean_t on) { const boolean_t befor
 #define STARTUP(when, rank, function)
 enum { FALSE = 0 };
 static void sheng_smc_call(uint64_t r[8]) { r[0] = smc2(r[0], r[1], r[2], NULL); }
+#ifndef __clang__
+#define weak_import weak                                                // GCC's name for it: the address may be missing, so the check for it stays a check
+#endif
 #include "pet.inc"
 #define printf say
 #include "watchdog.inc"
@@ -126,7 +129,15 @@ static int PE_parse_boot_argn(const char *name, void *value, size_t size) {
 static int mark_fails;
 static int boot_reset_mark_bootloader(char *text, unsigned cap) { snprintf(text, cap, "mark"); return mark_fails; }
 #define printf say
+#ifndef __clang__                                                       // GCC does not know "#pragma unused"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
 #include "guard.inc"
+#ifndef __clang__
+#pragma GCC diagnostic pop
+#endif
 #include "early.inc"
 #undef printf
 
