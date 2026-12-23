@@ -2,6 +2,7 @@
 // asteroids (iOS 27), lab images only (scripts/build-live-access.py): keeps the SSH server of the live access running and announces it on
 // the local network. At start it makes the server's host key on this phone (once) and the directory of command names the shell uses.
 // live-access=0 on the kernel command line keeps it off.
+// STATE/history has a line for every start, every end of the server and every signal that ended this program, with who sent it.
 #include <dispatch/dispatch.h>
 #include <dns_sd.h>
 #include <errno.h>
@@ -15,6 +16,7 @@
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <syslog.h>
+#include <time.h>
 #include <unistd.h>
 #include "../BootResetLab.h"
 #include "live_commands.h"   // generated: {"name", "/usr/libexec/program"} rows
@@ -26,9 +28,23 @@
 #define LISTEN ""
 #define INTERFACE 0
 #endif
-static const char kServer[] = PROGRAMS "unixnu-dropbear", kHostKey[] = STATE "/host_ed25519";
+static const char kServer[] = PROGRAMS "unixnu-dropbear", kHostKey[] = STATE "/host_ed25519", kHistory[] = STATE "/history";
 extern char **environ;
+extern int proc_name(int pid, void *buffer, uint32_t size);
 static volatile pid_t server;
+
+// One line more, also from the signal handler; no more than 32 KB between two starts.
+static void note(const char *what, int number, int from) {
+    char line[160], name[64] = "";
+    struct stat now;
+    const int file = open(kHistory, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (file < 0) return;
+    if (from > 0 && proc_name(from, name, sizeof name) <= 0) strlcpy(name, "gone", sizeof name);
+    const int n = from >= 0 ? snprintf(line, sizeof line, "%ld [%d] %s %d from %d %s\n", (long)time(NULL), getpid(), what, number, from, name)
+                            : snprintf(line, sizeof line, "%ld [%d] %s %d\n", (long)time(NULL), getpid(), what, number);
+    if (!fstat(file, &now) && now.st_size < 32768 && n > 0) (void)!write(file, line, (size_t)n);
+    close(file);
+}
 
 static int run(char *const argv[]) {
     pid_t pid;
@@ -85,9 +101,17 @@ static void guard(void) {
     syslog(LOG_NOTICE, "unixnu live: the restart's answer: %d", run(order));
 }
 
-static void stop(int signal) {
+// Never a successful end: launchd starts this program again after any other (KeepAlive, SuccessfulExit false), and when the phone shuts down
+// it starts nothing any more. It used to end with 0 here, and one SIGTERM from anywhere closed the access until the next start of the phone.
+static void stop(int number, siginfo_t *info, void *context) {
+    (void)context;
+    note("signal", number, info ? info->si_pid : 0);
     if (server > 0) kill(server, SIGTERM);
-    _exit(signal == SIGTERM ? 0 : 1);
+    _exit(1);
+}
+static void catch_stop(void) {
+    struct sigaction action = {.sa_sigaction = stop, .sa_flags = SA_SIGINFO};
+    sigaction(SIGTERM, &action, NULL);
 }
 
 int main(void) {
@@ -100,13 +124,16 @@ int main(void) {
     mkdir(STATE, 0700);
     mkdir(STATE "/bin", 0755);
     chmod(STATE, 0700);
+    struct stat history;
+    if (!stat(kHistory, &history) && history.st_size > 8192) unlink(kHistory);
+    note("start", 0, -1);
     link_commands();
     if (access(kHostKey, R_OK)) {
         char *make[] = {PROGRAMS "unixnu-dropbearkey", "-t", "ed25519", "-f", (char *)kHostKey, NULL};
         int status = run(make);
         syslog(LOG_NOTICE, "unixnu live: new host key, status %d", status);
     }
-    signal(SIGTERM, stop);
+    catch_stop();
     announce();
     dispatch_async(dispatch_get_global_queue(0, 0), ^{ guard(); });
     for (;;) {
@@ -120,6 +147,7 @@ int main(void) {
             while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
             server = 0;
         }
+        note(error ? "server did not start, error" : "server ended, status", error ? error : status, -1);
         syslog(LOG_ERR, "unixnu live: server ended (start error %d, status %d), again in 3 s", error, status);
         sleep(3);
     }

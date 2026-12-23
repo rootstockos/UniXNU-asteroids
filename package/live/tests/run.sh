@@ -21,7 +21,7 @@ if [ "$(uname)" = Darwin ]; then   # the phone program against a pretended kerne
     "$out/labapp" "$out/phone" 2> "$out/said" || { tail -n 5 "$out/said"; exit 1; }
     ${CC:-cc} -Wall -Wextra -Werror -fobjc-arc -include reboot_standin.h -I../.. -I. -o "$out/live" ../LiveTool.m -framework Foundation -framework CoreGraphics -framework ImageIO -framework IOSurface
     echo 'static const char *const kCommands[][2] = {{"live", "x"}};' > "$out/live_commands.h"
-    ${CC:-cc} -Wall -Wextra -Werror -Wno-unused-function -I"$out" -o "$out/live_access" live_access_host.c
+    ${CC:-cc} -Wall -Wextra -Werror -Wno-unused-function -I"$out" -DSTATE="\"$out\"" -o "$out/live_access" live_access_host.c
     "$out/live_access"
     [ "$(GUARD=1 "$out/live" start-guard)" = "start guard: waiting for the first ssh login" ]
     [ "$(GUARD=1 "$out/live" start-guard off)" = "start guard: ended" ]
