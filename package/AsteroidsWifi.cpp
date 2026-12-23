@@ -137,13 +137,15 @@ void logRings(const char *why) {
 constexpr unsigned kArenaBlocks = 16384;
 struct Arena {uint8_t *va; uint64_t pa, iova; size_t bytes; struct Block {uint32_t off, size; bool used;} *blocks; unsigned count; size_t used, peak; unsigned failures;
               IOBufferMemoryDescriptor *memory; IOMemoryMap *map;} gArena;
-// Where the window lives: below 4 GiB, in the modem's carveout (stock devicetree mpss_mem 0x8ac00000 + 230 MiB; UniXNU never starts the
-// modem, and DarwinBoot gives XNU only the DRAM above 4 GiB). ath11k gives this chip a 32-bit DMA mask: with the window at its 36-bit
+// Where the window lives: below 4 GiB, in the middle of the memory the bootloader loads the boot image into (the firmware map's "Kernel",
+// 0xa8000000 + 256 MiB; the image fills less than its first half, the bootloader's ramdisk and tree its end). DarwinBoot copies all XNU
+// needs into XNU's window above 4 GiB. Until 2026-12-23 it was the modem's own memory, which the modem (ModemProbe.cpp) now
+// needs. ath11k gives this chip a 32-bit DMA mask: with the window at its 36-bit
 // physical address in XNU's memory the copy engines coped, but the receive DMA lost buffers and the firmware asserted in
 // whalRecvDmaLeakRecovery at the first scan. Translating the WLAN stream instead faulted: its boot-loader bank (70) is not the kernel's
 // to program (an SError at the first context register write). wifi-dma-pa=ADDR moves the window; wifi-dma-pa=0 allocates it in XNU's
 // memory.
-constexpr uint64_t kLowWindow = 0x8ac00000, kLowWindowBytes = 230ull << 20;
+constexpr uint64_t kLowWindow = asteroids_remote::kWifiWindow, kLowWindowBytes = 64ull << 20;
 bool arenaInit(size_t bytes) {
     gArena.blocks = static_cast<Arena::Block *>(IOMallocData(kArenaBlocks * sizeof(Arena::Block)));
     if (!gArena.blocks) return false;
@@ -981,17 +983,19 @@ void wifiThread(void *, wait_result_t) {
     // its PCIe bridge filter (ccpm_pcie.c) to block everything outside ONE span: from the lower range's start to the higher range's end
     // (overlapping ranges program nothing). Every address the chip touches must be in that span: the DMA arena (the streams pass
     // through, so its address is the chip's) and the GIC interrupt doorbell, which here is a physical address below the arena (stock
-    // maps it into the IOVA window). So: the doorbell page, then the MSA (wlan_msa_region@a6400000); the arena lies between them.
+    // maps it into the IOVA window). So: the doorbell page, then from the MSA (wlan_msa_region@a6400000) to the arena's end when that is the
+    // higher; an arena below the MSA lies between them. Seen: an arena at 0xb0000000 with the MSA's end as the limit (ccpm_pcie.c:1087).
     // Seen: arena+MSA (ddr1/ddr2, a third range is ignored) blocked the doorbell (1072 invalid PCIe write); 0..4G+MSA (ddr3) dropped
     // the first range and left only the MSA (1077 invalid PCIe read).
     // wifi-ddr=0 declares none (as before 2026-12-02: the firmware's own copies into refill buffers failed, wal_rx_offload.c:593/602).
     unsigned ddr = 1;
     PE_parse_boot_argn("wifi-ddr", &ddr, sizeof ddr);
     if (ddr) {
-        const uint64_t lo = kMsiAddr & ~0xfffULL, hi = 0xa6400000ULL + 0xc00000ULL;
+        const uint64_t lo = kMsiAddr & ~0xfffULL, msa = 0xa6400000ULL, end = gArena.iova + gArena.bytes;
+        const uint64_t hi = end > msa + 0xc00000ULL && end <= 0x100000000ULL ? end : msa + 0xc00000ULL;
         nw_wifi_ddr_ranges[0] = lo; nw_wifi_ddr_ranges[1] = 0x1000;
-        nw_wifi_ddr_ranges[2] = 0xa6400000ULL; nw_wifi_ddr_ranges[3] = 0xc00000ULL;
-        if (gArena.iova < lo || gArena.iova + gArena.bytes > hi)
+        nw_wifi_ddr_ranges[2] = msa; nw_wifi_ddr_ranges[3] = hi - msa;
+        if (gArena.iova < lo || end > hi)
             logf(3, "wifi: DMA arena 0x%llx+0x%llx outside the declared span 0x%llx-0x%llx", (unsigned long long)gArena.iova,
                  (unsigned long long)gArena.bytes, (unsigned long long)lo, (unsigned long long)hi);
     }

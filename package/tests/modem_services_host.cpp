@@ -8,8 +8,8 @@
 extern "C" {
 #include "QcomQrtr.h"
 }
-constexpr uint64_t kBase = 0x8ac00000, kSize = 0xe600000, kMetadata = 0x9db00000;
-namespace R {constexpr uint64_t kMetadataMax = 0x100000;}
+constexpr uint64_t kBase = 0x8ac00000, kSize = 0xe600000, kMetadata = 0x9db00000, kStorage = 0x9e000000, kStorageBytes = 0x280000;
+namespace R {constexpr uint64_t kWifiWindow = 0xb0000000;}
 static unsigned argWifi; static uint64_t argWindow; static bool haveWindow;
 static void PE_parse_boot_argn(const char *name, void *to, size_t size) {
     if (!strcmp(name, "wifi")) memcpy(to, &argWifi, size);
@@ -60,10 +60,11 @@ int main() {
     CHECK(rows == 12 && names == MODEM_SERVICES_MAX && rows + 6 <= 20);   // BootLog.c asks for 20 at most
     CHECK(modem_services_row(&s, 0, row, 20) == 19 && strlen(row) == 19);
     argWifi = 0; CHECK(!wifiHasTheCarveout());
-    argWifi = 5; CHECK(wifiHasTheCarveout());
+    argWifi = 5; CHECK(!wifiHasTheCarveout());   // its own place
     haveWindow = true; argWindow = 0x90000000; CHECK(wifiHasTheCarveout());
     argWindow = 0x8a000000; CHECK(wifiHasTheCarveout());   // starts below, reaches in
     argWindow = 0x9db00000; CHECK(wifiHasTheCarveout());   // where the metadata goes
+    argWindow = 0x9e200000; CHECK(wifiHasTheCarveout());   // the end of the storage's buffer
     argWindow = 0xc0000000; CHECK(!wifiHasTheCarveout());
     argWindow = 0; CHECK(!wifiHasTheCarveout());
     if (!failed) std::puts("modem services: ok");

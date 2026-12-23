@@ -14,6 +14,8 @@ namespace asteroids_remote {
 constexpr uint32_t kIpccWpss = 24;
 // IPCC client of the modem (MPSS).
 constexpr uint32_t kIpccModem = 2;
+// The Wi-Fi module's DMA window (AsteroidsWifi.cpp), unless wifi-dma-pa moves it.
+constexpr uint64_t kWifiWindow = 0xb0000000;
 // Rings client:signal; enables the receive of client:signal.
 void ring(uint32_t client, uint32_t signal);
 void enableDoorbell(uint32_t client, uint32_t signal);
@@ -25,6 +27,8 @@ int allocItem(const QcomSmemPartition &part, uint16_t item, uint32_t size);
 volatile uint8_t *item(const QcomSmemPartition &part, uint16_t id, uint32_t *size);
 // One message to the AOSS (the open QMP channel of the DSP bring-up); 0 when the AOSS took it within a second.
 int qmp(const char *message);
+// The modem's vote: cx and mx stay at least at this level whatever the others drop.
+void holdRails(uint32_t level);
 // Votes two RPMh ARC resources (cmd-db names) to the levels given (RPMh level values; 0 drops the vote). 0 or a negative error.
 int voteRails(const char *a, const char *b, uint32_t level_a, uint32_t level_b, bool *seen = nullptr);
 // A PAS image: firmware path (as sheng_fw_open takes it), authenticated, its segments loaded into base/size, then started.

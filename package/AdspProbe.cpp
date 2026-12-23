@@ -689,7 +689,7 @@ bool startGlink() {
 
 // asteroids: the VPU's rails (asteroids_video_rails), voted here because this thread owns the TCS and the WPSS's votes of cx and mx. The
 // MM1 bus clock goes with them: a BCM with an enable mask (Linux milos.c bcm_mm1): commit, valid, vote 1.
-uint32_t gVideoRails, gWpssRails[2], gModemCx;
+uint32_t gVideoRails, gWpssRails[2], gModemRails;
 volatile uint32_t gVideoAsk;      // the level asked for; 0: nothing asked
 volatile int32_t gVideoAnswer;    // 1: none yet
 void voteVideo() {
@@ -758,6 +758,7 @@ int qmp(const char *message) {
     if (!::waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {qcom_qmp_abandon(&gQmp); return -60;}
     return 0;
 }
+void holdRails(uint32_t level) {gModemRails = level;}
 int voteRails(const char *a, const char *b, uint32_t level_a, uint32_t level_b, bool *seen) {
     QcomRpmhResource ra, rb;
     uint32_t ia = 0, ib = 0;
@@ -767,10 +768,10 @@ int voteRails(const char *a, const char *b, uint32_t level_a, uint32_t level_b, 
     if (!strcmp(a, "cx.lvl") && !strcmp(b, "mx.lvl")) {
         gWpssRails[0] = level_a; gWpssRails[1] = level_b;
         if (level_a < gVideoRails) level_a = gVideoRails;
-        if (level_a < gModemCx) level_a = gModemCx;
+        if (level_a < gModemRails) level_a = gModemRails;
         if (level_b < gVideoRails) level_b = gVideoRails;
+        if (level_b < gModemRails) level_b = gModemRails;
     } else if (!strcmp(a, "cx.lvl") && !strcmp(b, "mss.lvl")) {   // the modem's
-        gModemCx = level_a;
         if (level_a < gVideoRails) level_a = gVideoRails;
         if (level_a < gWpssRails[0]) level_a = gWpssRails[0];
     }

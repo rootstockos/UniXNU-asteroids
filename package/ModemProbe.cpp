@@ -10,8 +10,8 @@
 // supplies cx.lvl and mss.lvl (the devicetree calls it mx) at level 384 until handover; AOSS load_state "modem"; SMP2P items 435 (in) and
 // 428 (out), remote pid 1, IPCC client 2; crash reason SMEM item 421; the GLINK edge's IPCRTR.
 //
-// The Wi-Fi module's DMA window lies in the modem's carveout by default (AsteroidsWifi.cpp), which is the modem's alone once it runs:
-// with the module on (wifi=5) and its window there, the modem is not started.
+// The modem's carveout is its alone once it runs: when wifi-dma-pa puts the Wi-Fi module's DMA window there (wifi=5), the modem is not
+// started.
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
@@ -219,12 +219,12 @@ void serviceGlink() {
 
 bool wifiHasTheCarveout() {
     unsigned wifi = 0;
-    uint64_t window = kBase;
+    uint64_t window = R::kWifiWindow;
     PE_parse_boot_argn("wifi", &wifi, sizeof wifi);
     PE_parse_boot_argn("wifi-dma-pa", &window, sizeof window);
     constexpr uint64_t most = 256ull << 20;   // the largest window wifi-dma allows
     return wifi >= 5 && ((window + most > kBase && window < kBase + kSize) ||
-                         (window + most > kMetadata && window < kMetadata + R::kMetadataMax));
+                         (window + most > kMetadata && window < kStorage + kStorageBytes));   // the metadata to the storage's buffer
 }
 // Copies of the modem's partitions, and the buffer they go through. Reads only.
 int loadStorage() {
@@ -270,6 +270,7 @@ void start() {
 
     // The most, as Linux's qcom_q6v5_pas.c asks for; mx with cx, which does not run above it. This probe never lowers them again: others use
     // cx and mx, and the phone restarts after it.
+    R::holdRails(kLevelMost);
     static const char *const rail[2] = {"mx.lvl", "mss.lvl"};
     for (unsigned i = 0; !rc && i < 2; ++i) {
         bool seen = false;
