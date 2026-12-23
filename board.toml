@@ -452,7 +452,14 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 # The render server composites in 8-bit BGRA (see the iPadOS 27 payload): the iPhone17,4 cache has QuartzCore's
 # IOMFBDisplay::framebuffer_pixel_format branch at the same place (0x184461928, dyld_shared_cache_arm64e.01 file offset 0x4061928, checked
 # 2026-11-13 in the D48 SystemOS cryptex 043-69270-710).
-text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5"]
+# The brightness slider, two more in CoreBrightness (dyld_shared_cache_arm64e.38), which backboardd runs:
+# - -[BrightnessSystemInternal initBLControl:] (0x22aa60138): `b.eq` to VMBLControl when IsVirtualDevice is set, a control for a virtual
+#   machine's host that knows no slider and never asks the panel. NOP: the control for a real panel (BLControl).
+# - ___DisplaySetProperty, DisplaySyncBrightnessTransactions (0x22a9f3290): `cset w8, ne` becomes `mov w8, #0`, so CoreBrightness steps its
+#   fades with its own timer and not with a CADisplayLink inside backboardd, which never fired on fuxi (its fades stood still).
+text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5",
+               "dyld_shared_cache_arm64e.38,2660138,c0030054,1f2003d5",
+               "dyld_shared_cache_arm64e.38,25f3290,e8079f1a,08008052"]
 # The line may have 1000 characters. Left out because they change nothing here: gpu-irq=1, offline-hid-home=1, gpu-dcvs-up=85 and
 # offline-key-events=1 (the defaults in the one place that reads each), and memlimit-scale and cs-lazy, which no code of this OS's kernel reads.
 kernel_args = ["offline-legacy-unit-scale=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",

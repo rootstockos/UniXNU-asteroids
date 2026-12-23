@@ -118,15 +118,16 @@ extern "C" int asteroids_panel_level(uint32_t level) {
     return rc;
 }
 
-// Display off (28, then 120 ms) and sleep in (10, then 100 ms), or sleep out (11, then 80 ms) and display on (29, then 10 ms). The waits
-// sleep the calling thread, so this runs on a thread or work loop, never in an interrupt.
+// Display off (28, then 120 ms) and sleep in (10, then 120 ms: a sleep out may not follow earlier, and iOS can wake at once), or
+// sleep out (11, then 80 ms) and display on (29, then 10 ms). The waits sleep the calling thread,
+// so this runs on a thread or work loop, never in an interrupt.
 extern "C" int asteroids_panel_power(bool on) {
     if (!gDsi) return -1;
     IOLockLock(gLock);
     int rc = dcsShort(on ? 0x11 : 0x28);
     IOSleep(on ? 80 : 120);
     rc |= dcsShort(on ? 0x29 : 0x10);
-    IOSleep(on ? 10 : 100);
+    IOSleep(on ? 10 : 120);
     IOLockUnlock(gLock);
     if (!rc) native_panel_stats[12] = on ? 1 : 0;
     return rc;
