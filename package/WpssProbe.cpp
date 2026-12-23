@@ -49,6 +49,8 @@ extern "C" {volatile int32_t asteroids_wpss_restart[4];}
 // 2 s slots show the last one reached (for a hang during the restart). 1 shutdown done, 2 link down sent, 3 SMP2P reset, 4 load state off,
 // 5 load state on, 6 proxy votes, 7 image loaded and started, 8 ready, 9 GLINK up.
 extern "C" {volatile int32_t asteroids_wpss_restart_step;}
+// The first start is decided: until then a failure in native_wpss_stats[0] may still be tried once more (the Wi-Fi worker waits).
+extern "C" {volatile int asteroids_wpss_decided;}
 
 namespace {
 namespace R = asteroids_remote;
@@ -723,6 +725,25 @@ bool start() {
     return true;
 }
 
+// The first start once more, through the recovery's steps (restartAfterFatal), which start from any state of the WPSS after SMP2P is set up.
+// Not for a missing image: openAndBoot has waited for that already. The [wpss] row keeps the first failure's error beside the new stage.
+bool startAgain() {
+    const int32_t step = -native_wpss_stats[0], error = native_wpss_stats[1];
+    if (!gRestart || step < StLoadState || step > StReady || (step == StStarted && error == -1)) return false;
+    IOLog("wpss: the first start failed at step %d (error %d), trying once more\n", step, error);
+    gFatalAt = mach_absolute_time();
+    asteroids_wpss_dump[0] = 3;   // shut down, as the recovery finds it: dumpAfterFatal keeps away
+    restartAfterFatal();
+    const bool up = asteroids_wpss_restart[1] == 1;
+    IOLog("wpss: the second start %s after %d ms (stage %d error %d)\n", up ? "worked" : "failed", asteroids_wpss_restart[3], native_wpss_stats[0],
+          native_wpss_stats[1]);
+    if (up) {   // the Wi-Fi worker counts restarts from its own start on
+        for (unsigned i = 0; i < 4; ++i) asteroids_wpss_restart[i] = 0;
+        asteroids_wpss_restart_step = 0;
+    }
+    return up;
+}
+
 bool startGlink() {
     int rc = R::allocItem(gPart, kItemGlinkDesc, 32);
     if (!rc) rc = R::allocItem(gPart, kItemGlinkTx, kGlinkFifo);
@@ -762,8 +783,8 @@ extern "C" void asteroids_wpss_run(void) {
     if (!gLock || !gQueue || !gIntents) {fail(StSmp2p, -12); return;}
     qcom_qrtr_init(&gQrtr, 1, routerSend, nullptr);
     asteroids_wifi_sleep_clock();  // before the WPSS powers the WCN (wifi-sleepclk; see AsteroidsWifi.cpp)
-    if (!start()) return;
-    startGlink();
+    if (start()) startGlink();
+    else startAgain();
 }
 
 extern "C" void asteroids_wpss_service(void) {serviceAop(); service();}

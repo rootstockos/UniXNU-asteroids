@@ -82,6 +82,7 @@ enum {
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
+  kFilterMonitorEvents = 564,
 };
 // events
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
@@ -451,6 +452,10 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   note_frame(frame, held, false);
   if (gRxProfile) note_order(frame, held);
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+  // Received frames go to /dev/bpf here, with their Ethernet header: ifnet_input() does not do it. IPConfiguration reads the router's
+  // ARP answer there. Without it, it publishes the IPv4 address only after 60 s, when wifid gives the network up. (UniXNU-sheng's fix.)
+  // Without a listener on the interface this only looks at one pointer.
+  bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
   mbuf_setnextpkt(m, nullptr);
   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
@@ -470,6 +475,9 @@ errno_t if_output(ifnet_t, mbuf_t m) {
     // The frame's kind, read in place when its first buffer holds all of it (an acknowledgement does).
     if (mbuf_len(m) >= length) note_frame(static_cast<const uint8_t *>(mbuf_data(m)), length, true);
     else note_packet(m, length, mbuf_read, true);
+#if !SHENG_WIFI_ETHERNET
+    bpf_tap_out(gIf, DLT_EN10MB, m, nullptr, 0);   // captures; the stack does it only for drivers of IONetworkingFamily
+#endif
     // A refused frame is counted (the traffic line shows the count); the first ones are also written out.
     if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release)) { if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)"); }
     else {ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake(); return 0;}
@@ -620,6 +628,10 @@ int apple80211(bool set, apple80211req &rq) {
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
+    // The events the caller wants (33 bytes: a flag and a 256-bit mask). All events are posted and IO80211 sorts them out itself, so there is
+    // nothing to keep. A refusal makes wifid's WiFiDeviceScheduleWithQueue return before it opens its dynamic store: it then never learns
+    // the interface's IPv4 address and leaves every network it joined by itself after 60 s (reason 1005, "Not Primary Interface").
+    case kFilterMonitorEvents: return 0;
     default: return EOPNOTSUPP;
     }
   }

@@ -657,6 +657,7 @@ void adspThread(void *, wait_result_t) {
     stage(StSurveyed);
     if (mode < 2 || !start() || !startGlink()) return;
     asteroids_wpss_run();  // asteroids: the WiFi processor, with wifi=2 or more (WpssProbe.cpp); returns at once without it
+    asteroids_wpss_decided = 1;
     // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
     // a send waits for an intent or FIFO room (then it looks again every second).
     for (;;) {
