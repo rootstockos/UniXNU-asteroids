@@ -42,7 +42,7 @@ int main() {
         const uint32_t back = panel_level_for_nits((int32_t)(((uint64_t)panel_millinits_for_level(level) << 16) / 1000));
         CHECK(back <= level && level - back <= 1);
     }
-    // The model gives what the phone showed when the middle and the minimum were published as plain numbers (SCAN3-390)...
+    // The model gives what the phone showed when the middle and the minimum were published as plain numbers...
     const int32_t before[3] = {(int32_t)(kPanelMaxNits << 16), (int32_t)kPanelMidNits, (int32_t)kPanelMinNits};
     CHECK(shown_level(0.15, before) == 965 && shown_level(0.3, before) == 1139 && shown_level(0.5, before) == 1604);
     // ...and with what is published now, every slider position arrives as it left.

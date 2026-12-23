@@ -39,7 +39,7 @@ static int standin_sysctl(const char *name, void *old, size_t *size, void *new, 
     if (strcmp(name, "kern.boot_reset")) return sysctlbyname(name, old, size, new, length);
     if (getenv("OLD_IMAGE")) { errno = ENOENT; return -1; }
     const int order = new && length == 4 ? *(int *)new : 0;
-    if (order == BOOT_RESET_WATCHDOG_CHECK && getenv("NO_WATCHDOG_CHECK")) { errno = EINVAL; return -1; }     // the kernel of an image up to SCAN9
+    if (order == BOOT_RESET_WATCHDOG_CHECK && getenv("NO_WATCHDOG_CHECK")) { errno = EINVAL; return -1; }     // a kernel that does not know the check yet
     struct boot_reset_answer a = {.refused = order == BOOT_RESET_WATCHDOG_CHECK ? (getenv("CORE_FILE_OPEN") ? 2 : getenv("WATCHDOG_STOPPED") != NULL) : getenv("CELL_REFUSED") ? 5 : 0};
     fprintf(stderr, "stand-in: order %d\n", order);
     strcpy(a.text, order == BOOT_RESET_WATCHDOG_CHECK ? (a.refused == 2 ? "core file open, a panic would NOT unmount the volumes; watchdog: armed and pinged" : a.refused ? "watchdog: not armed" : "watchdog: armed and pinged") : order == 0 ? "psci v10001 | spmi v70010000 sdam48=04 read=0 ok=1" : a.refused ? "mark refused: apid 9 is owned by EE 2" : "mark: cell 00 -> 04 rc=0");

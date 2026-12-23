@@ -3,7 +3,7 @@
 
     stacks-names.py STACKS --cache dyld_shared_cache_arm64e [--dylib NAME=FILE]... [--bench rows.jsonl] [--thread TEXT] [--min MS] [--depth N]
 
-"runnable" is the time a thread was running or waiting for a core; "on a core" is what the kernel counted for it (recordings since LIVE9).
+"runnable" is the time a thread was running or waiting for a core; "on a core" is what the kernel counted for it (older recordings lack it).
 The difference is the wait for a core, plus the moments the recorder itself stops the thread.
 
 Without --bench: every thread, its longest stays in one place and where it was most. With --bench: for each gesture, the frame gaps over

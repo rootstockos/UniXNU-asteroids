@@ -268,7 +268,7 @@ static int loader_armed(void) {
     loader(); pass(1); boot_lab_early(); policy(); const int ok = lived(3600) && asked(0, "armed and pinged") && heard("last ping 4000 ms ago") && interrupts && threads[0].gone;
     panic_screen(); pass(24); const int early = dog.bitten; pass(7); return ok && !early && dog.bitten;
 }
-static int loader_slow(void) { loader(); const int ok = lived(84); boot_lab_early(); policy(); return ok && lived(3600); }       // SCAN6 armed after 33 s
+static int loader_slow(void) { loader(); const int ok = lived(84); boot_lab_early(); policy(); return ok && lived(3600); }       // on the phone it was armed after 33 s
 static int loader_stops(void) { loader(); const int ok = lived(84); pass(7); return ok && dog.bitten; }                          // the kernel never gets to its arming
 static int loader_panic(void) { loader(); pass(3); panic_screen(); pass(24); const int early = dog.bitten; pass(7); return !early && dog.bitten; }
 static int loader_let_go(const char *why) { loader(); pass(1); boot_lab_early(); return lived(3600) && !dog.on && not_armed() && heard(why) && interrupts; }  // without the policy's pings

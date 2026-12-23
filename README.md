@@ -192,7 +192,7 @@ under `out/asteroids-12gb-256gb/`.
 ### The state tested on the phone
 
 The branches named under "Sources" hold what runs on a 12 GB / 256 GB phone (iOS 27.0.1, 2026-12-23), with the GPU driver of
-NativeMetal `14e8d32`. The images on that phone were lab images (below). Most of the state is in `board.toml` and needs nothing.
+NativeMetal `927ec1d`. The images on that phone were lab images (below). Most of the state is in `board.toml` and needs nothing.
 These are given to the payload command:
 
 ```sh
@@ -227,6 +227,7 @@ the same name without the ending in the environment decides over them:
 | `NATIVE_METAL_PREFER_SYSMEM_1X` | 1 | |
 | `NATIVE_METAL_SCANOUT_TWIN_DEFAULT` | 1 | 0: the screen buffers are drawn uncompressed |
 | `NATIVE_METAL_DROP_HIDDEN_DEFAULT` | 3 | 1: only covered fills are left out; 0: everything is drawn |
+| `NATIVE_METAL_DROP_REPEATS` | (not set) 1 | in every process, apps too: 0: stencil draws that repeat the one before them are drawn as well; 2: the same, and counted in the log |
 | `NATIVE_METAL_LOOSE_SHAPES` | (not set) 64 | shapes of the UI with at least so many vertices are drawn without the GPU's ordering of overlapping triangles; 0: none |
 | `NATIVE_METAL_DROP_EXACT` | (not set) | 1: an older rule for what may be left out, whose saving fades with use |
 
