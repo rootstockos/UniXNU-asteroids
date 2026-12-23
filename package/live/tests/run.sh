@@ -2,15 +2,23 @@
 # Host tests of the live access tools.
 set -e
 cd "$(dirname "$0")"; out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
+# "set -e" passes over a failure on the left of && and over every "! command": one command a line, and refused for what must fail.
+refused() { got=0; "$@" || got=$?; if [ $got = 0 ] || [ $got -ge 126 ]; then echo "should have been refused, ended with $got: $*"; exit 1; fi; }
 sed -n '/^static int new_text(/,/^}/p' ../LiveTool.m > "$out/new_text.inc"
-${CC:-cc} -Wall -Wextra -I"$out" -o "$out/new_text" new_text_host.c && "$out/new_text"
-${CC:-cc} -Wall -Wextra -fsanitize=undefined,address -o "$out/bench_host" bench_host.c && "$out/bench_host"
-${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -fsanitize=undefined,address -o "$out/counters_host" thread_counters_host.c && "$out/counters_host"
-${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -fsanitize=undefined,address -o "$out/touch_log" touch_log_host.c && "$out/touch_log"
+${CC:-cc} -Wall -Wextra -I"$out" -o "$out/new_text" new_text_host.c
+"$out/new_text"
+${CC:-cc} -Wall -Wextra -fsanitize=undefined,address -o "$out/bench_host" bench_host.c
+"$out/bench_host"
+${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -fsanitize=undefined,address -o "$out/counters_host" thread_counters_host.c
+"$out/counters_host"
+${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -fsanitize=undefined,address -o "$out/touch_log" touch_log_host.c
+"$out/touch_log"
 if command -v qemu-system-aarch64 > /dev/null && command -v ld.lld > /dev/null; then thread_counters_el1/run.sh; else echo "thread counters at EL1: not run here (needs qemu-system-aarch64, ld.lld)"; fi
-${CXX:-c++} -std=c++17 -O1 -Wall -Wextra -fsanitize=undefined,address -o "$out/dcvs_host" dcvs_host.cpp && "$out/dcvs_host"
+${CXX:-c++} -std=c++17 -O1 -Wall -Wextra -fsanitize=undefined,address -o "$out/dcvs_host" dcvs_host.cpp
+"$out/dcvs_host"
 sed 's/volatile uint32_t \*/Reg */g' ../../BootResetCore.h > "$out/BootResetCoreModel.h"
-${CXX:-c++} -std=c++17 -Wall -Wextra -fsanitize=undefined,address -I"$out" -o "$out/boot_reset_host" boot_reset_host.cpp && "$out/boot_reset_host"
+${CXX:-c++} -std=c++17 -Wall -Wextra -fsanitize=undefined,address -I"$out" -o "$out/boot_reset_host" boot_reset_host.cpp
+"$out/boot_reset_host"
 sed -n '/^enum {GunyahWdtControl/,/^\/\/ Writes "bootloader"/p' ../../BootReset.c | sed 's/__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f))/f = 1000000/' > "$out/watchdog.inc"
 sed -n '/^extern int boot_reset_watchdog_taken/p; /^static void uke_gunyah_wdt_pet_thread/,/^}/p; /^static int uke_gunyah_wdt_started/,/^}/p' ../../BootWatchdogPolicy.c > "$out/pet.inc"
 sed -n '/^#define START_GUARD_PRIORITY/,/^\/\/ end of the start guard/p' ../../BenchProbe.c > "$out/guard.inc"
@@ -96,9 +104,9 @@ profile: stop, calling all cores
 profile: stop, all cores answered" ]
     done
     cp /bin/sleep "$out/mapped"; codesign -f -s - "$out/mapped" 2>/dev/null; "$out/mapped" 60 & pid=$!; sleep 1      # a mapped file, before and after another takes its name
-    here=$(stat -f %i "$out/mapped"); "$out/live" maps mapped "$out" > "$out/said"; ! grep -q REPLACED "$out/said"; grep -q " $here .*/mapped$" "$out/said"
+    here=$(stat -f %i "$out/mapped"); "$out/live" maps mapped "$out" > "$out/said"; refused grep -q REPLACED "$out/said"; grep -q " $here .*/mapped$" "$out/said"
     cp "$out/mapped" "$out/new"; mv "$out/new" "$out/mapped"; "$out/live" maps mapped "$out" | grep -q " $here .*/mapped  REPLACED$"
-    kill $pid; ! "$out/live" maps no-such-process 2>/dev/null; echo "maps: ok"
+    kill $pid; refused "$out/live" maps no-such-process 2>/dev/null; echo "maps: ok"
     for wrong in 0 0.01 1.1 x "raw 0" "raw 9" "raw 4096" raw "0.5 1" "panel-restart 1"; do said=0; "$out/live" brightness $wrong 2>/dev/null || said=$?; if [ $said != 64 ]; then echo "brightness $wrong: $said"; exit 1; fi; done
     said=0; "$out/live" brightness > "$out/said" || said=$?   # only reads: a Mac laptop has such a service too, another Mac has none
     if ! grep -q "$( [ $said = 0 ] && echo '^panel service: found, last asked for [0-9]* of [0-9]*\.\.[0-9]*$' || echo '^panel service: NOT FOUND$')" "$out/said"; then cat "$out/said"; exit 1; fi; echo "brightness: ok"
@@ -110,9 +118,9 @@ assert [r["label"] for r in rows] == ["page", "app"] and all(len(r["shown_us"]) 
 assert rows[0]["front"] == [] and rows[1]["front"] == ["Preferences"]
 assert all(len(r["jobs_us"]) >= len(r["shown_us"]) - 2 and all(abs(b - a - 5000) <= 1 for a, b in r["jobs_us"]) for r in rows)'
     BENCH_FINGER=1 "$out/bench" run "$out/lines" | grep -c '"real_finger":true' | grep -qx 2
-    ! BENCH_LOCKED=1 "$out/bench" run "$out/lines" 2>/dev/null
-    ! "$out/bench" swipe 0 0 0 2392 100 2>/dev/null
-    ! "$out/bench" pin 1150 0 0 0 10 2>/dev/null
+    refused env BENCH_LOCKED=1 "$out/bench" run "$out/lines" 2>/dev/null
+    refused "$out/bench" swipe 0 0 0 2392 100 2>/dev/null
+    refused "$out/bench" pin 1150 0 0 0 10 2>/dev/null
     for kind in pinch pinch-old; do
         printf "measure zoom 1 700 - $kind 540 1200 200 900 300 100\n" > "$out/lines"
         "$out/bench" run "$out/lines" | python3 -c 'import json, sys; r = json.loads(sys.stdin.readline()); assert r["points"] > 30 and 380 < r["finger_ms"] < 600'
@@ -126,10 +134,11 @@ assert all(len(r["jobs_us"]) >= len(r["shown_us"]) - 2 and all(abs(b - a - 5000)
         "$out/bench" run "$out/lines" 2> "$out/said" & pid=$!
         if [ "$tail" = 'sleep 3000' ]; then sleep 1; kill -TERM $pid; fi
         wait $pid || true
-        [ "$(grep -c 'stand-in: governor 5 250 3 9 90 70, 60000 ms' "$out/said")" = 1 ] && grep stand-in "$out/said" | tail -n 1 | grep -q 'governor 0 0 0 0 0 0, 0 ms'
+        [ "$(grep -c 'stand-in: governor 5 250 3 9 90 70, 60000 ms' "$out/said")" = 1 ]
+        grep stand-in "$out/said" | tail -n 1 | grep -q 'governor 0 0 0 0 0 0, 0 ms'
     done
     for bad in '0 1000 6 10 85 50 60' '10 1000 6 9 85 50 60' '0 1000 6 9 85 50 0' '0 1000 6 9 85 50 7201' '0 1000 6 9 x 50 60' '0 1000 -6 9 85 50 60' '0 0 0 0 0 0 0' '5'; do
-        ! "$out/bench" governor $bad 2>/dev/null
+        refused "$out/bench" governor $bad 2>/dev/null
     done
     "$out/bench" governor | grep -q "governor 0 1000 6 9 85 50: the image's own"
     "$out/bench" stats | grep -q '"governor":\[0,1000,6,9,85,50\],"governor_held":false'
@@ -141,7 +150,8 @@ assert "counts" not in b and c["group"] == "where" and c["events"] == [0x23, 0x2
 assert -1e6 < s[0][0] <= 0 and lift + 598e6 < s[-1][0] <= lift + 601e6 and all(abs(y[0] - x[0] - 1e6) < 200 for x, y in zip(s, s[1:]))
 assert all(abs(x[1] - 700000) < 100 and x[3] == 1 and abs(x[4] - i * 100000) < 100 and x[6:] == [x[5] // 100 * k for k in range(1, 7)] for i, x in enumerate(s))
 assert {x[2] for x in s} == {2, 4, 5, 6, 7}'
-    [ "$(grep -c 'count on, event 0x23, 60000 ms' "$out/said")" = 1 ] && grep 'stand-in: count' "$out/said" | tail -n 1 | grep -q 'count off'
+    [ "$(grep -c 'count on, event 0x23, 60000 ms' "$out/said")" = 1 ]
+    grep 'stand-in: count' "$out/said" | tail -n 1 | grep -q 'count off'
     printf 'count Preferences often 60\nmeasure app 1 900 Preferences tap 672 1757 60\n' > "$out/lines"       # the end turns it off, too
     "$out/bench" run "$out/lines" 2> "$out/said" | grep -q '"group":"often","on":true,"events":\[8,53,52,42,33112,33124\]'
     grep 'stand-in: count' "$out/said" | tail -n 1 | grep -q 'count off'
