@@ -629,7 +629,7 @@ smmu_sources = sorted(smmu4k.glob('ArmSmmu4K*.c')) + [pm4 / 'AdrenoPM4.c']
 vote_sources = [KITS / 'ShengGmuVotes.c', soc_kit / 'ShengGmuCommandDb.c', hfi_kit / 'AdrenoHfiVotes.c', hfi_kit / 'AdrenoHfiStartup.c',
                 hfi_kit / 'AdrenoHfi.c', soc_kit / 'ShengGmu.c', hfi_kit / 'AdrenoFirmware.c']
 kit_sources = [geni / 'GeniSpi.c', KITS / 'QcomRpmh.c'] + \
-    [KITS / (n + '.c') for n in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ModemServices', 'ModemStorage', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp',
+    [KITS / (n + '.c') for n in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ModemServices', 'ModemStorage', 'ModemFiles', 'ModemRadio', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp',
                                  'ShengBattmgr', 'ShengGpr', 'ShengAudioReach', 'GeniI2c', 'AsteroidsTfa9873', 'SafeRead')]
 for sources_, extra, tag in ((smmu_sources, ('-I', str(smmu4k), '-I', str(pm4)), 'kit'), (vote_sources, vote_flags, 'kit'),
                              (kit_sources, ('-I', str(geni), '-I', str(KITS), '-I', str(tfa_gen)), 'board')):

@@ -3,8 +3,8 @@
 // - "modem:NAME": the device's own split image NAME.b00, NAME.b01, ... in /image of its firmware partition (modem_a, else modem_b), a
 //   FAT volume read in place through the UFS driver (read only; nothing is installed and the boot image does not grow);
 // - any other path: a file on a mounted volume (such as adsp.mbn installed by the owner below /private/var/firmware), read through VFS.
-// Plain reads on the caller's thread: the ADSP thread is the only caller and it runs no interrupt work, so a slow read only delays that
-// bring-up.
+// Plain reads on the caller's thread, which runs no interrupt work. The ADSP thread mounts the volume before the others come; from then on it
+// (the modem's files) and the Wi-Fi worker (its board data) may read at the same time, so the volume's caches have a lock.
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -25,6 +25,7 @@ extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, voi
 
 // ---- the firmware partition ----
 struct partition {
+    IOLock *lock;
     uint32_t lun;
     uint64_t first;
     uint64_t cached;  // block in block (UINT64_MAX: none)
@@ -67,6 +68,7 @@ static int mountPartition(void)
     struct partition *p = IOMallocType(struct partition);
     FatVolume *v = IOMallocType(FatVolume);
     int rc = ENOENT;
+    p->lock = IOLockAlloc();
     for (unsigned i = 0; i < 2 && rc; ++i) {
         uint64_t blocks = 0;
         // ENXIO while the UFS driver is not ready yet: the caller tries again later
@@ -74,7 +76,8 @@ static int mountPartition(void)
         p->cached = UINT64_MAX;
         rc = fat_mount(v, blocks * 4096, partitionRead, p) ? EFTYPE : 0;
     }
-    if (rc) {IOFreeType(p, struct partition); IOFreeType(v, FatVolume); return rc;}
+    if (!rc && !p->lock) rc = ENOMEM;
+    if (rc) {if (p->lock) IOLockFree(p->lock); IOFreeType(p, struct partition); IOFreeType(v, FatVolume); return rc;}
     gPart = p;
     gVolume = v;
     return 0;
@@ -88,7 +91,10 @@ struct modem_image {
 static int pieceRead(void *context, unsigned piece, uint64_t offset, void *to, size_t length)
 {
     struct modem_image *m = context;
-    return fat_read(gVolume, &m->piece[piece], offset, to, length);
+    IOLockLock(gPart->lock);
+    const int rc = fat_read(gVolume, &m->piece[piece], offset, to, length);
+    IOLockUnlock(gPart->lock);
+    return rc;
 }
 
 static int openModem(const char *name, struct modem_image **image, uint64_t *size)
@@ -97,6 +103,7 @@ static int openModem(const char *name, struct modem_image **image, uint64_t *siz
     int rc = mountPartition();
     if (rc) return rc;
     struct modem_image *m = IOMallocType(struct modem_image);
+    IOLockLock(gPart->lock);
     snprintf(path, sizeof path, "image/%s.b00", name);
     FatFile headers;
     rc = fat_open(gVolume, path, &headers);
@@ -113,6 +120,7 @@ static int openModem(const char *name, struct modem_image **image, uint64_t *siz
         if (fat_open(gVolume, path, &m->piece[i])) rc = ENOENT;
         else if (m->piece[i].size < m->split.piece[i].size) rc = EFTYPE;
     }
+    IOLockUnlock(gPart->lock);
     if (rc) {IOFreeType(m, struct modem_image); return rc;}
     *image = m;
     *size = m->split.size;
@@ -181,21 +189,23 @@ void sheng_fw_close(void *handle)
     IOFreeType(fw, struct sheng_fw);
 }
 
-// asteroids: a whole file of the firmware partition (image/..., read in place), for the WiFi module's board data. *data is IOMallocData'd
-// (the caller keeps it for the boot). ENOENT when absent, ENXIO while the UFS driver is not up.
+// asteroids: a whole file of the firmware partition (image/..., read in place), for the WiFi module's board data and the modem's
+// settings. *data is IOMallocData'd. ENOENT when absent, ENXIO while the UFS driver is not up.
 int asteroids_modem_file(const char *path, uint8_t **data, size_t *size)
 {
     *data = NULL; *size = 0;
     int rc = mountPartition();
     if (rc) return rc;
     FatFile file;
+    uint8_t *bytes = NULL;
+    IOLockLock(gPart->lock);
     rc = fat_open(gVolume, path, &file);
-    if (rc == FatNotFound) return ENOENT;
-    if (rc) return EIO;
-    if (file.directory || !file.size || file.size > 16u * 1024 * 1024) return EFTYPE;
-    uint8_t *bytes = IOMallocData(file.size);
-    if (!bytes) return ENOMEM;
-    if (fat_read(gVolume, &file, 0, bytes, file.size)) {IOFreeData(bytes, file.size); return EIO;}
+    if (rc) rc = rc == FatNotFound ? ENOENT : EIO;
+    else if (file.directory || !file.size || file.size > 16u * 1024 * 1024) rc = EFTYPE;
+    else if (!(bytes = IOMallocData(file.size))) rc = ENOMEM;
+    else if (fat_read(gVolume, &file, 0, bytes, file.size)) {IOFreeData(bytes, file.size); rc = EIO;}
+    IOLockUnlock(gPart->lock);
+    if (rc) return rc;
     *data = bytes; *size = file.size;
     return 0;
 }
@@ -205,6 +215,8 @@ int asteroids_modem_list(const char *path, char *out, size_t cap)
 {
     int rc = mountPartition();
     if (rc) return rc;
+    IOLockLock(gPart->lock);
     rc = fat_list(gVolume, path, out, cap);
+    IOLockUnlock(gPart->lock);
     return rc == FatNotFound ? ENOENT : rc ? EIO : 0;
 }

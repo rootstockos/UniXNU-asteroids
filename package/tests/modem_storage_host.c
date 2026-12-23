@@ -78,22 +78,6 @@ int main(void) {
     begin(1); field(1, "/boot/modem_fs1", 15);
     for (uint32_t n = 0; n < len; ++n) {ask(msg, n); CHECK(!answered);}
     msg[8] = 200; send(); CHECK(error() == 1);   // a field longer than the message
-    // files: refused, names kept once
-    ModemFiles f = {0};
-    static const uint8_t rrq[] = "\0\1/readonly/a.mbn\0octet", wrq[] = "\0\2/readwrite/b\0octet";
-    CHECK(modem_files_answer(&f, rrq, sizeof rrq, out) == 19 && out[1] == 5 && out[3] == 1 && !strcmp((char *)out + 4, "file not found") && !out[18]);
-    modem_files_answer(&f, rrq, sizeof rrq, out); modem_files_answer(&f, wrq, sizeof wrq, out);
-    CHECK(f.reads == 2 && f.writes == 1 && !strcmp(f.name[0], "/readonly/a.mbn") && !strcmp(f.name[1], ">/readwrite/b") && !f.name[2][0]);
-    CHECK(!modem_files_answer(&f, (const uint8_t *)"\0\4\0\1", 4, out) && !modem_files_answer(&f, rrq, 3, out));
-    uint8_t *longest = malloc(300); memset(longest, 'x', 300); longest[0] = 0; longest[1] = 1;
-    CHECK(modem_files_answer(&f, longest, 300, out) == 19 && strlen(f.name[2]) == 63); free(longest);
-    // the radio
-    uint8_t r[16]; uint16_t t = 0; uint32_t mode = 99;
-    CHECK(modem_radio_request(0, 1, r) == 7 && !memcmp(r, "\0\1\0\x2d\0\0\0", 7));
-    CHECK(modem_radio_request(1, 2, r) == 11 && !memcmp(r, "\0\2\0\x2e\0\4\0\1\1\0\1", 11));
-    static const uint8_t got[] = {2, 1, 0, 0x2d, 0, 11, 0, 2, 4, 0, 0, 0, 0, 0, 1, 1, 0, 1}, no[] = {2, 2, 0, 0x2e, 0, 7, 0, 2, 4, 0, 1, 0, 60, 0};
-    CHECK(!modem_radio_answer(got, sizeof got, &t, &mode) && t == 1 && mode == 1);
-    CHECK(modem_radio_answer(no, sizeof no, &t, &mode) == 60 && t == 2 && modem_radio_answer(no, 9, &t, &mode) == -1);
     // the sharing call, as Linux's qcom_scm_assign_mem lays it out
     uint64_t x[6]; uint32_t table[QCOM_SCM_SHARE_BYTES / 4]; const uint64_t T = 0x9dc00000;
     qcom_scm_share(x, table, T, PA, 0x280000);

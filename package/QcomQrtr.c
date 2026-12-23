@@ -92,7 +92,7 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
 {
     if (length < QCOM_QRTR_HEADER || le32(packet) != 1) {q->rx_bad++; return -1;}
     const uint32_t type = le32(packet + 4), src_node = le32(packet + 8), src_port = le32(packet + 12);
-    const uint32_t confirm = le32(packet + 16), size = le32(packet + 20), dst_port = le32(packet + 28);
+    const uint32_t confirm = le32(packet + 16), size = le32(packet + 20), dst_node = le32(packet + 24), dst_port = le32(packet + 28);
     if (size > length - QCOM_QRTR_HEADER) {q->rx_bad++; return -1;}
     const uint8_t *data = packet + QCOM_QRTR_HEADER;
     q->rx_packets++;
@@ -102,9 +102,10 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         while (i < q->local_count && q->local[i].port != dst_port) ++i;
         if (i < q->local_count) q->local[i].receive(q->local[i].context, q, dst_port, src_node, src_port, data, size);
         else q->rx_unrouted++;
-        if (confirm) {  /* the sender waits for this before it sends more to the port */
-            const uint32_t words[4] = {src_node, src_port, 0, 0};
-            if (!control(q, QCOM_QRTR_RESUME_TX, words)) q->resumes_sent++;
+        if (confirm) {  /* the sender waits for this before it sends more to the port: from that port, to the sender's, naming our end */
+            uint8_t pkt[CTRL_BYTES] = {0};
+            put32(pkt, QCOM_QRTR_RESUME_TX); put32(pkt + 4, dst_node); put32(pkt + 8, dst_port);
+            if (!emit(q, QCOM_QRTR_RESUME_TX, dst_port, src_node, src_port, pkt, sizeof pkt)) q->resumes_sent++;
         }
         return 0;
     }

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // asteroids: the modem (MPSS) of the Nothing Phone (3a) (SM7635), started to see which services it offers. modem=1 surveys (reads only),
-// modem=2 starts it and lists what it announces on the IPC router; without modem=N nothing here runs. No SIM and no data path (IPA), and the
-// radio is put in low power as soon as the modem offers that. Its EFS partitions (IMEI, calibration) are read once into memory and served
+// modem=2 starts it and lists what it announces on the IPC router, the radio as it starts (off), modem=3 also switches the radio on: the phone
+// may then register with the SIM's network. Without modem=N nothing here runs. No data path (IPA). It gets its settings files from the phone's
+// firmware partition (ModemFiles.c). Its EFS partitions (IMEI, calibration) are read once into memory and served
 // from there (ModemStorage.c): what the modem writes is lost at the restart, and nothing here can write to flash.
 //
 // Facts: the stock 3a devicetree (remoteproc-mss@04080000 "qcom,volcano-modem-pas", qcom,smp2p-modem) and Nothing's kernel
@@ -22,8 +23,11 @@ extern "C" {
 #include "QcomSmp2p.h"
 }
 #include "AsteroidsRemote.h"
+#include "ModemFiles.h"
+#include "ModemRadio.h"
 #include "ModemServices.h"
 #include "ModemStorage.h"
+extern "C" int asteroids_modem_file(const char *path, uint8_t **data, size_t *size);
 extern "C" int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
 extern "C" int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) __attribute__((weak_import));
 
@@ -46,7 +50,6 @@ constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
 constexpr uint32_t kLevelMost = 0xffffffffu, kIntentSize = 0x4400, kIntents = 6;
 constexpr unsigned kQueue = 16, kPacket = 320;   // the longest: the service locator's answers
 
-constexpr uint32_t kUnknown = 0xffff;
 // On the heap: the kernel's __DATA is tight.
 struct Modem {
     int32_t stage, error, items, kib, scm, ready_ms, fatal_ms, refused;
@@ -63,9 +66,11 @@ struct Modem {
     unsigned head, count;
     char crash[160];
     ModemStorage storage;
-    ModemFiles files;
-    int32_t share, locator, radio_set;   // radio_set: 1 asked, 2 done, or minus the error
-    uint32_t radio_before, radio_after;  // the modes read (kUnknown: none)
+    ModemFiles *files;   // its own allocation: together they are more than one may take
+    ModemRadio radio;
+    int32_t share, locator;
+    uint8_t *block;          // a packet with a block of a file, waiting for room; block_length: 0 when none does
+    uint32_t block_length;
     uint8_t *intents;   // kIntentSize * kIntents bytes of receive buffers
 };
 Modem *gModem;
@@ -138,9 +143,17 @@ void storageReceive(void *, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t 
     uint8_t out[MODEM_STORAGE_ANSWER];
     if (const uint32_t n = modem_storage_answer(&gModem->storage, data, length, out)) qcom_qrtr_send_data(q, port, node, from, out, n);
 }
-void filesReceive(void *, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length) {
-    uint8_t out[32];
-    if (const uint32_t n = modem_files_answer(&gModem->files, data, length, out)) qcom_qrtr_send_data(q, port, node, from, out, n);
+void filesReceive(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length) {
+    modem_files_request(gModem->files, node, from, data, length);
+}
+int filesLoad(void *, const char *path, ModemBytes *file) {
+    size_t size = 0;
+    const int rc = asteroids_modem_file(path, &file->data, &size);
+    file->bytes = (uint32_t)size;
+    return rc;
+}
+void filesSend(void *, uint32_t port, uint32_t node, uint32_t peer, const uint8_t *data, uint32_t length) {
+    qcom_qrtr_send_data(&gModem->qrtr, port, node, peer, data, length);
 }
 // The domains of the phone's own lists (image/*.jsn of its modem partition).
 void locatorReceive(void *, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length) {
@@ -151,34 +164,19 @@ void locatorReceive(void *, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t 
     const uint32_t n = qcom_servloc_answer(domains, sizeof domains / sizeof domains[0], data, length, out, sizeof out);
     if (n && !qcom_qrtr_send_data(q, port, node, from, out, n)) gModem->locator++;
 }
-void askRadio(bool set, uint16_t transaction) {
-    Modem &m = *gModem;
-    uint8_t out[16];
-    for (uint32_t i = 0; i < m.services.count; ++i) {
-        if (m.services.service[i].service != MODEM_DMS_SERVICE) continue;
-        qcom_qrtr_send_data(&m.qrtr, kPortRadio, m.qrtr.remote_node, m.services.service[i].port, out, modem_radio_request(set, transaction, out));
-        if (set) m.radio_set = 1;
-        return;
-    }
-}
-void radioReceive(const uint8_t *packet, uint32_t length) {
-    uint32_t type, size, port;
+// The transfers of the file service have ports of their own, and the questions to the modem's services come from one: neither is a service's.
+void otherReceive(const uint8_t *packet, uint32_t length) {
+    uint32_t type, node, from, size, port;
     if (length < QCOM_QRTR_HEADER) return;
-    memcpy(&type, packet + 4, 4); memcpy(&size, packet + 20, 4); memcpy(&port, packet + 28, 4);
-    if (type != QCOM_QRTR_DATA || port != kPortRadio || size > length - QCOM_QRTR_HEADER) return;
-    Modem &m = *gModem;
-    uint16_t transaction = 0;
-    uint32_t mode = kUnknown;
-    const int rc = modem_radio_answer(packet + QCOM_QRTR_HEADER, size, &transaction, &mode);
-    if (transaction == 1) m.radio_before = mode;
-    if (transaction == 3) m.radio_after = mode;
-    if (transaction == 2) {m.radio_set = rc ? -rc : 2; askRadio(false, 3);}
+    memcpy(&type, packet + 4, 4); memcpy(&node, packet + 8, 4); memcpy(&from, packet + 12, 4); memcpy(&size, packet + 20, 4); memcpy(&port, packet + 28, 4);
+    if (type != QCOM_QRTR_DATA || size > length - QCOM_QRTR_HEADER) return;
+    if (port == kPortRadio) modem_radio_answer(&gModem->radio, (uint32_t)sinceStart(), packet + QCOM_QRTR_HEADER, size);
+    else modem_files_packet(gModem->files, port, node, from, packet + QCOM_QRTR_HEADER, size);
 }
 void channelReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
     modem_services_packet(&gModem->services, data, length);
     qcom_qrtr_receive(&gModem->qrtr, data, length);
-    radioReceive(data, length);
-    if (!gModem->radio_set) {askRadio(false, 1); askRadio(true, 2);}   // once, when the service is there
+    otherReceive(data, length);
     if (gModem->qrtr.hello_received) reached(StHello);
     if (gModem->services.count) reached(StServices);
 }
@@ -210,9 +208,28 @@ void serviceGlink() {
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) qcom_glink_set_rx(&m.glink, rx, size);
     }
     qcom_glink_poll(&m.glink);
+    uint8_t ask[MODEM_RADIO_REQUEST];
+    uint32_t to = 0;
+    if (m.count < kQueue / 2)
+        if (const uint32_t n = modem_radio_next(&m.radio, &m.services, (uint32_t)sinceStart(), ask, &to))
+            qcom_qrtr_send_data(&m.qrtr, kPortRadio, m.qrtr.remote_node, to, ask, n);
     while (m.count && m.channel->up && qcom_glink_send(&m.glink, m.channel, m.queue[m.head].data, m.queue[m.head].length) == QcomGlinkOk) {
         m.head = (m.head + 1) % kQueue;
         m.count--;
+    }
+    // The blocks of files, too large for the queue: one at a time, each when the last has gone.
+    while (!m.count && m.channel->up) {
+        if (!m.block_length) {
+            uint32_t port = 0, node = 0, peer = 0;
+            const uint32_t n = modem_files_block(m.files, m.block + QCOM_QRTR_HEADER, &port, &node, &peer);
+            if (!n) break;
+            const uint32_t header[8] = {1, QCOM_QRTR_DATA, m.qrtr.local_node, port, 0, n, node, peer}, padded = (n + 3) & ~3u;
+            memcpy(m.block, header, sizeof header);
+            memset(m.block + QCOM_QRTR_HEADER + n, 0, padded - n);
+            m.block_length = QCOM_QRTR_HEADER + padded;
+        }
+        if (qcom_glink_send(&m.glink, m.channel, m.block, m.block_length) != QcomGlinkOk) break;
+        m.block_length = 0;
     }
     if (m.glink.version_agreed) reached(StGlink);
 }
@@ -328,8 +345,12 @@ extern "C" void asteroids_modem_run(void) {
     reached(StSurveyed);
     if (mode < 2) return;
     m->intents = static_cast<uint8_t *>(IOMallocData(kIntentSize * kIntents));
-    if (!m->intents) {fail(StSmp2p, -12); return;}
-    m->radio_before = m->radio_after = kUnknown;
+    m->block = static_cast<uint8_t *>(IOMallocData(QCOM_QRTR_HEADER + 4 + MODEM_FILES_BLOCK + 4));
+    if (!m->intents || !m->block) {fail(StSmp2p, -12); return;}
+    m->files = IOMallocType(ModemFiles);
+    m->files->load = filesLoad;
+    m->files->send = filesSend;
+    modem_radio_start(&m->radio, mode >= 3);
     qcom_qrtr_init(&m->qrtr, 1, routerSend, nullptr);
     start();
 }
@@ -348,7 +369,8 @@ extern "C" void asteroids_modem_service(void) {
     }
     serviceGlink();
 }
-extern "C" int asteroids_modem_pending(void) {return gModem && gModem->running && gModem->count != 0;}
+// Always, while it runs: the questions to the modem go by the clock (one a few seconds).
+extern "C" int asteroids_modem_pending(void) {return gModem && gModem->running && gModem->glink_started;}
 
 // The log's rows (BootLog.c): row index into out, 0 past the last one.
 extern "C" int asteroids_modem_row(unsigned index, char *out, size_t cap) {
@@ -369,11 +391,8 @@ extern "C" int asteroids_modem_row(unsigned index, char *out, size_t cap) {
             at += snprintf(out + at, cap - at, " %s %u/%u/%u", modem_storage_partition[i], s.file[i].opened, s.file[i].read, s.file[i].written);
         return at;
     }
-    if (index == 4) {
-        int at = snprintf(out, cap, "[modem] locator %d, files asked %u, offered %u:", m->locator, m->files.reads, m->files.writes);
-        for (unsigned i = 0; i < MODEM_TFTP_NAMES && at > 0 && (size_t)at < cap; ++i) at += snprintf(out + at, cap - at, " %s", m->files.name[i]);
-        return at;
-    }
-    if (index == 5) return snprintf(out, cap, "[modem] radio mode %x, low power %d, then %x", m->radio_before, m->radio_set, m->radio_after);
-    return modem_services_row(&m->services, index - 6, out, cap);
+    if (index == 4) return snprintf(out, cap, "[modem] locator %d", m->locator);
+    if (index < 8) return m->files ? modem_files_row(m->files, index - 5, out, cap) : 0;
+    if (index < 11) return modem_radio_row(&m->radio, index - 8, out, cap);
+    return modem_services_row(&m->services, index - 11, out, cap);
 }

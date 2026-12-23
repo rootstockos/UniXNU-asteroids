@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Message layouts: linux-msm/rmtfs qmi_rmtfs.qmi and rmtfs.c, tqftpserv.c (both BSD-3-Clause, used as documentation), QMI DMS. */
+/* Message layouts: linux-msm/rmtfs qmi_rmtfs.qmi and rmtfs.c (BSD-3-Clause, used as documentation). */
 #include "ModemStorage.h"
 #include "QcomQrtr.h"
 #include <string.h>
@@ -106,48 +106,4 @@ uint32_t modem_storage_answer(ModemStorage *s, const uint8_t *request, uint32_t 
     put(out + 3, m.message, 2);
     put(out + 5, (uint64_t)(p - out - QCOM_QMI_HEADER), 2);
     return (uint32_t)(p - out);
-}
-
-uint32_t modem_files_answer(ModemFiles *f, const uint8_t *request, uint32_t length, uint8_t *out)
-{
-    if (length < 4u || request[0] || (request[1] != 1u && request[1] != 2u)) return 0;   /* a read or a write request */
-    const int write = request[1] == 2u;
-    if (write) f->writes++; else f->reads++;
-    char name[sizeof f->name[0]];
-    uint32_t k = 0;
-    if (write) name[k++] = '>';
-    for (uint32_t i = 2; i < length && request[i] && k < sizeof name - 1; ++i)
-        name[k++] = request[i] > 32 && request[i] < 127 ? (char)request[i] : '.';
-    name[k] = 0;
-    for (uint32_t i = 0; i < MODEM_TFTP_NAMES; ++i) {
-        if (!f->name[i][0]) memcpy(f->name[i], name, k + 1u);
-        if (!strcmp(f->name[i], name)) break;
-    }
-    static const uint8_t none[] = "\0\5\0\1file not found";   /* an error: code 1, its text ends in a zero */
-    memcpy(out, none, sizeof none);
-    return sizeof none;
-}
-
-uint32_t modem_radio_request(int set, uint16_t transaction, uint8_t *out)
-{
-    out[0] = QCOM_QMI_REQUEST;
-    put(out + 1, transaction, 2);
-    put(out + 3, set ? 0x2e : 0x2d, 2);
-    put(out + 5, set ? 4 : 0, 2);
-    if (!set) return QCOM_QMI_HEADER;
-    return (uint32_t)(tlv(out + QCOM_QMI_HEADER, 1, 1, 1) - out);   /* mode 1: low power */
-}
-
-int modem_radio_answer(const uint8_t *data, uint32_t length, uint16_t *transaction, uint32_t *mode)
-{
-    QcomQmiMessage m;
-    uint32_t n = 0;
-    if (qcom_qmi_parse(data, length, &m) || m.type != QCOM_QMI_RESPONSE || (m.message != 0x2d && m.message != 0x2e)) return -1;
-    const uint8_t *result = qcom_qmi_tlv(&m, 2, &n);
-    if (!result || n != 4u) return -1;
-    *transaction = m.transaction;
-    if (result[0] | result[1]) {const int error = result[2] | result[3] << 8; return error ? error : -1;}
-    const uint8_t *value = qcom_qmi_tlv(&m, 1, &n);
-    if (m.message == 0x2d && value && n == 1u) *mode = value[0];
-    return 0;
 }

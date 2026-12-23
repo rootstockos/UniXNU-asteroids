@@ -59,6 +59,11 @@ int main() {
     }
     CHECK(rows == 12 && names == MODEM_SERVICES_MAX && rows + 6 <= 20);   // BootLog.c asks for 20 at most
     CHECK(modem_services_row(&s, 0, row, 20) == 19 && strlen(row) == 19);
+    // a packet that asks for the go-ahead gets it as Linux gives it: from the port it came to, to its sender, naming our end
+    static uint8_t resume[64]; static uint32_t resumed;
+    QcomQrtr q; qcom_qrtr_init(&q, 1, [](void *, const uint8_t *p, uint32_t n) {if (n <= sizeof resume) memcpy(resume, p, n); resumed = n; return 0;}, nullptr);
+    const uint32_t asks[10] = {1, QCOM_QRTR_DATA, 0, 0x2c, 1, 8, 1, 0x4005, 0, 0}, gives[13] = {1, QCOM_QRTR_RESUME_TX, 1, 0x4005, 0, 20, 0, 0x2c, QCOM_QRTR_RESUME_TX, 1, 0x4005, 0, 0};
+    CHECK(!qcom_qrtr_receive(&q, reinterpret_cast<const uint8_t *>(asks), sizeof asks) && resumed == sizeof gives && !memcmp(resume, gives, sizeof gives) && q.resumes_sent == 1);
     argWifi = 0; CHECK(!wifiHasTheCarveout());
     argWifi = 5; CHECK(!wifiHasTheCarveout());   // its own place
     haveWindow = true; argWindow = 0x90000000; CHECK(wifiHasTheCarveout());

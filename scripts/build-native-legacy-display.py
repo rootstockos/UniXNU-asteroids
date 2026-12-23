@@ -391,7 +391,7 @@ for src in vote_sources:
 touch_kit_sources=[geni/'GeniSpi.c',ROOT/'kits/asteroids/QcomRpmh.c']
 # asteroids T38: sheng's audio DSP bring-up (sheng-adsp) and its protocol cores, without sheng's audio and Wi-Fi modules; QcomRpmh.c is
 # shared with touch. The battery power source (sheng-battery, ShengBattery.cpp) stages its class as the brightness service does.
-adsp_kit_sources=[ROOT/'kits/asteroids'/(n+'.c') for n in ('QcomMdt','FatVolume','QcomQrtr','ModemServices','ModemStorage','ShengQrtr','QcomSmem','QcomSmp2p','QcomGlink','QcomQmp','ShengBattmgr')]
+adsp_kit_sources=[ROOT/'kits/asteroids'/(n+'.c') for n in ('QcomMdt','FatVolume','QcomQrtr','ModemServices','ModemStorage','ModemFiles','ModemRadio','ShengQrtr','QcomSmem','QcomSmp2p','QcomGlink','QcomQmp','ShengBattmgr')]
 audio_kit_sources=[ROOT/'kits/asteroids'/(n+'.c') for n in ('ShengGpr','ShengAudioReach','GeniI2c','AsteroidsTfa9873')]
 touch_kit_objs=[]
 for src in touch_kit_sources+adsp_kit_sources+audio_kit_sources:
