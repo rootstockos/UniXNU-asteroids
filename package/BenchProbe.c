@@ -22,6 +22,8 @@ extern volatile uint32_t native_gpu_dcvs[15], native_gpu_windows[8];
 extern volatile int32_t *native_gpu_thermal;
 extern volatile uint32_t native_cpufreq_throttle[9];
 extern volatile uint32_t native_legacy_direct[14], native_touch_hid_reports, native_hid_input_command;
+extern volatile uint32_t native_panel_early;             // AsteroidsBacklight.cpp
+extern int asteroids_panel_early_counts(char *text, size_t size);
 extern bool sheng_buttons_press(uint32_t mask, uint32_t ms);
 // ThreadCounters.c
 extern void bench_counters_expire(void);
@@ -532,6 +534,35 @@ static int ubwc_scan_check_sysctl SYSCTL_HANDLER_ARGS {
 	return SYSCTL_OUT(req, text, (size_t)at + 1);
 }
 
+// The panel's sleep out at iOS's power request (PanelSwitch.h): 1 or 0.
+static int panel_early_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	if (req->newptr) {
+		uint32_t value = 0;
+		if (!kauth_cred_issuser(kauth_cred_get())) {
+			return EPERM;
+		}
+		if (req->newlen != sizeof value) {
+			return EINVAL;
+		}
+		int error = SYSCTL_IN(req, &value, sizeof value);
+		if (error || value > 1) {
+			return error ? error : EINVAL;
+		}
+		native_panel_early = value;
+	}
+	uint32_t now = native_panel_early;
+	return SYSCTL_OUT(req, &now, sizeof now);
+}
+
+// What came of it, as text.
+static int panel_early_counts_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	char text[256];
+	asteroids_panel_early_counts(text, sizeof text);
+	return req->newptr ? EPERM : SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+
 /* Picture times for iOS (GopFramebuffer NativePictureTime.h): how many microseconds after each picture iOS starts its next frame, 0 off. The
  * compositor asks at its start whether there are reports at all, so 0 to another value and back needs a restart of the UI; a value in use
  * can be changed at any time. */
@@ -720,7 +751,9 @@ void bench_start(void) {
 	add("ui_size", CTLFLAG_RD, ui_size_sysctl);
 	add("ubwc_scan_check", CTLFLAG_RW, ubwc_scan_check_sysctl);
 	add("picture_time", CTLFLAG_RW, picture_time_sysctl);
+	add("panel_early", CTLFLAG_RW, panel_early_sysctl);
+	add("panel_early_counts", CTLFLAG_RD, panel_early_counts_sysctl);
 	add("ddr_perf", CTLFLAG_RW, ddr_perf_sysctl);
 	add("gpu_faults", CTLFLAG_LOCKED | CTLFLAG_RD, gpu_faults_sysctl);
-	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.bench_counters, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.ddr_perf, kern.ui_size, kern.gpu_faults (lab image)\n");
+	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.bench_counters, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.panel_early, kern.ddr_perf, kern.ui_size, kern.gpu_faults (lab image)\n");
 }

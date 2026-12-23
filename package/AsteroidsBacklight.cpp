@@ -6,6 +6,7 @@
 // for its slider and sets brightness-nits (signed 16.16), one value per step of its own fade (PanelNits.h). The hardware write differs:
 // sheng drives two KTZ8866 backlight chips over I2C, the 3a sends DCS 0x51 to the panel (PanelProbe.cpp's asteroids_panel_level). The 3a has no backlight
 // to turn off, so level 0 turns the panel off (display off, sleep in) and the next level above 0 turns it on before writing the level.
+// The panel's sleep out already goes out when iOS asks its display for power (PanelSwitch.h; panel-early=0 or kern.panel_early=0: not).
 // Kept from sheng, with its reasons: the class answers user space's conformance query for AppleARMBacklight (impersonate) instead of
 // being called that, and NativeSandboxGrantProcess lets backboardd set its properties (UniXNU patches zzw/zzwb sandbox grants). Without
 // the conformance, CoreBrightness's libEDR server never starts and QuartzCore's synchronous send to it blocks the display server (sheng int-236).
@@ -26,26 +27,56 @@
 extern "C" {extern volatile int32_t native_panel_stats[16];}
 extern "C" int asteroids_panel_level(uint32_t level);
 extern "C" int asteroids_panel_power(bool on);
+extern "C" int asteroids_panel_step(uint8_t command);
+extern "C" {volatile uint32_t native_panel_early = 1;}   // BenchProbe.c: kern.panel_early
 
 namespace {
 constexpr uint32_t kMaxLevel = kPanelMaxLevel, kStepMs = 16, kRetries = 5, kRetryMs = 50;
 // The newest brightness asked for: goal << 16 | fade milliseconds, with bit 63 set while the work loop has not taken it.
 volatile uint64_t gRequest;
+// iOS's newest power request for the display that the work loop has not taken (PanelSwitch::Request), and how many came, and how many for on.
+volatile uint32_t gPower, gPowerRequests, gPowerOn;
+
+struct PanelCommands {
+    static int power(bool on) {return asteroids_panel_power(on);}
+    static int wake() {return asteroids_panel_step(0x11);}
+    static int show() {return asteroids_panel_step(0x29);}
+    static int sleep() {return asteroids_panel_step(0x10);}
+    static int write(uint32_t level) {return asteroids_panel_level(level);}
+    static void pause(uint32_t milliseconds) {IOSleep(milliseconds);}
+    static uint64_t clock() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / NSEC_PER_MSEC;}
+};
 }  // namespace
 
 class AsteroidsBacklight : public IOService {
     OSDeclareDefaultStructors(AsteroidsBacklight)
     IOWorkLoop *loop = nullptr;
-    IOTimerEventSource *fade = nullptr, *request = nullptr;
+    IOTimerEventSource *fade = nullptr, *request = nullptr, *power = nullptr;
     uint32_t from = 0, to = 0, failures = 0;
     uint64_t start = 0, period = 0;
     PanelSwitch panel;
+    static inline AsteroidsBacklight *gService = nullptr;
 
     static uint64_t now() {return mach_absolute_time();}
 
     // On the work loop: level 0 turns the panel off; any other level turns it on first when it is off. False: a command did not go out.
     bool setLevel(uint32_t value) {
-        return panel.set(value, [](bool on) {return asteroids_panel_power(on);}, [](uint32_t wanted) {return asteroids_panel_level(wanted);});
+        const uint32_t used = panel.count.used;
+        const bool done = panel.set(value, PanelCommands());
+        if (panel.count.used != used) IOLog("AsteroidsBacklight: panel on, sleep out %u ms before, waited %u ms\n", panel.lead, panel.waited);
+        return done;
+    }
+    // On the work loop: a power request of iOS, or the time PanelSwitch asked for is over.
+    static void powerFired(OSObject *owner, IOTimerEventSource *sender) {
+        AsteroidsBacklight *self = static_cast<AsteroidsBacklight *>(owner);
+        if (!self) return;
+        uint32_t taken = __atomic_exchange_n(&gPower, 0u, __ATOMIC_SEQ_CST);
+        if (taken == PanelSwitch::PowerOn && !native_panel_early) taken = PanelSwitch::None;
+        const bool early = self->panel.early;
+        const uint32_t again = self->panel.powered((PanelSwitch::Request)taken, PanelCommands());
+        if (again) sender->setTimeoutMS(again);
+        else if (early) IOLog("AsteroidsBacklight: sleep out not used, panel back to sleep (%s)\n", self->panel.state == PanelSwitch::Off ? "ok" : "failed");
+        if (__atomic_load_n(&gPower, __ATOMIC_SEQ_CST)) sender->setTimeoutUS(1);     // came meanwhile: its own timer may just have been replaced
     }
     static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
         AsteroidsBacklight *self = static_cast<AsteroidsBacklight *>(owner);   // see impersonate()
@@ -146,8 +177,9 @@ public:
         loop = IOWorkLoop::workLoop();
         fade = IOTimerEventSource::timerEventSource(this, &AsteroidsBacklight::fadeStep);
         request = IOTimerEventSource::timerEventSource(this, &AsteroidsBacklight::requestFired);
-        if (!loop || !fade || !request) return false;
-        if (loop->addEventSource(fade) || loop->addEventSource(request)) return false;
+        power = IOTimerEventSource::timerEventSource(this, &AsteroidsBacklight::powerFired);
+        if (!loop || !fade || !request || !power) return false;
+        if (loop->addEventSource(fade) || loop->addEventSource(request) || loop->addEventSource(power)) return false;
         // The level the boot loader left is not read back: the service starts at the middle, and CoreBrightness sets its own at once.
         panel.level = to = kMaxLevel / 2;
         // sheng's switch: asteroids-backlight-control=0 publishes without backlight-control and the conformance.
@@ -157,8 +189,29 @@ public:
         publishNits();
         publish(panel.level);
         registerService();
+        uint32_t early = 1;
+        PE_parse_boot_argn("panel-early", &early, sizeof early);
+        native_panel_early = early != 0;
+        __atomic_store_n(&gService, this, __ATOMIC_RELEASE);
         native_panel_stats[0] = control == 1 && gAppleClass ? 4 : 3;
         return true;
+    }
+    // From the display driver, on the compositor's thread: only noted here, as setProperties does. Each power request first comes without its
+    // direction (on false); one for on is followed by a second call (on true) within about 1 ms. Without that in 20 ms it was for off.
+    static void displayPowered(bool on) {
+        __atomic_fetch_add(on ? &gPowerOn : &gPowerRequests, 1u, __ATOMIC_RELAXED);
+        AsteroidsBacklight *self = __atomic_load_n(&gService, __ATOMIC_ACQUIRE);
+        if (!self) return;
+        __atomic_store_n(&gPower, (uint32_t)(on ? PanelSwitch::PowerOn : PanelSwitch::PowerOff), __ATOMIC_SEQ_CST);
+        if (on) self->power->setTimeoutUS(1);
+        else self->power->setTimeoutMS(20);
+    }
+    static int counts(char *text, size_t size) {
+        const AsteroidsBacklight *self = __atomic_load_n(&gService, __ATOMIC_ACQUIRE);
+        const PanelSwitch none, &panel = self ? self->panel : none;
+        return snprintf(text, size, "service %d, power requests %u, for on %u; sleep out sent %u: used %u, taken back %u, forgotten %u, failed %u; last used %u ms before display on, waited %u ms",
+                        self != nullptr, gPowerRequests, gPowerOn, panel.count.sent, panel.count.used, panel.count.back, panel.count.forgotten,
+                        panel.count.failed, panel.lead, panel.waited);
     }
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
@@ -201,6 +254,10 @@ OSDefineDefaultStructors(AsteroidsBacklight, IOService)
 #else
 OSDefineMetaClassAndStructors(AsteroidsBacklight, IOService)
 #endif
+
+// Called by NativeLegacyDisplay.cpp (GopFramebuffer): 0 when iOS asks for a power state of the display, 1 when that was for on.
+extern "C" void native_display_powered(uint32_t on) {AsteroidsBacklight::displayPowered(on != 0);}
+extern "C" int asteroids_panel_early_counts(char *text, size_t size) {return AsteroidsBacklight::counts(text, size);}
 
 // Called by PanelProbe.cpp once this file's classes are registered.
 extern "C" bool asteroids_backlight_start(void) {

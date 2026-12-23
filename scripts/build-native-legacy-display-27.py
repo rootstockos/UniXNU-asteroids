@@ -105,7 +105,11 @@ PROTOTYPES = {
     'setNotifyTagMaskGated': 'IOReturn setNotifyTagMaskGated(uint32_t,void *,uint32_t)=0',
     'setFrameInfoNotificationState': 'IOReturn setFrameInfoNotificationState(void *,bool)=0',
     'doSwapInfoNotify': 'IOReturn doSwapInfoNotify(void *,const void *)=0',
-    'finfoSupportIOSharedQueue': 'bool finfoSupportIOSharedQueue()'}
+    'finfoSupportIOSharedQueue': 'bool finfoSupportIOSharedQueue()',
+    # Slots 229 and 266: what a power request of the compositor reaches here (NativeLegacyDisplay.cpp). 229 answers the client's selector 79 (kind,
+    # argument, further arguments and their number, the answer and its size); 266 is asked by request_power_change alone. The names are ours.
+    'getBlock': 'IOReturn getBlock(void *,uint32_t,uint32_t,const uint64_t *,uint32_t,void *,uint32_t)',
+    'isSecondExternal': 'bool isSecondExternal()'}
 by_slot = {slot: name for name, slot in abi['methods'].items()}
 pure = {i for i, (t, _) in enumerate(slots) if t == slots[214][0]}
 renames = []
@@ -131,6 +135,7 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
 #define NATIVE_LEGACY_PICTURE_TIME 1
+#define NATIVE_LEGACY_POWER_REQUEST 1
 static constexpr unsigned kLegacyCurrentSwap={D['current']},kLegacySwapInfoClients={D['swap_info_clients']};
 static constexpr unsigned kRequestDropReasons={R['drop_reasons']},kRequestSwapInfoA={R['swap_info_a']},kRequestSwapInfoB={R['swap_info_b']};
 static constexpr unsigned kNotifyAsyncReference={N['async_reference']},kNotifyMask={N['mask']},kNotifyLastTime={N['last_time']};
