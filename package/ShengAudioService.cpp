@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// From UniXNU-sheng package/ShengAudioService.cpp (BSD-2-Clause-Patent), unchanged.
+// From UniXNU-sheng package/ShengAudioService.cpp (BSD-2-Clause-Patent). asteroids: transport, volume element, real-time limit.
 // The audio service iOS's audio server plug-in opens (hal/ShengAudioPlugIn.c, interface in ShengAudioAbi.h). The service maps the
 // control page and the two sample rings that AudioProbe.cpp owns and passes start and stop requests to its thread; the samples
 // themselves never pass through here. AudioProbe.cpp registers this file's classes (static initializer taken out of __mod_init_func
@@ -70,6 +70,15 @@ static IOReturn setHostClock(task_t task, uint64_t address) {
     return r;
 }
 
+// asteroids: the audio server caps the computation time it asks for its IO thread at 1200000 ticks, 50 ms of Apple's 24 MHz timer. On a
+// 19.2 MHz timer that is 62.5 ms, above the kernel's 50 ms limit, so thread_policy_set refused every IO buffer longer than 50 ms: no sound
+// with Safari's 4096 frames, and its videos, which follow the sound's clock, stood still. The limit gets the same number of ticks.
+extern "C" uint32_t max_rt_quantum;
+static void allowAudioThread(void) {
+    constexpr uint32_t kApple = 1200000;
+    if (max_rt_quantum < kApple) max_rt_quantum = kApple;
+}
+
 class ShengAudio : public IOService {
     OSDeclareDefaultStructors(ShengAudio)
 public:
@@ -136,6 +145,7 @@ OSDefineMetaClassAndStructors(ShengAudioUserClient, IOUserClient)
 
 // Called by AudioProbe.cpp once the speaker path is ready and this file's classes are registered.
 extern "C" void sheng_audio_service_start(void) {
+    allowAudioThread();
     ShengAudio *audio = OSTypeAlloc(ShengAudio);
     if (!audio || !audio->init() || !audio->attach(IOService::getPlatform())) {
         if (audio) audio->release();
