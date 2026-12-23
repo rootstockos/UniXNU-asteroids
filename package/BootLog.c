@@ -150,6 +150,7 @@ extern volatile uint32_t native_legacy_surfaces[14] __attribute__((weak_import))
 extern volatile uint32_t native_legacy_direct[13] __attribute__((weak_import));
 extern volatile uint32_t native_panel_scale_stats[11] __attribute__((weak_import));
 extern volatile uint32_t native_scan_ubwc_setting __attribute__((weak_import)), native_scan_ubwc_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_picture_time_us __attribute__((weak_import)), native_picture_time_stats[7] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_frames[9] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_probe[12] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_probe_ring[24][10] __attribute__((weak_import));
@@ -1649,6 +1650,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              " underruns %u | decoder %x was %x %x %x changed %u | no snapshot %u",
              (s[0] >> 16) == 0xdead ? "REFUSED: " : s[0] == 2 ? "on" : s[0] ? "ready" : "waiting", (s[0] >> 16) == 0xdead ? why[(s[0] & 15) % 9] : "",
              native_scan_ubwc_setting, s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[14], s[1], s[2], s[3], s[4], s[13], s[15]);
+    at = put(out, at, cap, row, sizeof row);
+  }
+  // picture-time: when each picture appeared, for iOS's frame timer (GopFramebuffer NativePictureTime.h). No row until it was switched on.
+  if (&native_picture_time_stats && (native_picture_time_us || native_picture_time_stats[0])) {
+    char row[200];
+    const volatile uint32_t *s = native_picture_time_stats;
+    snprintf(row, sizeof row, "[PICTURE TIME] set %u us | asked %u ended %u | reports %u, without a latch %u, NOT SENT %u last %x | age %u us",
+             native_picture_time_us, s[0], s[1], s[2], s[3], s[4], s[5], s[6]);
     at = put(out, at, cap, row, sizeof row);
   }
   // T40i: the display bank's registers at the end of NativeUfs dpuEnable (fault or not), and the global fault registers.

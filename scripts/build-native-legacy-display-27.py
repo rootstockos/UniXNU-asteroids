@@ -37,7 +37,7 @@ slide = int(abi['collection_slide'], 16)
 # Original targets are fixed collection addresses. XnuPrelink recomputes the
 # BTI/B adapter displacement after placing native text; no prior build is needed.
 slots = [(int(t, 16), int(d, 16)) for t, d in abi['slots']]
-D, R = abi['display'], abi['request']
+D, R, N = abi['display'], abi['request'], abi['notify']
 
 
 def run(cmd, **kw):
@@ -94,7 +94,14 @@ PROTOTYPES = {
     # Slot 366: swap_wait_gated calls it (this only, result logged) after a swap waited 5 s, then cancels its own queue (slot 367).
     'cancelSwapsAfterTimeout': 'bool cancelSwapsAfterTimeout()',
     # Slot 316 initializes optional family state and returns void; x0 is not an IOSurface result.
-    'create_default_fb_surface': 'void create_default_fb_surface()'}
+    'create_default_fb_surface': 'void create_default_fb_surface()',
+    # Slots 214, 324, 325 and 357: reports about each picture for the clients that ask for them (picture-time). The first three are pure and
+    # no other class of this kernel implements them; the names, arguments and request offsets are those of the macOS family (sheng's
+    # gen-board-abi.py), whose slots have the same diversities 104 places later.
+    'setNotifyTagMaskGated': 'IOReturn setNotifyTagMaskGated(uint32_t,void *,uint32_t)=0',
+    'setFrameInfoNotificationState': 'IOReturn setFrameInfoNotificationState(void *,bool)=0',
+    'doSwapInfoNotify': 'IOReturn doSwapInfoNotify(void *,const void *)=0',
+    'finfoSupportIOSharedQueue': 'bool finfoSupportIOSharedQueue()'}
 by_slot = {slot: name for name, slot in abi['methods'].items()}
 pure = {i for i, (t, _) in enumerate(slots) if t == slots[214][0]}
 renames = []
@@ -119,6 +126,10 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
+#define NATIVE_LEGACY_PICTURE_TIME 1
+static constexpr unsigned kLegacyCurrentSwap={D['current']},kLegacySwapInfoClients={D['swap_info_clients']};
+static constexpr unsigned kRequestDropReasons={R['drop_reasons']},kRequestSwapInfoA={R['swap_info_a']},kRequestSwapInfoB={R['swap_info_b']};
+static constexpr unsigned kNotifyAsyncReference={N['async_reference']},kNotifyMask={N['mask']},kNotifyLastTime={N['last_time']};
 static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)

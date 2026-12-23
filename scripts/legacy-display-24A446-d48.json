@@ -1534,14 +1534,15 @@
   "collectCompletionReports": 358,
   "applyStateRequest": 375,
   "create_default_fb_surface": 316,
-  "cancelSwapsAfterTimeout": 366
+  "cancelSwapsAfterTimeout": 366,
+  "setNotifyTagMaskGated": 214,
+  "setFrameInfoNotificationState": 324,
+  "doSwapInfoNotify": 325,
+  "finfoSupportIOSharedQueue": 357
  },
  "leaves": [
-  214,
   257,
   258,
-  324,
-  325,
   359
  ],
  "bindings": {
@@ -1558,7 +1559,8 @@
   "_native_legacy_vsync_notify": "0xfffffff00a193754",
   "_native_legacy_set_refresh_properties": "0xfffffff00a197928",
   "_native_legacy_surface_create": "0xfffffff00a346e88",
-  "_native_legacy_surface_allocate": "0xfffffff00a331884"
+  "_native_legacy_surface_allocate": "0xfffffff00a331884",
+  "_native_legacy_swap_info_dispatch": "0xfffffff00a193974"
  },
  "checks": [
   [
@@ -1600,9 +1602,14 @@
   [
    "0xfffffff00a18dbe4",
    "00ac4df9"
+  ],
+  [
+   "0xfffffff00a193974",
+   "5f2403d57f2303d5f657bda9f44f01a9fd7b02a9fd830091f30301aaf40300aa154c4df9f60300aa"
   ]
  ],
  "display": {
+  "swap_info_clients": 6808,
   "current": 6720,
   "head": 6728,
   "tail": 6736,
@@ -1620,7 +1627,10 @@
   "dims": 1008,
   "surfaces": 2944,
   "next": 3384,
-  "prev": 3392
+  "prev": 3392,
+  "drop_reasons": 1004,
+  "swap_info_a": 912,
+  "swap_info_b": 976
  },
  "names": {
   "opaque168": [
@@ -1807,9 +1817,9 @@
    "opaque213_229343",
    "Ev"
   ],
-  "opaque214": [
-   "opaque214_170871",
-   "Ev"
+  "setNotifyTagMaskGated": [
+   "setNotifyTagMaskGated_151201",
+   "EjPvj"
   ],
   "opaque215": [
    "opaque215_385862",
@@ -2243,13 +2253,13 @@
    "opaque323_100991",
    "Ev"
   ],
-  "opaque324": [
-   "opaque324_212633",
-   "Ev"
+  "setFrameInfoNotificationState": [
+   "setFrameInfoNotificationState_111731",
+   "EPvb"
   ],
-  "opaque325": [
-   "opaque325_104689",
-   "Ev"
+  "doSwapInfoNotify": [
+   "doSwapInfoNotify_187104",
+   "EPvPKv"
   ],
   "opaque326": [
    "opaque326_144138",
@@ -2375,8 +2385,8 @@
    "opaque356_313714",
    "Ev"
   ],
-  "opaque357": [
-   "opaque357_105345",
+  "finfoSupportIOSharedQueue": [
+   "finfoSupportIOSharedQueue_126624",
    "Ev"
   ],
   "collectCompletionReports": [
@@ -2487,5 +2497,10 @@
   "0xfffffff00a17cc80",
   "0xfffffff00a19ac80"
  ],
- "family_text_note": "build-gop-legacy-display-27.py's IOMobileGraphicsFamily range 0xfffffe000a27c000-0xfffffe000a29a000 of the iPad cache, moved by its offset in the kext's __TEXT_EXEC (+0x5390 to +0x23390); the segment has the same size (0x23230) in both caches"
+ "family_text_note": "build-gop-legacy-display-27.py's IOMobileGraphicsFamily range 0xfffffe000a27c000-0xfffffe000a29a000 of the iPad cache, moved by its offset in the kext's __TEXT_EXEC (+0x5390 to +0x23390); the segment has the same size (0x23230) in both caches",
+ "notify": {
+  "async_reference": 24,
+  "mask": 120,
+  "last_time": 128
+ }
 }
