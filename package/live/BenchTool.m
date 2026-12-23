@@ -84,10 +84,11 @@ static int priorities(struct priority_entry *rows, int most) {
 #endif
 #define FOREGROUND 100            // JETSAM_PRIORITY_FOREGROUND of this kernel
 
-static struct priority_entry rows[4096];
+static struct priority_entry rows[2048];         // the kernel refuses a buffer of more than 64 KiB
+_Static_assert(sizeof rows <= 65536, "MEMORYSTATUS_BUFFERSIZE_MAX");
 // Names of the processes at the foreground priority, as a JSON list; null if the kernel does not tell.
 static NSString *front(void) {
-    const int n = priorities(rows, 4096);
+    const int n = priorities(rows, 2048);
     if (n < 0) return @"null";
     NSMutableArray *names = [NSMutableArray new];
     for (int i = 0; i < n; ++i) {
@@ -287,7 +288,7 @@ static int count(char **word, int words) {
     for (unsigned g = 0; words == 4 && g < COUNTS_GROUPS; ++g) if (!strcmp(word[2], counts_groups[g].name)) group = &counts_groups[g];
     const int seconds = words == 4 ? atoi(word[3]) : 0;
     if (!group || seconds < 1 || seconds > (int)COUNTS_MAX_LEASE_MS / 1000) { fprintf(stderr, "count PROCESS where|often SECONDS (up to %u), count 0, count cost or count\n", COUNTS_MAX_LEASE_MS / 1000); return 64; }
-    const int n = priorities(rows, 4096);
+    const int n = priorities(rows, 2048);
     int pid = 0;
     for (int i = 0; i < n; ++i) {
         char name[64] = {0};
@@ -474,7 +475,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     static struct bench_stats s;
     if (!strcmp(verb, "state")) {
         printf("locked %d, display off %d, in front %s\n", locked(), blanked(), front().UTF8String);
-        const int n = priorities(rows, 4096);
+        const int n = priorities(rows, 2048);
         for (int i = 0; i < n; ++i) {
             char name[64] = {0};
             if (rows[i].priority >= FOREGROUND - 10 && proc_name(rows[i].pid, name, sizeof name) > 0) printf("  %4d %6d %s\n", rows[i].priority, rows[i].pid, name);
