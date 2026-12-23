@@ -114,8 +114,9 @@ static void frame(const std::vector<Touch> &touches, Harm harm = kNone) {
     for (auto &w : gWant) {
         const auto seen = gTouching.find(w.first + kFirstContact);
         if (seen == gTouching.end()) {if (gFailed++ < 1) printf("finger %d is missing\n", w.first); continue;}
-        const int dx = seen->second.x - w.second.x * 32767 / kPanelW, dy = seen->second.y - w.second.y * 32767 / kPanelH;
-        if ((dx < -31 || dx > 31 || dy < -31 || dy > 31) && gFailed++ < 1) printf("finger %d is off by %d,%d\n", w.first, dx, dy);
+        // A pixel is 30 steps wide and 14 high, a sixteenth 2 and 1; TouchState has 28 and 8.5 to a pixel.
+        const int dx = seen->second.x - (w.second.x * 16 + w.first) * 32767 / (kPanelW * 16), dy = seen->second.y - (w.second.y * 16 + 15 - w.first) * 32767 / (kPanelH * 16);
+        if ((dx < -3 || dx > 3 || dy < -3 || dy > 3) && gFailed++ < 1) printf("finger %d is off by %d,%d\n", w.first, dx, dy);
     }
 }
 static void fresh() {

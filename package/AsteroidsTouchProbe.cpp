@@ -661,7 +661,8 @@ bool identify(Session &x) {
 }
 
 // ---- Stages 5-6: reports ----
-// Decoded contact in panel pixels.
+// Decoded contact in sixteenths of a panel pixel, as the panel gives it.
+constexpr int kPart = 16;
 struct Contact {int id, x, y;};
 // The fingers that touch in a frame, which is always the whole set; -1: not a frame to go by.
 int decode(const uint8_t *b, unsigned &type, Contact *out) {
@@ -676,8 +677,8 @@ int decode(const uint8_t *b, unsigned &type, Contact *out) {
             if ((r[2] >> 4) >= kFingers) return -1;
             if ((r[0] >> 6) == 1) continue;  // lifted
             out[n].id = r[2] >> 4;
-            out[n].x = (((r[0] & 15) << 12) | (r[1] << 4) | (r[4] >> 4)) / 16;
-            out[n].y = (((r[2] & 15) << 12) | (r[3] << 4) | (r[4] & 15)) / 16;
+            out[n].x = (((r[0] & 15) << 12) | (r[1] << 4) | (r[4] >> 4));
+            out[n].y = (((r[2] & 15) << 12) | (r[3] << 4) | (r[4] & 15));
             ++n;
         }
     } else if (type == 0) {              // legacy: 6-byte records from b[2], 12-bit pixels, event in the top bits of x, id 15 ends
@@ -687,8 +688,8 @@ int decode(const uint8_t *b, unsigned &type, Contact *out) {
             if (id >= 15) break;
             if ((r[0] >> 6) == 1) continue;  // lifted
             out[n].id = id;
-            out[n].x = ((r[0] & 15) << 8) | r[1];
-            out[n].y = ((r[2] & 15) << 8) | r[3];
+            out[n].x = (((r[0] & 15) << 8) | r[1]) * kPart;
+            out[n].y = (((r[2] & 15) << 8) | r[3]) * kPart;
             ++n;
         }
     } else return -1;
@@ -709,8 +710,8 @@ void publish(Session &x, const Contact *c, unsigned n) {
     __atomic_store_n(&native_touch_seq, seq + 1, __ATOMIC_RELEASE);
     __asm__ volatile("dmb ish" ::: "memory");
     for (unsigned i = 0; i < n; ++i) {
-        int px = c[i].x, py = c[i].y, w = kPanelW, h = kPanelH;
-        if (x.orient & 1) {const int t = px; px = py; py = t; w = kPanelH; h = kPanelW;}
+        int px = c[i].x, py = c[i].y, w = kPanelW * kPart, h = kPanelH * kPart;
+        if (x.orient & 1) {const int t = px; px = py; py = t; const int side = w; w = h; h = side;}
         if (x.orient & 2) px = w - 1 - px;
         if (x.orient & 4) py = h - 1 - py;
         if (px < 0) px = 0;
@@ -738,6 +739,7 @@ void benchStep(Session &x, bool realFinger) {
         c[1] = {c[0].id + 1, p.second_x, p.second_y};
         n += p.second;
     }
+    for (Contact &finger : c) {finger.x *= kPart; finger.y *= kPart;}      // gestures are in pixels
     if (step == BENCH_CONTACT) publish(x, c, n);
     else if (step == BENCH_LIFT) publish(x, nullptr, 0);
 }
@@ -796,7 +798,7 @@ void reportLoop(Session &x, bool publishing) {
                 const unsigned n = fingers > 0 ? fingers : 0;
                 x.lastType = type; x.lastCount = n;
                 memcpy(x.last, frame, sizeof x.last);
-                if (n) {++x.active; x.lastX = c[0].x; x.lastY = c[0].y;}
+                if (n) {++x.active; x.lastX = c[0].x / kPart; x.lastY = c[0].y / kPart;}
                 if (n && !lastPublished && !x.gateOff) {   // a touch-down: was it signalled on the line?
                     if (lineLow) ++x.downLow; else ++x.downHigh;
                     if (safety) {++x.gateMiss; x.gated = false; x.gateOff = true;}
@@ -804,7 +806,7 @@ void reportLoop(Session &x, bool publishing) {
                 if (logged < 32) {
                     ++logged;
                     IOLog("ASTEROIDS TOUCH: frame %u type %x n %d %d,%d raw %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                          x.reads, type, fingers, n ? c[0].x : -1, n ? c[0].y : -1, frame[0], frame[1], frame[2], frame[3], frame[4],
+                          x.reads, type, fingers, n ? c[0].x / kPart : -1, n ? c[0].y / kPart : -1, frame[0], frame[1], frame[2], frame[3], frame[4],
                           frame[5], frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
                 }
                 if (publishing && fingers >= 0 && (n || lastPublished)) {publish(x, c, n); lastPublished = n;}

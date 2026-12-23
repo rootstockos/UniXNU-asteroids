@@ -22,4 +22,5 @@ plant numbers-from-0 's/^constexpr int kFirstContact = 1;/constexpr int kFirstCo
 plant senseless-lifts 's/return ++senseless < kSenseless ? -1 : 0;/return 0;/' 'while it was down'
 plant senseless-for-good 's/return ++senseless < kSenseless ? -1 : 0;/return -1;/' 'left a finger down'
 plant checksum-ignored 's/if (checksum && /if ((checksum || true) \&\& /' .
-echo "touch: ok, and four planted mistakes are seen"
+plant whole-pixels 's/int px = c\[i\].x, py = c\[i\].y/int px = c[i].x \/ 16 * 16, py = c[i].y \/ 16 * 16/' 'is off by'
+echo "touch: ok, and five planted mistakes are seen"
