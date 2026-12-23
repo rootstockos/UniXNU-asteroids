@@ -22,6 +22,9 @@ extern volatile int32_t *native_gpu_thermal;
 extern volatile uint32_t native_cpufreq_throttle[9];
 extern volatile uint32_t native_legacy_direct[14], native_touch_hid_reports, native_hid_input_command;
 extern bool sheng_buttons_press(uint32_t mask, uint32_t ms);
+// ThreadCounters.c
+extern void bench_counters_expire(void);
+extern int bench_counters_sysctl SYSCTL_HANDLER_ARGS;
 // BootReset.c
 extern int boot_reset_probe(char *text, unsigned size), boot_reset_mark_bootloader(char *text, unsigned size);
 extern int boot_reset_watchdog(uint32_t seconds, char *text, unsigned size), boot_reset_watchdog_off(char *text, unsigned size), boot_reset_watchdog_check(char *text, unsigned size);
@@ -96,6 +99,9 @@ uint32_t bench_gpu_pin(void) {
 }
 uint32_t bench_cpu_pin(unsigned domain) {
 	struct bench_kernel *b = native_bench;
+	if (domain == 0) {
+		bench_counters_expire();         // the governor asks in every window
+	}
 	if (domain > 2 || !pinned(b) || (native_gpu_thermal && native_gpu_thermal[4] > BENCH_CPU_RELEASE_C * 1000)) {
 		return 0;
 	}
@@ -609,6 +615,7 @@ void bench_start(void) {
 	add("bench_pin", CTLFLAG_LOCKED | CTLFLAG_WR, bench_pin_sysctl);
 	add("bench_governor", CTLFLAG_LOCKED | CTLFLAG_WR, bench_governor_sysctl);
 	add("bench_stats", CTLFLAG_LOCKED | CTLFLAG_RD, bench_stats_sysctl);
+	add("bench_counters", CTLFLAG_LOCKED | CTLFLAG_RW, bench_counters_sysctl);
 	add("boot_reset", CTLFLAG_RW, boot_reset_sysctl);
 	add("start_guard", CTLFLAG_RW, start_guard_sysctl);
 	add("ubwc_scanout", CTLFLAG_RW, ubwc_scanout_sysctl);
@@ -616,5 +623,5 @@ void bench_start(void) {
 	add("ubwc_scan_check", CTLFLAG_RW, ubwc_scan_check_sysctl);
 	add("picture_time", CTLFLAG_RW, picture_time_sysctl);
 	add("ddr_perf", CTLFLAG_RW, ddr_perf_sysctl);
-	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.ddr_perf, kern.ui_size (lab image)\n");
+	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.bench_counters, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.ddr_perf, kern.ui_size (lab image)\n");
 }

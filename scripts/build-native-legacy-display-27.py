@@ -605,6 +605,8 @@ for stem, extra in [('CpuFreqProbe', ('-Os',)), ('CpuTopProbe', ()), ('PanelProb
 if BENCH:
     compile_c(KITS / 'BenchProbe.c', board_dir / 'BenchProbe.bsd.o', recipe='bsd/DEVELOPMENT/kern_exec.o.json', extra=('-Os',))
     board_objects.append(board_dir / 'BenchProbe.bsd.o')
+    compile_c(KITS / 'ThreadCounters.c', board_dir / 'ThreadCounters.bsd.o', recipe='bsd/DEVELOPMENT/kern_exec.o.json', extra=('-Os',))
+    board_objects.append(board_dir / 'ThreadCounters.bsd.o')
     print('LAB KERNEL: kern.bench_touch, kern.bench_pin, kern.bench_stats')
 # WifiNet: sheng's network side of the WiFi module (en0, the wireless framework's requests, DHCP through the packet filter).
 for stem, extra in (('AsteroidsBacklight', ()), ('ShengAudioService', ()), ('ShengBattery', ()),
