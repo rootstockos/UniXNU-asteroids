@@ -934,31 +934,38 @@ void cpStart() {
 //   4 CP_SET_SECURE_MODE 0 in the ring, then a second CP_MEM_WRITE (0x05ec0ff1) into the scratch page
 // RBBM_SECVID_TRUST_CNTL is read before step 1 and after step 4.
 extern "C" void sheng_smc_call(uint64_t r[8]);   // BootWatchdogPolicy.c
+#include "ShengScm.h"
 extern "C" {
 // step reached, then status and result of is_call_avail, is_supported, init_image, mem_setup, auth_and_reset, the mbn
 // rule (0 = usable), write status, its fence result, scratch word, trust before, trust after
 uint64_t native_gpu_zap[18];
 }
 struct ScmReply {uint64_t status, value; unsigned again;};
-ScmReply scmCall(const char *what, uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2) {
-    IOLog("ASTEROIDS GPU: zap scm %s (%08x %02x %llx %llx %llx)\n", what, gpb_scm_fn(svc, cmd), arginfo, a0, a1, a2);
-    uint64_t r[8] = {gpb_scm_fn(svc, cmd), arginfo, a0, a1, a2, 0, 0, 0};
+ScmReply scmCall(const char *what, uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3 = 0) {
+    IOLog("ASTEROIDS GPU: scm %s (%08x %02x %llx %llx %llx)\n", what, gpb_scm_fn(svc, cmd), arginfo, a0, a1, a2);
+    uint64_t r[8] = {gpb_scm_fn(svc, cmd), arginfo, a0, a1, a2, a3, 0, 0};
     ScmReply out{};
     unsigned busy = 0;
+    // One call at a time: beside another (a DSP, WiFi or modem image being started) this one may be told to sleep on a wait queue, and one
+    // that does not come back for its wake leaves both the other call and the secure world stuck.
+    sheng_scm_lock();
     for (;;) {
         uint64_t x[8] = {r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]};
         sheng_smc_call(x);
-        if (x[0] == GPB_SCM_EBUSY && busy < 20) {   // another driver's call is running (the DSP and WiFi images load at the same time)
+        if (x[0] == GPB_SCM_EBUSY && busy < 20) {   // the secure world itself is busy
             ++busy;
             r[0] = gpb_scm_fn(svc, cmd); r[6] = 0;
+            sheng_scm_unlock();
             IOSleep(30);
+            sheng_scm_lock();
             continue;
         }
         if (x[0] != GPB_SCM_INTERRUPTED || out.again >= 1000) {out.status = x[0]; out.value = x[1]; break;}
         ++out.again;
         r[0] = GPB_SCM_INTERRUPTED; r[6] = x[6];
     }
-    IOLog("ASTEROIDS GPU: zap scm %s -> status=%llx value=%llx again=%u\n", what, out.status, out.value, out.again);
+    sheng_scm_unlock();
+    IOLog("ASTEROIDS GPU: scm %s -> status=%llx value=%llx again=%u\n", what, out.status, out.value, out.again);
     return out;
 }
 void zapStart() {
@@ -1238,15 +1245,12 @@ NativeAdrenoAbiDeviceInfo gDeviceInfo = {GPB_A810_CHIP_ID, GPB_A810_GMEM_BYTES, 
 // A810 passes the switch check, and ring preemption needs mode 2. native_adreno_cp_aperture: [0] availability (x1, or 0x80000000|x0), [1] the call's x0.
 extern "C" volatile uint32_t native_adreno_cp_aperture[4];
 void openCpAperture() {
-    // ARM_SMCCC_CALL_VAL(STD, SMC_64, OWNER_SIP, svc << 8 | cmd): SVC_INFO 0x06 / IS_CALL_AVAIL 0x01, SVC_MP 0x0c / CP_SMMU_APERTURE_ID 0x1b.
-    uint64_t avail[8] = {0x42000601u, 1, 0x02000000u | (0x0cu << 8) | 0x1bu, 0, 0, 0, 0, 0};
-    sheng_smc_call(avail);
-    native_adreno_cp_aperture[0] = avail[0] ? 0x80000000u | uint32_t(avail[0]) : uint32_t(avail[1]);
-    if (avail[0] || !avail[1]) {native_adreno_cp_aperture[1] = 0xffffffffu; return;}
+    // SVC_INFO 0x06 / IS_CALL_AVAIL 0x01, SVC_MP 0x0c / CP_SMMU_APERTURE_ID 0x1b.
+    const ScmReply avail = scmCall("aperture available", 0x06, 0x01, 1, 0x02000000u | (0x0cu << 8) | 0x1bu, 0, 0);
+    native_adreno_cp_aperture[0] = avail.status ? 0x80000000u | uint32_t(avail.status) : uint32_t(avail.value);
+    if (avail.status || !avail.value) {native_adreno_cp_aperture[1] = 0xffffffffu; return;}
     // args[0] = 0xffff0000 | QCOM_SCM_CP_APERTURE_REG (0) << 8 | context bank 0; the other three 0xffffffff. ARGS(4), all values.
-    uint64_t r[8] = {0x42000c1bu, 4, 0xffff0000u, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0, 0};
-    sheng_smc_call(r);
-    native_adreno_cp_aperture[1] = uint32_t(r[0]);
+    native_adreno_cp_aperture[1] = uint32_t(scmCall("aperture", 0x0c, 0x1b, 4, 0xffff0000u, 0xffffffffu, 0xffffffffu, 0xffffffffu).status);
     IOLog("ASTEROIDS GPU: cp aperture: avail %x, call %x\n", native_adreno_cp_aperture[0], native_adreno_cp_aperture[1]);
 }
 int timerRead(void *, uint32_t reg, uint32_t *value) {return ringRead(nullptr, reg, value);}
