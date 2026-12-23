@@ -77,7 +77,34 @@ static void compare(void) {
         }
     }
 }
+// Two fingers up to the end point, then the upper one alone for the hold, one finger-up at the end.
+static void pinch(int from, int to, unsigned ms, unsigned hold, unsigned both, unsigned alone) {
+    struct bench_touch t = {V, BENCH_PINCH, 540, 1200, from, to, ms, hold};
+    struct bench_player p = {0};
+    CHECK(bench_touch_valid(&t));
+    bench_player_start(&p, &t);
+    unsigned two = 0, one = 0, lifts = 0;
+    int32_t x = 0, y = 0;
+    for (unsigned round = 0; round < 500; ++round) {
+        const int s = bench_player_step(&p, 77 + round * 10000000ull, false, &x, &y);
+        if (s == BENCH_LIFT) ++lifts;
+        if (s != BENCH_CONTACT) continue;
+        CHECK(!lifts && x == 540);
+        if (p.second) {
+            const int d = p.second_y - y, want = from + (to - from) * (int)(round * 10 < ms ? round * 10 : ms) / (int)ms;
+            CHECK(!one && p.second_x == 540 && d >= want - 2 && d <= want + 2 && y + p.second_y == 2400);
+            ++two;
+        } else {
+            CHECK(y == 1200 - to / 2);
+            ++one;
+        }
+    }
+    if (two != both || one != alone || lifts != 1 || p.active) { printf("pinch %d to %d: %u rounds with two, %u with one, %u lifts\n", from, to, two, one, lifts); failed = 1; }
+}
 int main(void) {
+    pinch(200, 800, 300, 100, 31, 10);
+    pinch(900, 100, 250, 0, 26, 0);                              // both leave together
+    pinch(200, 2380, 20, 30, 3, 3);
     compare();
     CHECK(play(swipe(540, 2388, 540, 1400, 150, 0), 10000000) == 16);
     CHECK(play(swipe(0, 0, 1079, 2391, 300, 100), 10000000) == 41);
@@ -89,7 +116,9 @@ int main(void) {
         swipe(-1, 0, 5, 5, 100, 0), swipe(1080, 0, 5, 5, 100, 0), swipe(0, 2392, 5, 5, 100, 0), swipe(0, 0, 1080, 5, 100, 0),
         swipe(0, 0, 5, -1, 100, 0), swipe(0, 0, 5, 5, 19, 0), swipe(0, 0, 5, 5, 5001, 0), swipe(0, 0, 5, 5, 100, 5001),
         swipe(INT32_MIN, 0, INT32_MAX, 0, UINT32_MAX, UINT32_MAX), {V + 1, BENCH_TAP, 1, 1, 0, 0, 50, 0}, {V, 0, 1, 1, 0, 0, 50, 0},
-        {V, 4, 1, 1, 0, 0, 50, 0}, {V, BENCH_KEY, 0, 0, 0, 0, 50, 0}, {V, BENCH_KEY, 16, 0, 0, 0, 50, 0}, {V, BENCH_KEY, 6, 0, 0, 0, 50, 0},
+        {V, 6, 1, 1, 0, 0, 50, 0}, {V, BENCH_PINCH, 540, 1200, 1, 600, 200, 0}, {V, BENCH_PINCH, 540, 1200, 200, 2400, 200, 0},
+        {V, BENCH_PINCH, 540, 200, 200, 402, 200, 0}, {V, BENCH_PINCH, 540, 2200, 600, 200, 200, 0}, {V, BENCH_PINCH, 1080, 1200, 200, 600, 200, 0},
+        {V, BENCH_PINCH, 540, INT32_MIN, INT32_MAX, INT32_MAX, 200, 0}, {V, BENCH_PINCH_OLD, 540, 1200, INT32_MIN, 600, 200, 0}, {V, BENCH_KEY, 0, 0, 0, 0, 50, 0}, {V, BENCH_KEY, 16, 0, 0, 0, 50, 0}, {V, BENCH_KEY, 6, 0, 0, 0, 50, 0},
         {V, BENCH_KEY, INT32_MIN, 0, 0, 0, 50, 0}, {V, BENCH_KEY, 2, 0, 0, 0, 1001, 0}};
     for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i) if (bench_touch_valid(&bad[i])) { printf("bad[%u] accepted\n", i); failed = 1; }
     CHECK(bench_touch_valid(&(struct bench_touch){V, BENCH_KEY, BENCH_KEY_POWER, 0, 0, 0, 80, 0}));

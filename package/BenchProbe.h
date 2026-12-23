@@ -25,7 +25,7 @@
 #define BENCH_MAX_GOVERNOR_MS 7200000u
 #define BENCH_CPU_RELEASE_C 95       // a held CPU clock is let go above this temperature
 
-enum { BENCH_TAP = 1, BENCH_SWIPE = 2, BENCH_KEY = 3 };
+enum { BENCH_TAP = 1, BENCH_SWIPE = 2, BENCH_KEY = 3, BENCH_PINCH = 4, BENCH_PINCH_OLD = 5 };   // OLD: contacts numbered from 0, the fault to compare with
 enum { BENCH_KEY_HOME = 1, BENCH_KEY_POWER = 2, BENCH_KEY_UP = 4, BENCH_KEY_DOWN = 8 };
 enum { BENCH_IDLE = 0, BENCH_FILLING = 1, BENCH_READY = 2, BENCH_RUNNING = 3 };          // gesture_state
 enum { BENCH_NONE = 0, BENCH_DONE = 1, BENCH_REAL_FINGER = 2 };                          // gesture_result
@@ -34,6 +34,8 @@ struct bench_touch {
     uint32_t version, kind;
     int32_t x1, y1, x2, y2;          // a tap uses x1, y1; a key puts its BENCH_KEY bit into x1
     uint32_t ms, hold_ms;            // the movement, then the finger rests at x2, y2 (a swipe's trembles by a pixel) before it lifts
+                                     // a pinch: two fingers above each other around x1, y1, their distance goes from x2 to y2; the lower one
+                                     // lifts at the end of the movement, the upper one hold_ms later
 };
 struct bench_pin {
     uint32_t version, gpu_mhz, cpu_mhz[3], lease_ms;   // 0 MHz: automatic. CPU: 0-3, 4-6, 7
@@ -71,12 +73,17 @@ struct bench_stats {
     uint64_t job_ns[BENCH_JOBS][2];                     // job n at n % BENCH_JOBS: given to the GPU, seen finished
 };
 
+static inline bool bench_pinch(const struct bench_touch *t) { return t->kind == BENCH_PINCH || t->kind == BENCH_PINCH_OLD; }
 static inline bool bench_touch_valid(const struct bench_touch *t) {
     if (t->version != BENCH_VERSION) return false;
     if (t->kind == BENCH_KEY) return t->x1 > 0 && t->x1 < 16 && !(t->x1 & (t->x1 - 1)) && t->ms >= 20 && t->ms <= 1000;
-    if (t->kind != BENCH_TAP && t->kind != BENCH_SWIPE) return false;
+    if (t->kind != BENCH_TAP && t->kind != BENCH_SWIPE && !bench_pinch(t)) return false;
     if (t->x1 < 0 || t->x1 >= BENCH_W || t->y1 < 0 || t->y1 >= BENCH_H) return false;
     if (t->kind == BENCH_SWIPE && (t->x2 < 0 || t->x2 >= BENCH_W || t->y2 < 0 || t->y2 >= BENCH_H)) return false;
+    if (bench_pinch(t)) {            // both fingers stay on the panel at either end
+        const int32_t most = t->x2 > t->y2 ? t->x2 : t->y2;
+        if (t->x2 < 2 || t->y2 < 2 || most > BENCH_H || t->y1 - most / 2 < 0 || t->y1 + most / 2 >= BENCH_H) return false;
+    }
     return t->ms >= 20 && t->ms <= BENCH_MAX_MS && t->hold_ms <= BENCH_MAX_MS;
 }
 static inline bool bench_pin_valid(const struct bench_pin *p) {
@@ -106,6 +113,8 @@ struct bench_player {
     uint64_t start_ns;
     bool active, down, last;
     uint32_t rest;                   // rounds of the hold so far
+    bool second, parted;             // a pinch: x, y of this step's second finger are valid; it has reached its end
+    int32_t second_x, second_y;
 };
 enum { BENCH_KEEP = 0, BENCH_CONTACT = 1, BENCH_LIFT = 2, BENCH_LOST = 3 };
 static inline void bench_player_start(struct bench_player *p, const struct bench_touch *t) {
@@ -114,6 +123,7 @@ static inline void bench_player_start(struct bench_player *p, const struct bench
     p->start_ns = 0;
     p->active = true; p->down = p->last = false;
     p->rest = 0;
+    p->second = p->parted = false;
 }
 static inline int bench_player_step(struct bench_player *p, uint64_t now_ns, bool real_finger, int32_t *x, int32_t *y) {
     if (!p->active) return BENCH_KEEP;
@@ -122,6 +132,15 @@ static inline int bench_player_step(struct bench_player *p, uint64_t now_ns, boo
     const uint64_t move = (uint64_t)p->t.ms * 1000000, all = move + (uint64_t)p->t.hold_ms * 1000000, at = now_ns - p->start_ns;
     if (p->last) {p->active = p->down = false; return BENCH_LIFT;}
     const int64_t part = (int64_t)(at < move ? at : move);
+    if (bench_pinch(&p->t)) {
+        const int32_t half = (p->t.x2 + (int32_t)((p->t.y2 - p->t.x2) * part / (int64_t)move)) / 2;
+        *x = p->second_x = p->t.x1;
+        *y = p->t.y1 - half; p->second_y = p->t.y1 + half;
+        p->second = !p->parted;
+        p->parted = at >= move;      // both were at the end: from the next round on the upper finger is alone, or both are gone
+        p->last = at >= all;
+        return BENCH_CONTACT;
+    }
     *x = p->t.x1 + (int32_t)((p->t.x2 - p->t.x1) * part / (int64_t)move);
     *y = p->t.y1 + (int32_t)((p->t.y2 - p->t.y1) * part / (int64_t)move);
     p->last = at >= all;             // the end point was sent: the next round lifts the finger
@@ -149,7 +168,7 @@ extern "C" {
 extern struct bench_kernel *native_bench;
 void bench_start(void);
 uint64_t bench_now_ns(void);
-int bench_round(bool real_finger, int32_t *x, int32_t *y);
+int bench_round(bool real_finger, int32_t *x, int32_t *y);   // a pinch: the rest is in native_bench->player, the touch thread's own
 void bench_frame(bool shown);
 void bench_job(uint64_t submitted, uint64_t finished);   // mach_absolute_time
 uint32_t bench_gpu_pin(void);

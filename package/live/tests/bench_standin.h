@@ -20,11 +20,11 @@ static void *panel(void *unused) {
         pthread_mutex_lock(&lock);
         int32_t x, y; const uint64_t now = standin_ns();
         const int s = bench_player_step(&player, now, knob("BENCH_FINGER"), &x, &y);
-        if (s == BENCH_CONTACT) { if (!fake.gesture_points++) fake.gesture_start_ns = now; if (player.t.kind == BENCH_SWIPE) moving_until = now + 400000000; ++fake.touch_reports; }
+        if (s == BENCH_CONTACT) { if (!fake.gesture_points++) fake.gesture_start_ns = now; if (player.t.kind != BENCH_TAP) moving_until = now + 400000000; ++fake.touch_reports; }
         else if (s != BENCH_KEEP) {
             fake.gesture_end_ns = now; fake.gesture_result = s == BENCH_LOST ? BENCH_REAL_FINGER : BENCH_DONE; fake.gesture_state = BENCH_IDLE;
             if (player.t.kind == BENCH_TAP) { if (player.t.y1 > 40) { in_app = 1; moving_until = now + 500000000; } }   // above: the status bar
-            else if (player.t.y1 > 2300) in_app = 0;
+            else if (player.t.kind == BENCH_SWIPE && player.t.y1 > 2300) in_app = 0;
         }
         pthread_mutex_unlock(&lock);
     }

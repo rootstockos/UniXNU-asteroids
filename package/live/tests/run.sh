@@ -99,6 +99,13 @@ assert all(len(r["jobs_us"]) >= len(r["shown_us"]) - 2 and all(abs(b - a - 5000)
     ! BENCH_LOCKED=1 "$out/bench" run "$out/lines" 2>/dev/null
     ! "$out/bench" swipe 0 0 0 2392 100 2>/dev/null
     ! "$out/bench" pin 1150 0 0 0 10 2>/dev/null
+    for kind in pinch pinch-old; do
+        printf "measure zoom 1 700 - $kind 540 1200 200 900 300 100\n" > "$out/lines"
+        "$out/bench" run "$out/lines" | python3 -c 'import json, sys; r = json.loads(sys.stdin.readline()); assert r["points"] > 30 and 380 < r["finger_ms"] < 600'
+    done
+    for bad in "pinch 540 200 200 900 300" "pinch 540 1200 0 900 300" "pinch 540 1200 200 900" "pinchx 540 1200 200 900 300"; do
+        said=0; "$out/bench" $bad 2>/dev/null || said=$?; if [ $said != 64 ]; then echo "$bad: $said"; exit 1; fi
+    done
     set -- 5 250 3 9 90 70 60                                  # the governor's settings are let go at the end, also when a gesture fails or TERM comes
     for tail in 'sleep 10' 'nonsense' 'sleep 3000'; do
         printf 'governor %s\n%s\n' "$*" "$tail" > "$out/lines"

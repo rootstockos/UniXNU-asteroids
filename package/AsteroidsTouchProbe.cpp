@@ -719,9 +719,16 @@ void publish(Session &x, const Contact *c, unsigned n) {
 // Lab images: the played gesture's step, at the end of each round. A real contact (published just before) ends it.
 constexpr int kBenchContact = 11;   // the panel numbers its fingers 0..9
 void benchStep(Session &x, bool realFinger) {
-    Contact c = {kBenchContact, 0, 0};
-    const int step = bench_round(realFinger, &c.x, &c.y);
-    if (step == BENCH_CONTACT) publish(x, &c, 1);
+    Contact c[2] = {{kBenchContact, 0, 0}, {}};
+    unsigned n = 1;
+    const int step = bench_round(realFinger, &c[0].x, &c[0].y);
+    if (step == BENCH_CONTACT && bench_pinch(&native_bench->player.t)) {     // the numbers the panel would give; -1: published as 0, as once
+        const bench_player &p = native_bench->player;
+        c[0].id = p.t.kind == BENCH_PINCH_OLD ? -kFirstContact : 0;
+        c[1] = {c[0].id + 1, p.second_x, p.second_y};
+        n += p.second;
+    }
+    if (step == BENCH_CONTACT) publish(x, c, n);
     else if (step == BENCH_LIFT) publish(x, nullptr, 0);
 }
 #endif

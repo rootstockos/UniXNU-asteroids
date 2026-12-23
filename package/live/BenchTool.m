@@ -4,6 +4,9 @@
 //   stats                          the counters, as one line of JSON
 //   tap X Y [MS]                   one tap (panel pixels, 1080 x 2392)
 //   swipe X1 Y1 X2 Y2 MS [HOLD]    one swipe; the finger rests HOLD ms before it lifts
+//   pinch X Y FROM TO MS [STAY]    two fingers above each other around X, Y; their distance goes from FROM to TO. The lower one lifts
+//                                  first, the upper one stays STAY ms longer. "pinch-old" numbers the fingers from 0 as the touch driver
+//                                  once did, to see its fault next to the repair: the staying finger is lifted at 0,0 and put down again
 //   key home|power|up|down [MS]    one press
 //   pin GPU CPU0 CPU4 CPU7 SECONDS hold clocks in MHz (0: automatic); "pin 0" lets go. The thermal limits stay in force
 //   governor BOOST_LEVEL BOOST_MS FLOOR CEILING UP TARGET SECONDS
@@ -18,7 +21,7 @@
 //   awake SECONDS                  keep system and display awake that long: power assertions, and a tap on the status bar if nothing
 //                                  touched the screen for 20 s. Ends with this program
 //   run FILE                       the lines of FILE, awake; one line of JSON per measured gesture:
-//       measure LABEL ROUND WINDOW_MS APP|- tap|swipe ...    APP: the process that must be in front afterwards, -: none of the kind
+//       measure LABEL ROUND WINDOW_MS APP|- tap|swipe|pinch ...    APP: the process that must be in front afterwards, -: none of the kind
 //       tap|swipe|key ...     sleep MS     pin ...     governor ...     count ...     wake
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -108,6 +111,9 @@ static bool parse_touch(char **word, int words, struct bench_touch *t) {
         t->kind = BENCH_TAP; t->x1 = atoi(word[1]); t->y1 = atoi(word[2]); t->ms = words > 3 ? atoi(word[3]) : 60;
     } else if (words >= 6 && !strcmp(word[0], "swipe")) {
         t->kind = BENCH_SWIPE; t->x1 = atoi(word[1]); t->y1 = atoi(word[2]); t->x2 = atoi(word[3]); t->y2 = atoi(word[4]);
+        t->ms = atoi(word[5]); t->hold_ms = words > 6 ? atoi(word[6]) : 0;
+    } else if (words >= 6 && (!strcmp(word[0], "pinch") || !strcmp(word[0], "pinch-old"))) {
+        t->kind = word[0][5] ? BENCH_PINCH_OLD : BENCH_PINCH; t->x1 = atoi(word[1]); t->y1 = atoi(word[2]); t->x2 = atoi(word[3]); t->y2 = atoi(word[4]);
         t->ms = atoi(word[5]); t->hold_ms = words > 6 ? atoi(word[6]) : 0;
     } else if (words >= 2 && !strcmp(word[0], "key")) {
         static const char *const names[] = {"home", "power", "up", "down"};
@@ -389,7 +395,7 @@ static void counters(const struct bench_stats *a, const struct bench_stats *b) {
 // measure LABEL ROUND WINDOW_MS APP gesture...
 static int measure(char **word, int words) {
     static struct bench_stats before, after;
-    if (words < 6) { fprintf(stderr, "measure LABEL ROUND WINDOW_MS APP|- tap|swipe ...\n"); return 64; }
+    if (words < 6) { fprintf(stderr, "measure LABEL ROUND WINDOW_MS APP|- tap|swipe|pinch ...\n"); return 64; }
     // Up to 600 ms for the picture before this one to settle. Something that always moves (the clock's icon) shows as "ambient".
     if (!stats(&before)) return 1;
     for (int i = 0; i < 30; ++i) {
@@ -478,9 +484,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!strcmp(verb, "stats")) { if (!stats(&s)) return 1; printf("{"); counters(NULL, &s); printf("}\n"); return 0; }
     if (!strcmp(verb, "awake") && argc == 3 && atoi(argv[2]) > 0) return awake(MIN(atoi(argv[2]), 7200));
     if (!strcmp(verb, "run") && argc == 3) return run_file(argv[2]);
-    if (!strcmp(verb, "tap") || !strcmp(verb, "swipe") || !strcmp(verb, "key") || !strcmp(verb, "pin") || !strcmp(verb, "governor") || !strcmp(verb, "count") || !strcmp(verb, "wake"))
+    if (!strcmp(verb, "tap") || !strcmp(verb, "swipe") || !strcmp(verb, "pinch") || !strcmp(verb, "pinch-old") || !strcmp(verb, "key") || !strcmp(verb, "pin") || !strcmp(verb, "governor") || !strcmp(verb, "count") || !strcmp(verb, "wake"))
         return one(argv + 1, argc - 1);
-    fprintf(stderr, "usage: bench state | stats | tap X Y [MS] | swipe X1 Y1 X2 Y2 MS [HOLD] | key home|power|up|down | "
+    fprintf(stderr, "usage: bench state | stats | tap X Y [MS] | swipe X1 Y1 X2 Y2 MS [HOLD] | pinch X Y FROM TO MS [STAY] | key home|power|up|down | "
                     "pin GPU CPU0 CPU4 CPU7 SECONDS | pin 0 | governor [0 | BOOST_LEVEL BOOST_MS FLOOR CEILING UP TARGET SECONDS] | count [PROCESS where|often SECONDS | 0 | cost] | wake | awake SECONDS | run FILE\n");
     return 64;
 }}
