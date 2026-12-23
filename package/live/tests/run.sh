@@ -6,10 +6,44 @@ sed -n '/^static int new_text(/,/^}/p' ../LiveTool.m > "$out/new_text.inc"
 ${CC:-cc} -Wall -Wextra -I"$out" -o "$out/new_text" new_text_host.c && "$out/new_text"
 ${CC:-cc} -Wall -Wextra -fsanitize=undefined,address -o "$out/bench_host" bench_host.c && "$out/bench_host"
 ${CXX:-c++} -std=c++17 -O1 -Wall -Wextra -fsanitize=undefined,address -o "$out/dcvs_host" dcvs_host.cpp && "$out/dcvs_host"
+sed 's/volatile uint32_t \*/Reg */g' ../../BootResetCore.h > "$out/BootResetCoreModel.h"
+${CXX:-c++} -std=c++17 -Wall -Wextra -fsanitize=undefined,address -I"$out" -o "$out/boot_reset_host" boot_reset_host.cpp && "$out/boot_reset_host"
 if [ "$(uname)" = Darwin ]; then   # the phone program against a pretended kernel and screen
     ${CC:-cc} -Wall -Wextra -Werror -fobjc-arc -fsanitize=undefined,address -o "$out/labapp" labapp_host.m -framework Foundation
     "$out/labapp" "$out/phone" 2> "$out/said" || { tail -n 5 "$out/said"; exit 1; }
-    ${CC:-cc} -Wall -Wextra -Werror -fobjc-arc -I../.. -I. -o "$out/live" ../LiveTool.m -framework Foundation -framework CoreGraphics -framework ImageIO -framework IOSurface
+    ${CC:-cc} -Wall -Wextra -Werror -fobjc-arc -include reboot_standin.h -I../.. -I. -o "$out/live" ../LiveTool.m -framework Foundation -framework CoreGraphics -framework ImageIO -framework IOSurface
+    "$out/live" boot-cell 2>/dev/null | grep -q '^restart cell: 0x04 (bootloader), writable$'
+    [ "$("$out/live" reboot-bootloader 2>&1 >/dev/null)" = "stand-in: order 1
+stand-in: sync
+stand-in: /usr/libexec/unixnu-launchctl reboot system" ]
+    for case in CELL_REFUSED OLD_IMAGE; do       # no checked cell, no restart
+        if env $case=1 "$out/live" reboot-bootloader > "$out/said" 2>&1; then exit 1; fi
+        grep -q 'NOT restarting' "$out/said"
+        if grep -q 'launchctl\|stand-in: reboot' "$out/said"; then cat "$out/said"; exit 1; fi
+    done
+    LAUNCHD_REFUSED=1 "$out/live" reboot-bootloader 2>&1 | grep -q 'stand-in: reboot 0'
+    "$out/live" panic-restart on 2>&1 | grep -q 'stand-in: order 2'
+    "$out/live" panic-restart off 2>&1 | grep -q 'stand-in: order 3'
+    if "$out/live" panic-restart 2>/dev/null; then exit 1; fi
+    echo "restart into the bootloader: ok"
+    if "$out/live" panic-test now > "$out/told" 2> "$out/said"; then exit 1; fi      # the stand-in comes back, so it says it did not work
+    [ "$(grep stand-in "$out/said")" = "stand-in: order 4
+stand-in: order 1
+stand-in: sleep 5
+stand-in: sync
+stand-in: reboot_np 0x800 panic-test" ]
+    grep -q 'NOT crashed' "$out/said"
+    grep -q '6 MINUTES: hold power and volume down' "$out/told"
+    grep -q 'FIRST TEST: hold volume down' "$out/told"
+    for case in "CELL_REFUSED=1 now" "WATCHDOG_STOPPED=1 now" "CORE_FILE_OPEN=1 now" "NO_WATCHDOG_CHECK=1 now" "OLD_IMAGE=1 now" "NO_REBOOT_NP=1 now" "A=1" "A=1 yes" "A=1 NOW" "A=1 now now"; do
+        set -- $case; with=$1; shift
+        if env "$with" "$out/live" panic-test "$@" > "$out/told" 2> "$out/said"; then exit 1; fi
+        if grep -q 'stand-in: reboot\|launchctl' "$out/said" || grep -q CRASHING "$out/told"; then echo "panic-test $case: went on"; cat "$out/said"; exit 1; fi
+        case $with in CELL_REFUSED=1) ;; *) if grep -q 'stand-in: order 1' "$out/said"; then echo "panic-test $case: wrote the cell"; exit 1; fi ;; esac
+        grep -q 'NOTHING DONE\|^usage' "$out/said"
+        case $with in CORE_FILE_OPEN=1) grep -q '^core file open' "$out/told" ;; esac
+    done
+    echo "crash on purpose: ok (never made here)"
     "$out/live" stacks live 0.3 2 2>/dev/null | awk '$1 == "at" {at++} $1 == "stack" && NF > 4 {stack++} $1 == "end" && $2 > 50 {end = 1} END {exit !(at && stack && end)}'
     "$out/live" stacks live 0.3 1 main 2>/dev/null | awk '$1 == "thread" {++n; first = $3 > 90} $1 == "end" && $2 > 100 {end = 1} END {exit !(n == 1 && first && end)}'   # one thread, at a real-time priority
     if "$out/live" stacks live 0.3 1 other 2>/dev/null; then exit 1; fi

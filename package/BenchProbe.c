@@ -9,7 +9,9 @@
 #include <kern/kalloc.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
 #include "BenchProbe.h"
+#include "BootResetLab.h"
 
 struct bench_kernel *native_bench;
 
@@ -19,6 +21,9 @@ extern volatile int32_t *native_gpu_thermal;
 extern volatile uint32_t native_cpufreq_throttle[9];
 extern volatile uint32_t native_legacy_direct[14], native_touch_hid_reports, native_hid_input_command;
 extern bool sheng_buttons_press(uint32_t mask, uint32_t ms);
+// BootReset.c
+extern int boot_reset_probe(char *text, unsigned size), boot_reset_mark_bootloader(char *text, unsigned size);
+extern int boot_reset_watchdog(uint32_t seconds, char *text, unsigned size), boot_reset_watchdog_off(char *text, unsigned size), boot_reset_watchdog_check(char *text, unsigned size);
 
 uint64_t bench_now_ns(void) {
 	uint64_t ns = 0;
@@ -269,6 +274,76 @@ static int bench_stats_sysctl SYSCTL_HANDLER_ARGS {
 	return error;
 }
 
+			    boot_reset_watchdog_taken() ? "no more watchdog pings, the hardware restarts the phone within half a minute" : "the watchdog is NOT armed, nothing more to do");
+// mark-bootloader=1: every restart of this run ends in the bootloader, however it comes about, unless the cell cannot be written.
+// panic-restart=1 with it: the watchdog from here on, so that a panic or a hang restarts the phone half a minute later. Only with a marked cell
+// that was read back: a restart into iOS could go round for ever. `phone panic-restart off` ends it.
+void boot_lab_early(void) {
+	uint32_t on = 0, watch = 0;
+	char text[160] = "";
+	int refused = -1;
+	if (PE_parse_boot_argn("mark-bootloader", &on, sizeof on) && on == 1) {
+		refused = boot_reset_mark_bootloader(text, sizeof text);
+		printf("ASTEROIDS BOOT RESET: %s: %s\n", refused ? "NOT marked" : "marked", text);
+	}
+	if (PE_parse_boot_argn("panic-restart", &watch, sizeof watch) && watch == 1) {
+		if (refused) {
+			printf("ASTEROIDS PANIC RESTART: NOT armed: the restart cell is not marked\n");
+		} else {
+			const int rc = boot_reset_watchdog(UINT32_MAX, text, sizeof text);
+			printf("ASTEROIDS PANIC RESTART: %s: %s\n", rc ? "NOT armed" : "armed", text);
+		}
+	}
+}
+
+// Without CTLFLAG_LOCKED: the kernel lets one caller in at a time.
+static int boot_reset_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	struct boot_reset_answer a = {0};
+	int32_t order = 0;
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (req->newptr) {
+		if (req->newlen != sizeof order) {
+			return EINVAL;
+		}
+		const int error = SYSCTL_IN(req, &order, sizeof order);
+		if (error) {
+			return error;
+		}
+	}
+	switch (order) {
+	case 0:
+		if (req->newptr) {
+			return EINVAL;
+		}
+		if (!req->oldptr) {
+			break;                       // only the size is asked for
+		}
+		a.refused = boot_reset_probe(a.text, sizeof a.text);
+		break;
+	case BOOT_RESET_MARK:
+		a.refused = boot_reset_mark_bootloader(a.text, sizeof a.text);
+		break;
+	case BOOT_RESET_WATCHDOG_ON:
+		a.refused = boot_reset_watchdog(UINT32_MAX, a.text, sizeof a.text);
+		break;
+	case BOOT_RESET_WATCHDOG_OFF:
+		a.refused = boot_reset_watchdog_off(a.text, sizeof a.text);
+		break;
+	case BOOT_RESET_WATCHDOG_CHECK:
+		a.refused = boot_reset_watchdog_check(a.text, sizeof a.text);
+		break;
+	default:
+		return EINVAL;
+	}
+	if (order) {
+		printf("ASTEROIDS BOOT RESET: order %d by pid %d: %d, %s\n", order, proc_selfpid(), a.refused, a.text);
+	}
+	return SYSCTL_OUT(req, &a, sizeof a);
+}
+
 /* Compressed scanout (GopFramebuffer NativeScanUbwc.h): 0 off, 1 on, or 1 with other register values in the bits above. The compositor's
  * driver asks at its start whether it is on at all; from then on 0 and 1 change what the display fetches, from one frame to the next. */
 extern volatile uint32_t native_scan_ubwc_setting __attribute__((weak_import));
@@ -437,6 +512,7 @@ void bench_start(void) {
 	add("bench_pin", CTLFLAG_LOCKED | CTLFLAG_WR, bench_pin_sysctl);
 	add("bench_governor", CTLFLAG_LOCKED | CTLFLAG_WR, bench_governor_sysctl);
 	add("bench_stats", CTLFLAG_LOCKED | CTLFLAG_RD, bench_stats_sysctl);
+	add("boot_reset", CTLFLAG_RW, boot_reset_sysctl);
 	add("ubwc_scanout", CTLFLAG_RW, ubwc_scanout_sysctl);
 	add("ui_size", CTLFLAG_RD, ui_size_sysctl);
 	add("ubwc_scan_check", CTLFLAG_RW, ubwc_scan_check_sysctl);

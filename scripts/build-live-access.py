@@ -46,7 +46,7 @@ SED = ('https://ftp.gnu.org/gnu/sed/sed-4.9.tar.xz', '6e226b732e1cd739464ad6862b
 TOYBOX_OFF = ('HTTPD', 'FTPGET', 'FTPPUT', 'MICROCOM', 'NETCAT', 'NC', 'TOYBOX_SUID')
 TOYBOX_ON = ('TR',)   # not in toybox's default set
 # Private headers of the macOS SDK that the iOS SDK leaves out.
-HEADERS = ('libproc.h', 'net/route.h', 'sys/disk.h', 'sys/kern_control.h', 'sys/proc_info.h')
+HEADERS = ('libproc.h', 'net/route.h', 'sys/disk.h', 'sys/kern_control.h', 'sys/proc_info.h', 'sys/reboot.h')
 BASE = {'platform-application': True, 'com.apple.private.security.no-container': True, 'com.apple.private.security.no-sandbox': True}
 ENTITLEMENTS = {
     'unixnu-bench': {'com.apple.private.kernel.global-proc-info': True, 'com.apple.private.memorystatus': True},

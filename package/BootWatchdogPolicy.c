@@ -178,11 +178,16 @@ void sheng_smc_call(uint64_t r[8]) {
 // this VM. Android's gh_virt_wdt pets it from a timer; the UEFI pet only covers
 // the firmware handoff, and the CPU display renderer can take minutes, so keep
 // petting it from a kernel thread even when boot-progress is compiled out.
+// asteroids: until BootReset.c arms the watchdog. From then on its thread alone pings, because it stops at a panic; this one does not look
+// for a panic, and its pings from another core kept a phone that had panicked from being restarted.
+extern int boot_reset_watchdog_taken(void) __attribute__((weak_import));
 static void uke_gunyah_wdt_pet_thread(void *arg, wait_result_t result) {
  (void)arg;(void)result;
  for (;;) {
-  uint64_t r[8]={0x86000007,0,0,0,0,0,0,0};
-  sheng_smc_call(r);
+  if(!&boot_reset_watchdog_taken || !boot_reset_watchdog_taken()) {
+   uint64_t r[8]={0x86000007,0,0,0,0,0,0,0};
+   sheng_smc_call(r);
+  }
   assert_wait_timeout((event_t)&uke_gunyah_wdt_pet_thread,THREAD_UNINT,5000,NSEC_PER_MSEC);
   thread_block(THREAD_CONTINUE_NULL);
  }
