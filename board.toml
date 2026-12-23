@@ -445,6 +445,9 @@ archives = [
 ]
 
 [os_overrides."ios-27.0.1-24A446".payload]
+# Lab images (UNIXNU_LIVE_ACCESS): what the kernel must contain to go into one, the UI tests' side (package/BenchProbe.c) and the signed
+# driver swap (the lab-driver patch, UNIXNU_EXTRA_PATCHES).
+live_kernel_marks = ["ASTEROIDS BENCH", "UniXNU lab driver v1"]
 # The arm64e fileset kernel (about 96 MB) makes the payload volume larger than iPadOS 17's 80 MiB; the wallpaper overlays and the
 # launchd cache in the add-on take it past 112 MiB.
 size_mib = 128
