@@ -1816,6 +1816,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       }
       at = put(out, at, cap, row, sizeof row);
     }
+    }
     // The audio service (ShengAudioService.cpp): state, opens, closes, requests, refused requests, memory maps, the lock sound press, the
     // playback / capture peak, playback periods taken before the plug-in had written them, and the plug-in's write position (frames).
     if (&native_audio_service && native_audio_service[0]) {

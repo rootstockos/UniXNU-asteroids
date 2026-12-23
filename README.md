@@ -162,6 +162,12 @@ A change to the kernel, its drivers or `package/` needs steps 1 and 4; a change 
 A first boot, or one after the Data seed or the data protection settings change, needs a payload built with
 `--kernel-arg data-reset=1`. **This erases everything in the phone's Data volume**, so build the next image without it.
 
+### The 12 GB / 256 GB phone
+
+The board as written is the 8 GB / 128 GB phone. For the other one add `--variant 12gb-256gb` to `A`, so that
+every command has it; it also gives the loader that phone's memory map. It needs its own Data seed (200 GiB); the outputs are
+under `out/asteroids-12gb-256gb/`.
+
 ### Boot
 
 ```sh

@@ -465,13 +465,13 @@ kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_
                "gpu-addon=1", "fb-gpu=1", "gpu-dcvs=1", "gpu-dcvs-min=6", "gpu-dcvs-max=7", "gpu-dcvs-thermal=1",
                # The GPU BO pool is wired out of XNU's 4.75 GiB at boot (default 1536 MiB) but peaked at 237 MiB (nm86), while the VM
                # evicted the file cache and re-read 8 GiB of root in 158 s; a BO past the pool comes from the system.
-               "gpu-pool-mib=512",
                # Lazy code-signature checks (patches/xnu-12377-cslazy): authenticate each 16 KiB signed block when one of its 4 KiB
                # pages is first validated, instead of reading and hashing the whole file when its signature is added. Without
                # it launchd reads the whole 5.25 GB dyld shared cache at every boot (nm88: 5252 MB; nm89 with it: 42 MB). Only 4 KiB
                # kernels derive 4 KiB hashes; with 16 KiB pages (UniXNU sets XNU_NATIVE_CS_HASH_CACHE=0) signatures are checked
                # natively and the flag does nothing (pg16k: launchd 39 MB).
                "cs-lazy=1",
+               "gpu-pool-mib=512",
                # GPU interrupts go to the driver's completion pass (gpu-irq=1; fence waits sleep instead of spinning) and the CP stamps every job
                # (gpu-timeline=1, the [gpu jobs]/[gpu long]/[gpu slow] rows). irq1 2026-11-13: d1 throttled windows 1623 -> 13.
                "gpu-irq=1", "gpu-timeline=1",
@@ -489,6 +489,7 @@ kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_
                # wpa_supplicant (an owner-trusted binary at /usr/libexec) fails AMFI's launch constraints, which only platform binaries
                # meet; UniXNU's zzyc-owner-skip-launch-constraints patch skips the check with this (sheng's board runs with it too).
                "no-lc=1"]
+
 
 [os_overrides."ios-27.0.1-24A446".payload.runtime]
 tool = "scripts/build-boot-runtime.py"
@@ -553,6 +554,7 @@ artwork-display-gamut = "sRGB"   # P3 made WebKit/SpringBoard render wide-color 
 artwork-dynamic-displaymode = "0"
 graphics-featureset-class = "APPLE9"
 graphics-featureset-fallbacks = "APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0"
+
 
 [os_overrides."ios-27.0.1-24A446".adt.chosen.u32]
 # This SoC has no CTRR: kernel text stays writable by hardware.
@@ -701,3 +703,30 @@ kernel-ctrr-to-be-enabled = 0
 [os_overrides."ipados-27.0.1-24A446"]
 # The iPadOS 17 identity: its boot manifest hash.
 remove = ["adt.chosen.bytes"]
+
+# ---- The 12 GB / 256 GB phone: ./unixnu ... --variant 12gb-256gb, merged over everything above. The board as written
+# is the 8 GB / 128 GB phone. The board name gives the variant its own output directory, out/asteroids-12gb-256gb. ---------------------------------
+[variants."12gb-256gb".board]
+name = "asteroids-12gb-256gb"
+description = "Nothing Phone (3a), 12 GB / 256 GB"
+
+# uefi-asteroids: the memory map with the whole 9 GiB high bank; without it the bank ends at 0xA00000000, as on the 8 GB phone.
+[variants."12gb-256gb".firmware.defines]
+HIGH_DRAM_12GB = "1"
+
+[variants."12gb-256gb".device_tree]
+source = "device:dts/asteroids-12gb.dts"
+
+[variants."12gb-256gb".userdata]
+last_lba = 0x3a8bffa                   # 58940851 blocks, 224.84 GiB (native-ufs-probe=10, 2026-10-23)
+
+[variants."12gb-256gb".payload]
+dram_size = "0x23FE00000"              # the whole bank, 0x8C0000000-0xAFFE00000
+
+# owned_memory_size stays at 4.75 GiB, the window iOS 27 is known to boot with. 6 GiB (0x180000000) ran iPadOS 17 on
+# a 12 GB unit (T64) and fits the bootstrap tables: at 16 KiB one L2 page maps 64 GiB, so it takes 4 of the 8 pages. To use it, set
+# payload.adt.owned_memory_size here and "kern.maxvnodes" = 99328 (memory/64K + 1024) in the OS overrides; only the payload changes.
+
+# The Data store ends below the 1 GiB log reserve; beside the 15.14 GiB root image of iOS 27 the partition has room for 208.7 GiB.
+[variants."12gb-256gb".os_overrides."ios-27.0.1-24A446".payload.runtime]
+data_gib = 200

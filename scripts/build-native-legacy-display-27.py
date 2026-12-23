@@ -49,6 +49,8 @@ def require(v, why):
         raise SystemExit(why)
 
 
+
+
 def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
