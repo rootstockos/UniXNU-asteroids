@@ -380,6 +380,11 @@ BUILDID_STRING = "asteroids-bringup"
 # uke's value (SHA-384 of "UkeBringup.BootSet.v1\0"), kept for parity with the port that boots past this point.
 boot-manifest-hash = "5fd2fc139b688ddf071aa815c1ea75d26bcd994a528cf02e365661eab5139ec7b580d63ca9319e218962a2236f23faca"
 
+[adt.chosen.u32]
+# Dots per inch, for the display driver's dot-pitch (package/LegacyDisplayProbe.cpp). Stock device tree, both panels of the 3a:
+# qcom,mdss-pan-physical-width-dimension 71 and -height-dimension 157 (mm) for 1080 x 2392: 386.4 and 387.0. 0: not named to iOS.
+display-dot-pitch = 387
+
 [adt.product.string]
 model = "nothing,asteroids"
 
@@ -448,11 +453,13 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 # IOMFBDisplay::framebuffer_pixel_format branch at the same place (0x184461928, dyld_shared_cache_arm64e.01 file offset 0x4061928, checked
 # 2026-11-13 in the D48 SystemOS cryptex 043-69270-710).
 text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5"]
+# The line may have 1000 characters. Left out because they change nothing here: gpu-irq=1, offline-hid-home=1, gpu-dcvs-up=85 and
+# offline-key-events=1 (the defaults in the one place that reads each), and memlimit-scale and cs-lazy, which no code of this OS's kernel reads.
 kernel_args = ["offline-legacy-unit-scale=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
                "ml-timeout-lock-panic-scale=40", "native-source-storage=1", "native-ufs-root=1",
                "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=0", "offline-legacy-register=1", "offline-legacy-gop=1",
                "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
-               "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "offline-hid-input=1", "offline-hid-home=1",
+               "offline-legacy-phase=4", "aks=1", "aks-sls=3", "offline-hid-input=1",
                "touch-hid=1", "buttons=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "cpufreq=4",
                "vsync=120", "asteroids-panel=3", "disable-watchdogd=1", "lite=1",
                # Wi-Fi (WCN6750, drivers/Ath11kWifi on the WPSS, package/AsteroidsWifi.cpp): wifid, Settings' networks and joins (porting.toml network).
@@ -491,6 +498,10 @@ kernel_args = ["offline-legacy-unit-scale=3", "debug=0x14e", "kt_fixed_zones=120
                # meet; UniXNU's zzyc-owner-skip-launch-constraints patch skips the check with this (sheng's board runs with it too).
                "no-lc=1"]
 
+[os_overrides."ios-27.0.1-24A446".payload.display]
+# The panel's pixels across. display-dot-pitch and display-corner-radius are given for a picture of this size; with ui-points the tool
+# converts both.
+panel_width = 1080
 
 [os_overrides."ios-27.0.1-24A446".payload.runtime]
 tool = "scripts/build-boot-runtime.py"
@@ -556,6 +567,10 @@ artwork-dynamic-displaymode = "0"
 graphics-featureset-class = "APPLE9"
 graphics-featureset-fallbacks = "APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0"
 
+[os_overrides."ios-27.0.1-24A446".adt.product.bytes]
+# Two u32, numerator and denominator, in points: 100 px at scale 3. Stock overlay FrameworksResCommon_Sys_Asteroids.apk, rounded_corner_radius
+# 100px; the outline in its config_mainDisplayShape fits a circle of 99.5 px at 45 degrees. Without it iOS takes square corners.
+display-corner-radius = "6400000003000000"
 
 [os_overrides."ios-27.0.1-24A446".adt.chosen.u32]
 # This SoC has no CTRR: kernel text stays writable by hardware.

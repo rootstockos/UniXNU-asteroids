@@ -609,7 +609,7 @@ vote_sources = [KITS / 'ShengGmuVotes.c', soc_kit / 'ShengGmuCommandDb.c', hfi_k
                 hfi_kit / 'AdrenoHfi.c', soc_kit / 'ShengGmu.c', hfi_kit / 'AdrenoFirmware.c']
 kit_sources = [geni / 'GeniSpi.c', KITS / 'QcomRpmh.c'] + \
     [KITS / (n + '.c') for n in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp',
-                                 'ShengBattmgr', 'ShengGpr', 'ShengAudioReach', 'GeniI2c', 'AsteroidsTfa9873')]
+                                 'ShengBattmgr', 'ShengGpr', 'ShengAudioReach', 'GeniI2c', 'AsteroidsTfa9873', 'SafeRead')]
 for sources_, extra, tag in ((smmu_sources, ('-I', str(smmu4k), '-I', str(pm4)), 'kit'), (vote_sources, vote_flags, 'kit'),
                              (kit_sources, ('-I', str(geni), '-I', str(KITS), '-I', str(tfa_gen)), 'board')):
     for src in sources_:

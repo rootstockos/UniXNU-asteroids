@@ -148,6 +148,7 @@ extern volatile uint32_t native_dpu_more[40] __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_smmu[24] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_surfaces[14] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[13] __attribute__((weak_import));
+extern volatile uint32_t native_panel_scale_stats[11] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_frames[9] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_probe[12] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_probe_ring[24][10] __attribute__((weak_import));
@@ -459,6 +460,20 @@ static size_t put(char *out, size_t at, size_t cap, const char *text, size_t max
   for (size_t i = 0; i < n && at + 2 < cap; ++i) {char c = text[i]; out[at++] = (c >= 32 && c < 127) ? c : '?';}
   if (at + 1 < cap) out[at++] = '\n';
   return at;
+}
+
+// The [UI SIZE] row, also read live as kern.ui_size (BenchProbe.c); returns its length, 0 without ui-points.
+int boot_log_ui_size(char *row, size_t size);
+int boot_log_ui_size(char *row, size_t size) {
+  static const char *const why[7] = {"", "not a size", "no direct scanout", "no mapping", "pipe not as at boot", "no scaler", "DISPLAY CLOCK TOO LOW"};
+  if (!&native_panel_scale_stats || !native_panel_scale_stats[0]) return 0;
+  const volatile uint32_t *s = native_panel_scale_stats;
+  const uint32_t bad = (s[0] >> 16) == 0xdead ? s[0] & 7 : 0;
+  char clock[24] = "NOT READABLE";
+  if (s[4] != 0xffffffff) snprintf(clock, sizeof clock, "%u", s[4]);
+  return scnprintf(row, size, "[UI SIZE] %s%s | %ux%u on %ux%u | clock %s kHz needs %u | UNDERRUNS %u | frames %u by CPU %x switches %u | scaler %x differ %x",
+                   bad ? "REFUSED: " : s[0] == 2 ? "on" : "chosen, no frame yet", bad < 7 ? why[bad] : "", s[1] & 0xffff, s[1] >> 16, s[2] & 0xffff, s[2] >> 16,
+                   clock, s[5], s[8], s[6], s[10], s[7], s[3], s[9]);
 }
 
 static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
@@ -1618,6 +1633,11 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                     d[0], d[1], d[2], d[3], d[4], d[0] ? d[5] / d[0] : 0, d[6], d[7], d[8], d[9], d[10], d[11], d[12]);
     }
     at = put(out, at, cap, row, sizeof row);
+  }
+  // ui-points: a picture of another size, resized by the display pipe (GopFramebuffer NativePanelScale.h). No row without the argument.
+  {
+    char row[300];
+    if (boot_log_ui_size(row, sizeof row)) at = put(out, at, cap, row, sizeof row);
   }
   // T40i: the display bank's registers at the end of NativeUfs dpuEnable (fault or not), and the global fault registers.
   if (&native_ufs_dpu_dump && native_ufs_dpu_dump[18]) {

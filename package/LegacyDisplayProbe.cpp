@@ -746,6 +746,15 @@ extern "C" void sheng_audio_probe(void);
 extern "C" void asteroids_touch_probe(void);
 extern "C" void asteroids_wifi_probe(void);
 extern "C" void sheng_bluetooth_probe(void);
+// The panel's dots per inch, a board value (/chosen display-dot-pitch): NativeLegacyDisplay::getDotPitch reads it from its provider. iOS lays
+// out the keyboard's lower row and the home gesture's distances in millimetres and takes 0 for them when the display names no pitch.
+static void publishDotPitch(IOService *nub) {
+    IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);if(!chosen)return;
+    OSData *data=OSDynamicCast(OSData,chosen->getProperty("display-dot-pitch"));uint32_t pitch=0;
+    if(data && data->getLength()==sizeof(pitch))memcpy(&pitch,data->getBytesNoCopy(),sizeof(pitch));
+    if(pitch>=100 && pitch<=1000){nub->setProperty("dot-pitch",data);IOLog("ASTEROIDS DISPLAY: %u dots per inch\n",pitch);}
+    chosen->release();
+}
 void native_legacy_display_late_probe(void) {
     boot_late_probe_thread=IOThreadSelf();
     native_late_probe_step=1;native_keystore_probe();
@@ -787,6 +796,7 @@ void native_legacy_display_late_probe(void) {
             ranges->setObject(memory);nub->setDeviceMemory(ranges);nub->setName("NativeGOPFramebuffer");
             nubAttached=nub->attach(parent);if(nubAttached)nubStarted=nub->start(parent);
             if(nubStarted) {
+                publishDotPitch(nub);
                 unsigned phase=0;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
                 if(phase==4) {
                     // This is the actually implemented GOP display subsystem,
