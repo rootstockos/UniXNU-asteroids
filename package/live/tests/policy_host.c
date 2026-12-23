@@ -102,7 +102,7 @@ int main(void) {
     const int all = keys();
     const size_t whole = length;
     for (size_t i = 0; i < sizeof(loops) / sizeof(loops[0]); ++i) CHECK(off(loops[i]) == 1);
-    CHECK(off("com.apple.watchdogd") == 1 && off("com.apple.iconservicesagent") == 0);
+    CHECK(off("com.apple.watchdogd") == 1 && off("com.apple.iconservicesagent") == 0 && off("com.apple.CommCenter") == 0);
     CHECK(!strncmp(file, "<?xml", 5) && !strcmp(file + length - 16, "</dict></plist>\n"));
     int listed = 2;                                    // watchdogd and watchdog; then every label of the list, whole, valid and once
     for (const char *c = lite_jobs; *c; ++listed) {
@@ -123,6 +123,7 @@ int main(void) {
     start("lite=0"); CHECK(!off("com.apple.lskdd") && keys() == 2);
     start("lite=1 gpu-addon=1"); CHECK(!off("com.apple.bluetoothd") && off("com.apple.lskdd") == 1);
     start("lite=1 disable-jobs=com.apple.cameracaptured"); CHECK(off("com.apple.cameracaptured") == 1 && keys() == all + 1);
+    start("lite=1 disable-jobs=com.apple.cameracaptured,com.apple.CommCenter"); CHECK(off("com.apple.CommCenter") == 1 && keys() == all + 2);
     printf("launchd policy: ok (%d jobs off, %zu of %zu bytes)\n", all, whole, sizeof(policy));
     return 0;
 }

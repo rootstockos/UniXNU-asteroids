@@ -172,7 +172,7 @@ kernel_args = [
   "log=1",                      # persistent kernel log at the end of userdata
   # T40d: sheng-lite=1 as sheng runs it (UniXNU-sheng board.toml): BootWatchdogPolicy.c's list of jobs with nothing to do on this
   # phone (network, iCloud, photo analysis) and the respawn loops (fairplayd.A2 relaunched every few seconds through T40c). It holds
-  # T23's XPC wait cycle (identityservicesd, locationd, CommCenter). With the GPU addon it keeps bluetoothd for the addon's daemon;
+  # two of T23's XPC wait cycle (identityservicesd, locationd; no longer CommCenter). With the GPU addon it keeps bluetoothd for the addon's daemon;
   # the upstream plugin needs no daemon, so bluetoothd stays off below, with coreduetd (T35, as sheng d4c299b: one thread above
   # 50 % of a core for the whole boot).
   "lite=1",
