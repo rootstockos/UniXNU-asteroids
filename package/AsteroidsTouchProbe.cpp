@@ -78,7 +78,7 @@ constexpr unsigned kHeader = 7, kReport = 84;
 constexpr uint8_t kRegReport = 0x01, kRegChipHi = 0xA3, kRegChipLo = 0x9F, kRegFirmware = 0xA6, kRegVendor = 0xA8;
 // The panel (display-coords 0 0 1080 2392) and TouchState's range.
 constexpr int kPanelW = 1080, kPanelH = 2392, kStateW = 30480, kStateH = 20320;
-constexpr unsigned kSlots = 12;
+constexpr unsigned kSlots = 12, kFingers = 10;
 
 struct Region {OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0;};
 bool mapRegion(uint64_t phys, uint64_t length, Region &region, bool readOnly) {
@@ -663,14 +663,17 @@ bool identify(Session &x) {
 // ---- Stages 5-6: reports ----
 // Decoded contact in panel pixels.
 struct Contact {int id, x, y;};
-unsigned decode(const uint8_t *b, unsigned &type, Contact *out) {
+// The fingers that touch in a frame, which is always the whole set; -1: not a frame to go by.
+int decode(const uint8_t *b, unsigned &type, Contact *out) {
     // b[0] is the first data byte (register 0x01's content).
     type = b[1] >> 4;
-    unsigned n = 0;
+    int n = 0;
     if (type == 2) {                     // protocol v2: count in b[1] & 15, 8-byte records from b[4]
         const unsigned count = b[1] & 15;
-        for (unsigned i = 0; i < count && i < 10 && n < kSlots; ++i) {
+        if (!count || count > kFingers) return -1;       // the last finger's lift is a record too
+        for (unsigned i = 0; i < count; ++i) {
             const uint8_t *r = b + 4 + 8 * i;
+            if ((r[2] >> 4) >= kFingers) return -1;
             if ((r[0] >> 6) == 1) continue;  // lifted
             out[n].id = r[2] >> 4;
             out[n].x = (((r[0] & 15) << 12) | (r[1] << 4) | (r[4] >> 4)) / 16;
@@ -678,7 +681,7 @@ unsigned decode(const uint8_t *b, unsigned &type, Contact *out) {
             ++n;
         }
     } else if (type == 0) {              // legacy: 6-byte records from b[2], 12-bit pixels, event in the top bits of x, id 15 ends
-        for (unsigned i = 0; i < 10 && n < kSlots; ++i) {
+        for (unsigned i = 0; i < kFingers; ++i) {
             const uint8_t *r = b + 2 + 6 * i;
             const int id = r[2] >> 4;
             if (id >= 15) break;
@@ -688,8 +691,15 @@ unsigned decode(const uint8_t *b, unsigned &type, Contact *out) {
             out[n].y = ((r[2] & 15) << 8) | r[3];
             ++n;
         }
-    }
+    } else return -1;
     return n;
+}
+// What to publish after a frame: its fingers, or -1 to leave them as they are. A frame with a wrong checksum or without sense says nothing
+// about the fingers; it used to lift them all. Ten in a row do, so that none stays down for good.
+constexpr unsigned kSenseless = 10;
+int accept(int decoded, bool checksum, unsigned &senseless) {
+    if (checksum && decoded >= 0) {senseless = 0; return decoded;}
+    return ++senseless < kSenseless ? -1 : 0;
 }
 // The panel numbers its fingers from 0, and an unused finger collection of the HID report is all zeros: contact 0, not touching, at 0,0.
 // IOHIDEventDriver goes by the contact, not by the collection, so when another finger had left, the zeros behind it lifted finger 0 there.
@@ -738,7 +748,7 @@ void reportLoop(Session &x, bool publishing) {
 #endif
     mark(x, 50);
     uint8_t frame[kReport];
-    unsigned logged = 0, lastPublished = 0;
+    unsigned logged = 0, lastPublished = 0, senseless = 0;
     uint64_t round = 0;
     uint64_t lastRead = 0;
     // T47b: the controller pulses the line (nm70: the first touch-down read the level high), so let TLMM latch falling edges:
@@ -782,7 +792,8 @@ void reportLoop(Session &x, bool publishing) {
             } else {
                 Contact c[kSlots];
                 unsigned type = 0;
-                const unsigned n = decode(frame, type, c);
+                const int fingers = accept(decode(frame, type, c), !rc, senseless);
+                const unsigned n = fingers > 0 ? fingers : 0;
                 x.lastType = type; x.lastCount = n;
                 memcpy(x.last, frame, sizeof x.last);
                 if (n) {++x.active; x.lastX = c[0].x; x.lastY = c[0].y;}
@@ -792,11 +803,11 @@ void reportLoop(Session &x, bool publishing) {
                 }
                 if (logged < 32) {
                     ++logged;
-                    IOLog("ASTEROIDS TOUCH: frame %u type %x n %u %d,%d raw %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                          x.reads, type, n, n ? c[0].x : -1, n ? c[0].y : -1, frame[0], frame[1], frame[2], frame[3], frame[4],
+                    IOLog("ASTEROIDS TOUCH: frame %u type %x n %d %d,%d raw %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                          x.reads, type, fingers, n ? c[0].x : -1, n ? c[0].y : -1, frame[0], frame[1], frame[2], frame[3], frame[4],
                           frame[5], frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
                 }
-                if (publishing && (n || lastPublished)) {publish(x, c, n); lastPublished = n;}
+                if (publishing && fingers >= 0 && (n || lastPublished)) {publish(x, c, n); lastPublished = n;}
             }
         }
         if (!(round % 10)) rows(x);

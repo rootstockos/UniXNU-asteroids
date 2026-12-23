@@ -13,7 +13,7 @@ void native_touch_published(void);
 }
 namespace {
 constexpr int kPanelW = 1080, kPanelH = 2392, kStateW = 30480, kStateH = 20320;
-constexpr unsigned kSlots = 12;
+constexpr unsigned kSlots = 12, kFingers = 10;
 struct Session {unsigned orient; uint32_t published;} gSession;
 #include "board.inc"
 }
@@ -83,26 +83,32 @@ static void event_driver(const uint8_t *report) {
 
 // ---- the panel ----
 struct Touch {int id, x, y, event;};     // event: 0 down, 1 up, 2 contact
-static unsigned gLast;
-static void frame(const std::vector<Touch> &touches) {
+static unsigned gLast, gSenseless;
+enum Harm {kNone, kChecksum, kType, kNoCount, kBigCount, kNumber, kHarms};
+static void frame(const std::vector<Touch> &touches, Harm harm = kNone) {
+    if (touches.empty()) harm = kNoCount;      // the panel never sends it
     uint8_t b[84] = {0, static_cast<uint8_t>(0x20 | touches.size())};
-    gHad = gWant; gWant.clear();
+    gHad = gWant;
+    if (!harm || gSenseless + 1 == kSenseless) gWant.clear();
     uint8_t *r = b + 4;
     for (const Touch &t : touches) {
         const int x = t.x * 16 + t.id, y = t.y * 16 + 15 - t.id;       // sixteenths too
         r[0] = t.event << 6 | x >> 12; r[1] = x >> 4; r[2] = t.id << 4 | y >> 12; r[3] = y >> 4; r[4] = (x & 15) << 4 | (y & 15);
         r[5] = 0x0b; r[6] = 0x16; r += 8;
-        if (t.event != 1) gWant[t.id] = {t.x, t.y};
+        if (!harm && t.event != 1) gWant[t.id] = {t.x, t.y};
     }
+    if (harm == kType) b[1] = 0x90 | (b[1] & 15);
+    if (harm == kNoCount) b[1] = 0x20;
+    if (harm == kBigCount) b[1] = 0x2b;
+    if (harm == kNumber) b[6] |= 0xf0;
     unsigned downs = 0, ups = 0;
     for (auto &w : gWant) downs += !gHad.count(w.first);
     for (auto &h : gHad) ups += !gWant.count(h.first);
     gDowns = gUps = 0;
     Contact c[kSlots];
     unsigned type = 0;
-    const unsigned n = decode(b, type, c);
-    if (n || gLast) publish(gSession, c, n);       // as reportLoop does
-    gLast = n;
+    const int n = accept(decode(b, type, c), harm != kChecksum, gSenseless);
+    if (n > 0 || (!n && gLast)) {publish(gSession, c, n); gLast = n;}       // as reportLoop does
     if ((gDowns != downs || gUps != ups || gTouching.size() != gWant.size()) && gFailed++ < 1)
         printf("%u fingers down and %u up instead of %u and %u\n", gDowns, gUps, downs, ups);
     for (auto &w : gWant) {
@@ -114,7 +120,7 @@ static void frame(const std::vector<Touch> &touches) {
 }
 static void fresh() {
     delete gHid; gHid = new NativeHidInput;
-    gTouching.clear(); gWant.clear(); gHad.clear(); gFirst = true; gLast = 0; gSession = {};
+    gTouching.clear(); gWant.clear(); gHad.clear(); gFirst = true; gLast = gSenseless = 0; gSession = {};
     memset(gBefore, 0, sizeof gBefore);
 }
 static unsigned rnd(unsigned n) {
@@ -141,7 +147,14 @@ int main() {
     frame({{0, 100, 130, 2}, {1, 200, 230, 0}});
     frame({{0, 100, 130, 1}, {1, 200, 240, 2}});
     for (int i = 0; i < 4; ++i) frame({{1, 200, 250 + i, 2}});
-    frame({});
+    // A senseless frame changes nothing, ten in a row lift the finger.
+    for (int harm = kChecksum; harm < kHarms; ++harm) {
+        frame({{1, 200, 253, 2}}, static_cast<Harm>(harm));
+        if (gWant.size() != 1) {puts("lost"); return 1;}
+        frame({{1, 200, 254, 2}});
+    }
+    for (int i = 0; i < 10; ++i) frame({{1, 200, 253, 2}}, kType);
+    if (!gWant.empty() || !gTouching.empty()) {puts("ten senseless frames left a finger down"); return 1;}
     // Anything ten fingers can do.
     for (unsigned run = 0; run < 300; ++run) {
         fresh();
@@ -157,7 +170,8 @@ int main() {
                 if (!stays && rnd(2)) continue;                          // a finger can leave without a word, too
                 list.insert(rnd(2) ? list.begin() : list.end(), Touch{id, f.x, f.y, !was ? 0 : stays ? 2 : 1});
             }
-            frame(list);
+            if (!rnd(9)) frame(list.empty() ? std::vector<Touch>{{3, 1, 1, 2}} : list, static_cast<Harm>(1 + rnd(kHarms - 1)));
+            if (!list.empty()) frame(list);
         }
     }
     if (gFailed) printf("touch: %d wrong\n", gFailed);
