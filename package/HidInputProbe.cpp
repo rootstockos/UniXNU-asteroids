@@ -113,9 +113,12 @@ static void appendProperty(IORegistryEntry *driver,const char *key,const char *l
 // (1,6) after it starts and registers, overwriting the digitizer pair; backboardd then drops every touch. The pair is checked and published
 // again whenever it reads back as anything but Digitizer/Touch Screen, and a guard thread closes the window around registration.
 static bool hasDigitizerPair(IORegistryEntry *driver) {
-    OSNumber *page=OSDynamicCast(OSNumber,driver->getProperty("PrimaryUsagePage"));
-    OSNumber *usage=OSDynamicCast(OSNumber,driver->getProperty("PrimaryUsage"));
-    return page && usage && page->unsigned32BitValue()==0x0d && usage->unsigned32BitValue()==4;
+    // Copied, not borrowed: the DriverKit driver and both callers replace these numbers from other threads, which frees the old ones.
+    OSObject *pageValue=driver->copyProperty("PrimaryUsagePage"),*usageValue=driver->copyProperty("PrimaryUsage");
+    OSNumber *page=OSDynamicCast(OSNumber,pageValue),*usage=OSDynamicCast(OSNumber,usageValue);
+    bool pair=page && usage && page->unsigned32BitValue()==0x0d && usage->unsigned32BitValue()==4;
+    OSSafeReleaseNULL(pageValue);OSSafeReleaseNULL(usageValue);
+    return pair;
 }
 static void publishDigitizer(IORegistryEntry *driver) {
     driver->setProperty("Built-In",kOSBooleanTrue);driver->setProperty("DisplayIntegrated",kOSBooleanTrue);
