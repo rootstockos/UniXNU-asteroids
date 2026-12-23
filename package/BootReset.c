@@ -7,6 +7,7 @@
 #include <string.h>
 #include <IOKit/IOLib.h>
 #include <kern/sched.h>
+#include <kern/startup.h>
 #include <pexpert/pexpert.h>
 #include "BootResetCore.h"
 #include "BootResetLab.h"
@@ -157,35 +158,78 @@ static void wdt_thread(void *arg, wait_result_t wr) {
   }
   __atomic_sub_fetch(&wdt_threads, 1, __ATOMIC_RELAXED);
 }
+// The loader's watchdog (uefi-asteroids, BOOT_GUARD): it may run already when this kernel starts. Until boot_lab_early has decided it is pinged
+// from here, for BOOT_RESET_HANDOVER_SECONDS at most: a start that is slow lives, a start that stops is restarted all the same.
+static uint32_t wdt_loader;   // 1 pinged here for a while, 2 for good: it cannot be switched off
+static void wdt_loader_thread(void *arg, wait_result_t wr) {
+  (void)arg; (void)wr;
+  for (unsigned s = 0;; s += BOOT_RESET_PING_SECONDS) {
+    const uint32_t how = __atomic_load_n(&wdt_loader, __ATOMIC_SEQ_CST);
+    if (!how || (how == 1 && s >= BOOT_RESET_HANDOVER_SECONDS) || panicked() || boot_reset_stop) return;
+    if (!boot_reset_hold) smc2(GunyahWdtPing, 0, 0, NULL);
+    IOSleep(BOOT_RESET_PING_SECONDS * 1000);
+  }
+}
+// The hypervisor does not say whether it runs. One that runs cannot have waited longer than its time, so an older ping means there is none. A
+// younger one proves nothing: it may be the bootloader's, or the moment something switched the watchdog off. Pinging one that is off does no
+// harm, and boot_lab_early arms its own or switches off either way. After an armed loader the last ping is the one at its end, moments ago, and
+// the restart cell is marked already ("cell 04 -> 04").
+static void wdt_from_loader(void) {
+  uint64_t before[2] = {0};
+  if (smc2(GunyahWdtStatus, 0, 0, before) != 0 || before[1] >= GunyahWdtTimeoutMs) return;
+  smc2(GunyahWdtPing, 0, 0, NULL);
+  wdt_loader = 1;
+  thread_t thread;
+  const int made = kernel_thread_start_priority(wdt_loader_thread, NULL, MAXPRI_KERNEL, &thread) == KERN_SUCCESS;
+  if (made) thread_deallocate(thread);
+  printf("ASTEROIDS PANIC RESTART: last ping %llu ms ago, perhaps the loader's watchdog: pinged until this kernel has decided%s\n", (unsigned long long)before[1], made ? "" : ", NO thread for it");
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, wdt_from_loader);
+int boot_reset_watchdog_off(char *text, unsigned cap);
+// Also takes over one that runs, the loader's: its pings end only when the thread here has begun, and it is off for three calls in a row. When
+// a step fails the watchdog is switched off, whoever armed it.
 int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {
   uint64_t before[2] = {0}, set[2] = {0}, after[2] = {0};   // x1 and x2 of the answers
   const int64_t status = (int64_t)smc2(GunyahWdtStatus, 0, 0, before);
   boot_reset_wdt_stats[0] = (int32_t)status;
   if (status != 0) {snprintf(text, cap, "watchdog: status %lld, not armed", (long long)status); return 1;}
-  smc2(GunyahWdtControl, GunyahWdtDisable, 0, NULL);
-  boot_reset_wdt_stats[1] = (int32_t)smc2(GunyahWdtSetTime, GunyahWdtTimeoutMs, GunyahWdtTimeoutMs, set);
-  if (boot_reset_wdt_stats[1]) {snprintf(text, cap, "watchdog: set time %d, not armed", boot_reset_wdt_stats[1]); return 2;}
   wdt_deadline = deadline;
   thread_t thread;
-  if (kernel_thread_start_priority(wdt_thread, NULL, MAXPRI_KERNEL, &thread) != KERN_SUCCESS) {snprintf(text, cap, "watchdog: no thread"); return 3;}
+  if (kernel_thread_start_priority(wdt_thread, NULL, MAXPRI_KERNEL, &thread) != KERN_SUCCESS) {
+    const int off = boot_reset_watchdog_off(text, cap);
+    snprintf(text, cap, "watchdog: no thread, not armed, off %d", off);
+    return 3;
+  }
   thread_deallocate(thread);
-  boot_reset_wdt_stats[2] = (int32_t)smc2(GunyahWdtControl, GunyahWdtEnable, 0, NULL);
+  const boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+  smc2(GunyahWdtControl, GunyahWdtDisable, 0, NULL);
+  boot_reset_wdt_stats[1] = (int32_t)smc2(GunyahWdtSetTime, GunyahWdtTimeoutMs, GunyahWdtTimeoutMs, set);
+  boot_reset_wdt_stats[2] = boot_reset_wdt_stats[1] ? -1 : (int32_t)smc2(GunyahWdtControl, GunyahWdtEnable, 0, NULL);
+  ml_set_interrupts_enabled(interrupts);
+  if (boot_reset_wdt_stats[1] || boot_reset_wdt_stats[2]) {
+    const int off = boot_reset_watchdog_off(text, cap);
+    snprintf(text, cap, "watchdog: set time %d, enable %d, not armed, off %d", boot_reset_wdt_stats[1], boot_reset_wdt_stats[2], off);
+    return 2;
+  }
+  __atomic_store_n(&wdt_loader, 0, __ATOMIC_SEQ_CST);
   // Only x0 and the status's x2 are documented; the rest is for the log, in case the hypervisor names the time it took.
   smc2(GunyahWdtStatus, 0, 0, after);
   snprintf(text, cap, "watchdog: armed %d, pings until %us, bite %d s later (last ping %llu ms ago; set %llx %llx, status %llx %llx)",
            boot_reset_wdt_stats[2], deadline, BOOT_RESET_WATCHDOG_SECONDS, (unsigned long long)before[1], (unsigned long long)set[0],
            (unsigned long long)set[1], (unsigned long long)after[0], (unsigned long long)after[1]);
-  return boot_reset_wdt_stats[2] ? 4 : 0;
+  return 0;
 }
 
 // asteroids: armed here, so that only the thread above may ping it (BootWatchdogPolicy.c has a thread that pings without a look at panics).
 int boot_reset_watchdog_taken(void);
 int boot_reset_watchdog_taken(void) { return wdt_deadline != 0; }
 
-// asteroids: lets the watchdog go again; its thread ends at its next look.
+// asteroids: lets the watchdog go again; its thread ends at its next look. If the hypervisor refuses, a healthy iOS must not be restarted for
+// it: the loader's thread goes on for good, and so does the policy's (BootWatchdogPolicy.c), which pings from launchd's start on.
 int boot_reset_watchdog_off(char *text, unsigned cap) {
   wdt_deadline = 0;
   const int64_t rc = (int64_t)smc2(GunyahWdtControl, GunyahWdtDisable, 0, NULL);
+  if (__atomic_load_n(&wdt_loader, __ATOMIC_SEQ_CST)) __atomic_store_n(&wdt_loader, rc ? 2 : 0, __ATOMIC_SEQ_CST);
   snprintf(text, cap, "watchdog: off %lld", (long long)rc);
   return rc ? 1 : 0;
 }

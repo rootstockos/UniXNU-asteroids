@@ -384,7 +384,7 @@ static int start_guard_sysctl SYSCTL_HANDLER_ARGS {
 void boot_lab_early(void) {
 	uint32_t on = 0, watch = 0;
 	char text[160] = "";
-	int refused = -1;
+	int refused = -1, armed = 0;
 	if (PE_parse_boot_argn("mark-bootloader", &on, sizeof on) && on == 1) {
 		refused = boot_reset_mark_bootloader(text, sizeof text);
 		printf("ASTEROIDS BOOT RESET: %s: %s\n", refused ? "NOT marked" : "marked", text);
@@ -393,9 +393,13 @@ void boot_lab_early(void) {
 		if (refused) {
 			printf("ASTEROIDS PANIC RESTART: NOT armed: the restart cell is not marked\n");
 		} else {
-			const int rc = boot_reset_watchdog(UINT32_MAX, text, sizeof text);
-			printf("ASTEROIDS PANIC RESTART: %s: %s\n", rc ? "NOT armed" : "armed", text);
+			armed = !boot_reset_watchdog(UINT32_MAX, text, sizeof text);
+			printf("ASTEROIDS PANIC RESTART: %s: %s\n", armed ? "armed" : "NOT armed", text);
 		}
+	}
+	if (!armed) {   // the loader may have armed it
+		boot_reset_watchdog_off(text, sizeof text);
+		printf("ASTEROIDS PANIC RESTART: %s\n", text);
 	}
 	guard_arm(refused);
 }

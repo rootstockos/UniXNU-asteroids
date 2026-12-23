@@ -14,6 +14,7 @@ ${CXX:-c++} -std=c++17 -Wall -Wextra -fsanitize=undefined,address -I"$out" -o "$
 sed -n '/^enum {GunyahWdtControl/,/^\/\/ Writes "bootloader"/p' ../../BootReset.c | sed 's/__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f))/f = 1000000/' > "$out/watchdog.inc"
 sed -n '/^extern int boot_reset_watchdog_taken/p; /^static void uke_gunyah_wdt_pet_thread/,/^}/p; /^static int uke_gunyah_wdt_started/,/^}/p' ../../BootWatchdogPolicy.c > "$out/pet.inc"
 sed -n '/^#define START_GUARD_PRIORITY/,/^\/\/ end of the start guard/p' ../../BenchProbe.c > "$out/guard.inc"
+sed -n '/^void boot_lab_early/,/^}/p' ../../BenchProbe.c > "$out/early.inc"
 ${CC:-cc} -Wall -Wextra -Werror -fsanitize=undefined,address -I"$out" -o "$out/watchdog_host" watchdog_host.c -lpthread
 "$out/watchdog_host"
 if [ "$(uname)" = Darwin ]; then   # the phone program against a pretended kernel and screen
