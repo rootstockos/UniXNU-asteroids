@@ -8,7 +8,7 @@
 
 // The hypervisor takes at most 32 s: its times are 16 bits of milliseconds and the values above 0x8000 are reserved (Linux, gunyah_wdt.c). It
 // answered 0 to 60000 on this phone, so its answer says nothing about that. sheng was restarted with 30 s.
-enum { BOOT_RESET_WATCHDOG_SECONDS = 30, BOOT_RESET_PING_SECONDS = 5 };
+enum { BOOT_RESET_WATCHDOG_SECONDS = 30, BOOT_RESET_PING_SECONDS = 5, BOOT_RESET_HANDOVER_SECONDS = 60 };
 enum {
 	BOOT_RESET_MARK = 1,            // write "bootloader" into the cell and read it back
 	BOOT_RESET_WATCHDOG_ON = 2,     // arm the hypervisor's watchdog: a kernel that stops for BOOT_RESET_WATCHDOG_SECONDS is restarted

@@ -19,21 +19,23 @@ typedef void *event_t;
 static uint64_t now = 85000000;                                         // microseconds; the phone arms it 85 s after its start
 static struct { int on, bitten; uint64_t limit, last; } dog;
 static void look(void) { if (dog.on && now - dog.last >= dog.limit) dog.bitten = 1; }
+static int no_status, no_time, no_enable, no_disable, no_thread;          // what the hypervisor or the kernel refuses
 static uint64_t smc2(uint64_t call, uint64_t a, uint64_t b, uint64_t more[2]) {
     look();
     if (more) { more[0] = a; more[1] = call == 0x86000006 ? (now - dog.last) / 1000 : b; }
     switch (call) {
-    case 0x86000005: dog.on = a == 3; dog.last = now; return 0;
-    case 0x86000006: return 0;
+    case 0x86000005: if (a == 3 ? no_enable : no_disable) return -1; dog.on = a == 3; dog.last = now; return 0;
+    case 0x86000006: return no_status ? -1 : 0;
     case 0x86000007: dog.last = now; return 0;
-    case 0x86000008:                                                    // above 0x8000 the times are reserved: taken with 0 as on the phone, and nothing is known to follow
+    case 0x86000008: if (no_time) return -1;
+                                                        // above 0x8000 the times are reserved: taken with 0 as on the phone, and nothing is known to follow
         dog.limit = a <= 0x8000 && b <= 0x8000 ? b * 1000 : UINT64_MAX; return 0;
     }
     abort();
 }
 
 // One thread runs at a time: turn is its number, -1 the test itself.
-static struct { thread_continue_t body; uint64_t wake; int gone; pthread_t thread; } threads[4];
+static struct { thread_continue_t body; uint64_t wake; int gone; pthread_t thread; } threads[8];
 static int count, turn = -1;
 static __thread int self;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -57,6 +59,7 @@ static void *enter(void *number) {
 }
 static kern_return_t kernel_thread_start_priority(thread_continue_t body, void *arg, int priority, thread_t *made) {
     (void)arg; (void)priority;
+    if (no_thread) return 5;
     threads[count].body = body; threads[count].wake = now; *made = count;
     pthread_create(&threads[count].thread, NULL, enter, (void *)(intptr_t)count);
     ++count;
@@ -92,9 +95,20 @@ static void IOLog(const char *format, ...) {
 int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap);
 int boot_reset_watchdog_off(char *text, unsigned cap);
 int boot_reset_watchdog_check(char *text, unsigned cap);
+static char said[2000];
+static void say(const char *format, ...) {
+    va_list list; va_start(list, format);
+    vsnprintf(said + strlen(said), sizeof said - strlen(said), format, list); va_end(list);
+}
+static boolean_t interrupts = 1;
+static boolean_t ml_set_interrupts_enabled(boolean_t on) { const boolean_t before = interrupts; interrupts = on; return before; }
+#define STARTUP(when, rank, function)
+enum { FALSE = 0 };
 static void sheng_smc_call(uint64_t r[8]) { r[0] = smc2(r[0], r[1], r[2], NULL); }
 #include "pet.inc"
+#define printf say
 #include "watchdog.inc"
+#undef printf
 char boot_progress_panic_text[2048];
 static void panic_screen(void) { strcpy(boot_progress_panic_text, "userspace panic: panic-test"); }
 
@@ -103,18 +117,17 @@ static void panic_screen(void) { strcpy(boot_progress_panic_text, "userspace pan
 #include <stdbool.h>
 #define NSEC_PER_SEC 1000000000ull
 static uint64_t bench_now_ns(void) { return now * 1000; }
-static int argument = -1;                                               // start-guard=, -1 none
+static int argument = -1, panic_restart = 1;                            // start-guard=, -1 none; panic-restart=
 static int PE_parse_boot_argn(const char *name, void *value, size_t size) {
-    if (strcmp(name, "start-guard") || argument < 0) return 0;
-    memcpy(value, &argument, size); return 1;
+    const int one = 1, *const given = !strcmp(name, "start-guard") ? &argument : !strcmp(name, "panic-restart") ? &panic_restart : !strcmp(name, "mark-bootloader") ? &one : NULL;
+    if (!given || *given < 0) return 0;
+    memcpy(value, given, size); return 1;
 }
-static char said[2000];
-static void say(const char *format, ...) {
-    va_list list; va_start(list, format);
-    vsnprintf(said + strlen(said), sizeof said - strlen(said), format, list); va_end(list);
-}
+static int mark_fails;
+static int boot_reset_mark_bootloader(char *text, unsigned cap) { snprintf(text, cap, "mark"); return mark_fails; }
 #define printf say
 #include "guard.inc"
+#include "early.inc"
 #undef printf
 
 static char text[252];                                                  // as in boot_reset_answer
@@ -196,6 +209,40 @@ static int guard_no_watchdog(void) {
 }
 static int guard_panic_first(void) { guarded(300); pass(100); panic_screen(); pass(31); return dog.bitten && !heard("FIRED"); }
 
+// The loader's watchdog: armed by SEC, pinged once more when the loader ended four seconds before the kernel's first look.
+static void loader(void) { dog.on = 1; dog.limit = 30000000; dog.last = now - 4000000; wdt_from_loader(); }
+static int lived(unsigned seconds) { pass(seconds); return !dog.bitten; }
+static int loader_none(void) { wdt_from_loader(); return !count && !said[0] && dog.last == 0; }
+// The loader armed nothing, and the bootloader's own ping is young after a quick start: pings for nothing, no claim, and the same end.
+static int loader_only_bootloader(int wanted) {
+    panic_restart = wanted; dog.last = now - 20000000; wdt_from_loader(); const int ok = !dog.on && heard("last ping 20000 ms ago, perhaps") && !heard("runs");
+    pass(1); boot_lab_early(); return ok && lived(3600) && threads[0].gone && (wanted == 1 ? asked(0, "armed and pinged") : not_armed() && !dog.on);
+}
+static int loader_young_ping(void) { return loader_only_bootloader(1); }
+static int loader_young_ping_not_wanted(void) { return loader_only_bootloader(-1); }
+static int loader_armed(void) {
+    loader(); pass(1); boot_lab_early(); policy(); const int ok = lived(3600) && asked(0, "armed and pinged") && heard("last ping 4000 ms ago") && interrupts && threads[0].gone;
+    panic_screen(); pass(24); const int early = dog.bitten; pass(7); return ok && !early && dog.bitten;
+}
+static int loader_slow(void) { loader(); const int ok = lived(84); boot_lab_early(); policy(); return ok && lived(3600); }       // SCAN6 armed after 33 s
+static int loader_stops(void) { loader(); const int ok = lived(84); pass(7); return ok && dog.bitten; }                          // the kernel never gets to its arming
+static int loader_panic(void) { loader(); pass(3); panic_screen(); pass(24); const int early = dog.bitten; pass(7); return !early && dog.bitten; }
+static int loader_let_go(const char *why) { loader(); pass(1); boot_lab_early(); return lived(3600) && !dog.on && not_armed() && heard(why) && interrupts; }  // without the policy's pings
+static int loader_not_wanted(void) { panic_restart = -1; return loader_let_go("watchdog: off 0"); }
+static int loader_no_cell(void) { mark_fails = 5; return loader_let_go("the restart cell is not marked"); }
+static int loader_no_time(void) { no_time = 1; return loader_let_go("set time -1, enable -1, not armed, off 0"); }
+static int loader_no_enable(void) { no_enable = 1; return loader_let_go("set time 0, enable -1, not armed, off 0"); }
+static int loader_no_status(void) { loader(); no_status = 1; pass(1); boot_lab_early(); return lived(3600) && !dog.on && heard("status -1, not armed"); }
+static int loader_no_thread(void) { loader(); no_thread = 1; pass(1); boot_lab_early(); return lived(3600) && !dog.on && heard("no thread, not armed, off 0"); }
+static int loader_no_early_thread(void) { no_thread = 1; loader(); no_thread = 0; pass(1); boot_lab_early(); return heard("NO thread") && lived(3600) && asked(0, "armed and pinged"); }
+static int loader_stays_on(void) {                                      // it can be neither taken over nor switched off: pinged for good, but not over a panic
+    no_time = no_disable = 1; loader(); pass(1); boot_lab_early(); const int ok = lived(3600) && dog.on && heard("off -1");
+    panic_screen(); pass(31); return ok && dog.bitten;
+}
+static int refused_let_go(void) {                                       // `panic-restart off`, and the hypervisor refuses
+    loader(); pass(1); boot_lab_early(); policy(); pass(100); no_disable = 1; const int rc = boot_reset_watchdog_off(text, sizeof text); return rc && lived(3600) && dog.on;
+}
+
 int main(void) {
     static const struct { const char *name; int (*run)(void); } cases[] = {
         {"not armed: refused", not_armed}, {"no ping yet: refused", not_pinged_yet}, {"armed: pinged for an hour, and said so", ready},
@@ -212,6 +259,13 @@ int main(void) {
         {"guard: no login, the ordered restart is due", guard_no_login}, {"guard: a login after that is too late", guard_late_login},
         {"guard: the ordered restart hangs", guard_order_hangs}, {"guard: the display reads a register afterwards", guard_and_display}, {"guard: the same without a watchdog", guard_no_watchdog},
         {"guard: a panic before its time", guard_panic_first},
+        {"no loader's watchdog: nothing is done", loader_none}, {"loader: taken over, an hour, then a panic", loader_armed},
+        {"no loader's watchdog, but a young ping", loader_young_ping}, {"the same without panic-restart=1", loader_young_ping_not_wanted},
+        {"loader: a slow start of 84 s", loader_slow}, {"loader: the kernel stops before its arming", loader_stops}, {"loader: a panic before the arming", loader_panic},
+        {"loader: no panic-restart=1", loader_not_wanted}, {"loader: the restart cell is not marked", loader_no_cell},
+        {"loader: the time is refused", loader_no_time}, {"loader: the enabling is refused", loader_no_enable},
+        {"loader: the status is refused", loader_no_status}, {"loader: no thread", loader_no_thread}, {"loader: no thread for the first pings", loader_no_early_thread},
+        {"loader: it cannot be switched off", loader_stays_on}, {"let go, and the hypervisor refuses", refused_let_go},
     };
     int failed = 0;
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {

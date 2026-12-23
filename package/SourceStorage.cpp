@@ -26,7 +26,9 @@ extern "C" const char *volatile native_ufs_root_failure;
 // linkable and is replaced when the diagnostic component is built in.
 extern "C" __attribute__((weak)) void boot_progress_poll(void) {}
 // asteroids: BenchProbe.c defines it in lab kernels (mark-bootloader=1), before anything here can panic.
-extern "C" __attribute__((weak)) void boot_lab_early(void) {}
+// Without the lab's code nobody takes over the watchdog of a loader built with BOOT_GUARD, so it ends here.
+extern "C" int boot_reset_watchdog_off(char *text, unsigned cap);
+extern "C" __attribute__((weak)) void boot_lab_early(void) {char text[64]; boot_reset_watchdog_off(text, sizeof text);}
 // Starts the sheng-log writer (BootLog.c); the board page calls it when that page is built in.
 extern "C" void boot_log_tick(unsigned now);
 extern "C" volatile uint32_t boot_log_state, boot_log_rounds, boot_log_errors;
