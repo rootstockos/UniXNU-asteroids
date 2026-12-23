@@ -1747,12 +1747,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // asteroids: the WiFi processor (WpssProbe.cpp, wifi=1 survey, 2 start): stage and error, doorbells, the WPSS's slave-kernel bits, SMEM
   // items, image KiB, ms to ready, GLINK messages in/out, IPCRTR state, last SCM x0, QRTR packets in, the WPSS's node, services, the WLFW
   // instance, WLAN SMP2P bits; then its note and the services it announced (service:instance, hex).
-  // asteroids: the VPU (VideoProbe.cpp, video=N): its first 18 numbers and the firmware's version; the steps are in the messages.
+  // asteroids: the VPU (VideoProbe.cpp, video=N): its first 18 numbers and its text; the steps are in the messages.
   if (&native_video_stats && native_video_stats[0]) {
-    char row[200];
+    char row[320];
     int n = scnprintf(row, sizeof row, "[video]");
     for (unsigned i = 0; i < 18; ++i) n += scnprintf(row + n, sizeof row - n, " %d", native_video_stats[i]);
-    scnprintf(row + n, sizeof row - n, " %.60s", native_video_text);
+    scnprintf(row + n, sizeof row - n, " %.127s", native_video_text);
     at = put(out, at, cap, row, sizeof row);
   }
   if (&native_wpss_stats && native_wpss_stats[0]) {

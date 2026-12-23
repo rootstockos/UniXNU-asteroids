@@ -8,8 +8,9 @@
  * (asteroids_video_rails, AdspProbe.cpp): it owns the TCS and the WPSS votes the same two rails. The DDR stays with the CPU governor.
  *
  * video=0 (default) nothing; 1 a survey that only reads; 2 also the domain and one power-on and power-off; 3 also the firmware's start,
- * its answer to the system init, an idle suspend and a resume. The steps run on a thread video-delay=N seconds (default 30) after the
- * Data add-on is up, with a pause before each, so the log names the step a hang belongs to. */
+ * its answer to the system init, an idle suspend and a resume; 4 also one clip decoded and checked (VideoDecodeTest.cpp). The steps
+ * run on a thread video-delay=N seconds (default 30) after the Data add-on is up, with a pause before each, so the log names the step
+ * a hang belongs to. */
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -19,6 +20,7 @@
 #include <sys/errno.h>
 #include "AppsSmmuLock.h"
 #include "QcomIrisDevice.h"
+#include "VideoDecodeTest.h"
 extern "C" {
 #include "QcomMdt.h"
 #include "QcomRpmh.h"
@@ -37,7 +39,8 @@ extern volatile int native_gpu_addon_stage;
 /* [0] stage (negative: the step that failed), [1] its error, [2] bank | asid << 8 | output bits << 24, [3] interrupts, [4] thread
  * passes, [5] core state, [6] last system error, [7] recoveries, [8] suspends, [9] resumes, [10] firmware load result, [11] videocc
  * failed step | value << 8, [12] SCM x0 of the last failed call, [13] its x1, [14] the rails' vote (1 done, negative its error),
- * [15] the last table status, [16] bytes mapped / 4 KiB, [17] live buffers. native_video_text: the firmware's image version. */
+ * [15] the last table status, [16] bytes mapped / 4 KiB, [17] live buffers. native_video_text: the firmware's image version, then the
+ * decode test's result. */
 volatile int32_t native_video_stats[24];
 char native_video_text[128];
 int asteroids_video_rails(uint32_t level);   /* AdspProbe.cpp: 0 once cx and mx are at level at least and MM1 is on */
@@ -358,7 +361,7 @@ void scheduleSuspend(void *, unsigned ms) {scheduleWork(&v.suspendAt, ms);}
 uint64_t nowOp(void *) {return nowMs();}
 void logText(void *, const char *text)
 {
-    if (!strncmp(text, "video-firmware", 14) || !strncmp(text, "vfw", 3)) strlcpy(native_video_text, text, sizeof native_video_text);
+    if (text == v.core.version) strlcpy(native_video_text, text, sizeof native_video_text);
     IOLog("[video] %s\n", text);
 }
 const struct qcom_iris_core_ops kOps = {nullptr, powerOnController, powerOnHardware, setHwmode, powerOffHardware, powerOffController,
@@ -721,6 +724,7 @@ void bringUp(void *argument, wait_result_t)
         if (ok) {
             ok = powerCycle();
             if (ok && mode >= 3) ok = firmware();
+            if (ok && mode >= 4) {step("the clip"); ok = videoDecodeTest(native_video_text, sizeof native_video_text); note();}
             faults(ok ? "done" : "failed");
         }
     }
@@ -728,10 +732,6 @@ void bringUp(void *argument, wait_result_t)
     thread_terminate(current_thread());
 }
 }  // namespace
-
-// No sessions before the decoder is connected: these keep the session and buffer code (30 KiB) out of the kernel. To go with it.
-extern "C" void qcom_iris_session_handle(struct qcom_iris_session *, const void *) {}
-extern "C" void qcom_iris_session_fail(struct qcom_iris_session *, uint32_t) {}
 
 extern "C" void asteroids_video_probe(void)
 {

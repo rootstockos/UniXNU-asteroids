@@ -673,20 +673,19 @@ print(f'Bluetooth (QcaBluetooth, WCN6750): {len(bluetooth_objects)} objects')
 # variant), its platform (VideoProbe.cpp), the video clock controller and the apps SMMU domain. QCOM_IRIS_DIR names another checkout.
 IRIS = Path(os.environ.get('QCOM_IRIS_DIR') or KITS.resolve().parent / 'drivers/QcomIris')
 require((IRIS / 'include/QcomIrisCore.h').is_file(), f'{IRIS}: the QcomIris module is missing')
-board_objects.append(board_dir / 'VideoProbe.o')
 for name in ('Sm7635VideoCc', 'Sm8550AppsSmmu'):
     compile_c(KITS / (name + '.c'), board_dir / (name + '.board.o'), extra=('-I', str(KITS), '-Os'))
     board_objects.append(board_dir / (name + '.board.o'))
 iris_build = subprocess.check_output(['python3', str(KITS.resolve().parent / 'scripts/build-qcom-iris.py'), str(IRIS),
                                       str(board_dir / 'qcom-iris'), '--tree', str(ROOT)], timeout=1800, text=True)
 iris_objects = [Path(line.split(' ', 1)[1]) for line in iris_build.splitlines() if line.startswith('OBJ ')]
-# No decoder yet: the session and buffer code (30 KiB) stays out of the kernel, whose link takes the whole archive; VideoProbe.cpp has
-# empty stand-ins for the two session functions the core calls.
-iris_objects = [o for o in iris_objects if o.stem not in ('IrisSession', 'IrisBuffers', 'iris_vpu_buffer')]
 require(iris_objects, 'build-qcom-iris.py built no objects')
-compile_cpp(KITS / 'VideoProbe.cpp', board_dir / 'VideoProbe.o',   # after the build above, which fetches the HFI constants
-            ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'), '-I', str(IRIS / 'shim'),
-             '-I', str(smmu4k), '-I', str(KITS), '-Os'))
+# After the build above, which fetches the HFI constants. The decoder device's tables are allocated at the first session.
+for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', IRIS / 'kernel/IrisMedia.cpp'):
+    compile_cpp(src, board_dir / (src.stem + '.o'),
+                ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'),
+                 '-I', str(IRIS / 'shim'), '-I', str(smmu4k), '-I', str(KITS), '-DQCOM_IRIS_HEAP_TABLES=1', '-Os'))
+    board_objects.append(board_dir / (src.stem + '.o'))
 board_objects += iris_objects
 print(f'VPU (QcomIris): {len(iris_objects)} objects')
 # The audio DSP firmware reader (sheng_fw_*, which AdspProbe uses): a VFS reader, so with kern_exec's BSD flags, as iPadOS 17's
@@ -709,7 +708,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp', hid_source, hid_probe, *gmu_sources, *smmu_sources, *vote_sources,
            KITS / 'AsteroidsWifi.cpp', KITS / 'AsteroidsWifiFiles.c',
            KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.c', KITS / 'BluetoothFirmware.h', KITS / 'WcnPower.h',
-           KITS / 'VideoProbe.cpp', KITS / 'Sm7635VideoCc.c', KITS / 'Sm8550AppsSmmu.c', KITS / 'ShengScm.h',
+           KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', KITS / 'Sm7635VideoCc.c', KITS / 'Sm8550AppsSmmu.c', KITS / 'ShengScm.h',
            KITS / 'AppsSmmuLock.h', KITS / 'AsteroidsGeniUart.c', KITS / 'AsteroidsGeniUart.h',
            *kit_sources, *[KITS / (stem + '.cpp') for stem in ('CpuFreqProbe', 'CpuTopProbe', 'PanelProbe', 'AdspProbe', 'WpssProbe', 'BatteryProbe', 'ButtonProbe',
                                                                'TouchState', 'AsteroidsAudioProbe', 'AsteroidsTouchProbe', 'GpuPowerProbe',

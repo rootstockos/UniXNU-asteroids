@@ -378,6 +378,12 @@ void qcom_iris_session_init(struct qcom_iris_session *s, const struct qcom_iris_
         c->hfi_id = defs[i].hfi_id; c->flags = defs[i].flags; c->setter = defs[i].setter; c->valid = 1;
     }
     if (!encoder) s->caps[QcomIrisCapPipe].min = s->caps[QcomIrisCapPipe].max = s->caps[QcomIrisCapPipe].value = num_vpp_pipe;
+    /* asteroids: the two-pipe VPU of the SM7635 has lower level limits (inst_fw_cap_milos_dec): H.264 5.1, HEVC 5, VP9 5.0. */
+    if (!encoder && num_vpp_pipe == 2) {
+        s->caps[QcomIrisCapLevelH264].max = s->caps[QcomIrisCapLevelH264].value = 15;
+        s->caps[QcomIrisCapLevelHevc].max = s->caps[QcomIrisCapLevelHevc].value = 7;
+        s->caps[QcomIrisCapLevelVp9].max = s->caps[QcomIrisCapLevelVp9].value = 8;
+    }
     /* iris_vdec_inst_init / iris_venc_inst_init defaults: 1280x720 */
     s->src_width = s->dst_width = 1280;
     s->src_height = s->dst_height = 720;
