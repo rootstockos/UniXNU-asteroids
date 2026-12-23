@@ -691,6 +691,9 @@ unsigned decode(const uint8_t *b, unsigned &type, Contact *out) {
     }
     return n;
 }
+// The panel numbers its fingers from 0, and an unused finger collection of the HID report is all zeros: contact 0, not touching, at 0,0.
+// IOHIDEventDriver goes by the contact, not by the collection, so when another finger had left, the zeros behind it lifted finger 0 there.
+constexpr int kFirstContact = 1;
 void publish(Session &x, const Contact *c, unsigned n) {
     uint32_t seq = __atomic_load_n(&native_touch_seq, __ATOMIC_RELAXED);
     __atomic_store_n(&native_touch_seq, seq + 1, __ATOMIC_RELEASE);
@@ -704,7 +707,7 @@ void publish(Session &x, const Contact *c, unsigned n) {
         if (py < 0) py = 0;
         native_touch_xs[i] = static_cast<int>(int64_t(px) * kStateW / w);
         native_touch_ys[i] = static_cast<int>(int64_t(py) * kStateH / h);
-        native_touch_ids[i] = c[i].id;
+        native_touch_ids[i] = c[i].id + kFirstContact;
     }
     native_touch_count = n;
     __asm__ volatile("dmb ish" ::: "memory");
