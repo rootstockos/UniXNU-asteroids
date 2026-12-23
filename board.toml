@@ -457,9 +457,43 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 #   machine's host that knows no slider and never asks the panel. NOP: the control for a real panel (BLControl).
 # - ___DisplaySetProperty, DisplaySyncBrightnessTransactions (0x22a9f3290): `cset w8, ne` becomes `mov w8, #0`, so CoreBrightness steps its
 #   fades with its own timer and not with a CADisplayLink inside backboardd, which never fired on fuxi (its fades stood still).
+# The picture of an app that iOS shows while the app opens, one in SplashBoard (dyld_shared_cache_arm64e.67), which SpringBoard runs:
+# - +[XBApplicationSnapshotManifestImpl _outputFormatForSnapshot:] (0x2ace06e64): `ldrb w9, wideColorDisplay` becomes `mov w9, #1`, so a new
+#   picture is always saved as an ASTC texture (.ktx), as on iPhones with a P3 screen. We report sRGB (artwork-display-gamut), and there iOS
+#   saves opaque pictures as JPEG for the hardware decoder of those iPhones. Without one SpringBoard's main thread decoded it in every
+#   opening: 23-26 ms and 1518 page faults of a gap of about 175 ms. The flag is this function's own: nothing else gets wide color. Pictures
+#   load by their content, so old JPEGs and these textures work with and without this line.
+# The wallpaper behind the home screen, one in SpringBoard (dyld_shared_cache_arm64e.36):
+# - -[SBHomeScreenController _updateRequireWallpaperRasterization] (0x224b35a68): `cbz w8`, the branch that gives the request for a rasterized
+#   wallpaper back when no blur needs it, becomes a NOP: the request is made at the first call and kept. The render server then keeps the
+#   drawn wallpaper and uses that picture; without it nearly every home screen frame drew its 6 layers again (3.3-4.4 ms of GPU time), and
+#   each gesture had one pass of 10-12 ms that makes the picture. Costs about 10 MB. A wallpaper that moves would get slower by this.
+# - CA::Render::CompressedImage::new_image_with_texture_data (0x1844ca560): CoreAnimation takes no compressed texture on a virtual device
+#   (IsVirtualDevice, true here because of vmm-present) and has the CPU unpack it. The branch becomes a NOP; the check of
+#   DeviceSupportsASTC behind it stays.
+# Kept instead of made again at every use, on SpringBoard's main thread:
+# - -[CCUIOverlayStatusBarPresentationProvider cleanupForDismissal], its block for every module (0x2245d3f90, ControlCenterUI): `mov x2, #0`
+#   becomes `mov x2, #2`, the value the opening sets: UIKit keeps the modules' glass while Control Center is hidden. With 0 it was dropped at
+#   every closing and made again at every opening, 15-24 ms of a gap of about 170 ms. The first opening still makes it.
+# - -[SBHLibraryViewController setShouldPrewarmContent:] (0x1c4f9e194, SpringBoardHome): `b.ne` becomes `b.lo`, so the App Library beside the
+#   last page is prepared once and stays prepared. Every swipe towards it prepared it again, 7.5 ms in the middle of the gesture.
+# - -[SBFluidSwitcherViewController _updateHomeScreenContentRequirement] (0x224b025a8, SpringBoard): the call of
+#   endRequiringContentForReason: becomes a NOP, so the icons, the dock and the widgets stay in place behind an open app. They were hidden
+#   after every opening and brought back at every closing, 15-17 ms before its first picture. Widgets still pause under an app: that goes
+#   by the icon occlusion reasons, not by this.
+# - -[SBSwitcherController updateWindowVisibilityForSwitcherContentController:] (0x224b2784c, SpringBoard): the question isWindowVisible gets
+#   the answer 1, so the switcher's window, which carries the open app, is hidden only while the phone is locked and no longer on the home
+#   screen. Showing it again took part of every opening of an app (0-15 ms, 9 on average).
 text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5",
                "dyld_shared_cache_arm64e.38,2660138,c0030054,1f2003d5",
-               "dyld_shared_cache_arm64e.38,25f3290,e8079f1a,08008052"]
+               "dyld_shared_cache_arm64e.38,25f3290,e8079f1a,08008052",
+               "dyld_shared_cache_arm64e.67,4a06e64,09a55339,29008052",
+               "dyld_shared_cache_arm64e.36,4735a68,88020034,1f2003d5",
+               "dyld_shared_cache_arm64e.01,40ca560,08030037,1f2003d5",
+               "dyld_shared_cache_arm64e.36,41d3f90,020080d2,420080d2",
+               "dyld_shared_cache_arm64e.17,4b9e194,41000054,43000054",
+               "dyld_shared_cache_arm64e.36,47025a8,721cd794,1f2003d5",
+               "dyld_shared_cache_arm64e.36,472784c,e1ccd694,20008052"]
 # The line may have 1000 characters. Left out because they change nothing here: gpu-irq=1, offline-hid-home=1, gpu-dcvs-up=85 and
 # offline-key-events=1 (the defaults in the one place that reads each), and memlimit-scale and cs-lazy, which no code of this OS's kernel reads.
 kernel_args = ["offline-legacy-unit-scale=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
