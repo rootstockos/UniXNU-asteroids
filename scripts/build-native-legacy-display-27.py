@@ -581,7 +581,7 @@ for header in ('ShengGmuVotesSource.h', 'ShengGmuCommandDbSource.h', 'ShengGmuSo
                'ShengZapFirmware.h'):
     require((gmu_gen / header).is_file(), 'build/sheng-gmu/' + header + ' is missing; run prepare-asteroids-gmu-votes.py and prepare-asteroids-gmu.py first')
 vote_flags = ('-I', str(KITS), '-I', str(soc_kit), '-I', str(hfi_kit), '-I', str(gmu_gen))
-for stem, extra in [('CpuFreqProbe', ()), ('CpuTopProbe', ()), ('PanelProbe', ()), ('AdspProbe', ()), ('WpssProbe', ()), ('BatteryProbe', ()), ('ButtonProbe', ()), ('TouchState', ()),
+for stem, extra in [('CpuFreqProbe', ('-Os',)), ('CpuTopProbe', ()), ('PanelProbe', ()), ('AdspProbe', ()), ('WpssProbe', ()), ('BatteryProbe', ()), ('ButtonProbe', ()), ('TouchState', ()),
                     ('AsteroidsAudioProbe', ('-I', str(KITS), '-I', str(tfa_gen), '-Os')),   # -Os: native code ends one page below the collection's __DATA (ActivityRecorder.c)
                     ('AsteroidsTouchProbe', ('-I', str(geni), '-I', str(KITS))),
                     ('GpuPowerProbe', adreno_flags + vote_flags + ('-Os',))]:   # -Os: mostly one-time bring-up; the code window has no slack

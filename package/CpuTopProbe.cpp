@@ -58,6 +58,9 @@ int visit(proc_t p, void *) {
         strlcpy(slot->name, name ? name : "?", sizeof slot->name);
         for (unsigned s = 0; s < kSnaps; ++s) slot->snap[s] = total;   // new: no time in older windows
     }
+    // A process is often first seen as xpcproxy, before it execs the service it was started for.
+    const char *now = proc_best_name(p);
+    if (now) strlcpy(slot->name, now, sizeof slot->name);
     slot->total = total;
     slot->snap[t->round % kSnaps] = total;
     slot->seen = t->round;

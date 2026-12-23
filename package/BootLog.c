@@ -270,6 +270,14 @@ extern volatile uint64_t native_gpu_idle_spins __attribute__((weak_import));
 extern volatile uint32_t native_adreno_coherent_skips[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_io_coherent __attribute__((weak_import));
 extern char native_cpufreq_row[120] __attribute__((weak_import));
+extern char (*native_perf_rows)[200] __attribute__((weak_import));   // MemVotes.h
+// XNU's memory counters for [mem use] (osfmk/vm/vm_resident.c, vm_compressor.c; bsd/kern/kern_memorystatus.c). The kill counts are
+// [JETSAM_PRIORITY_MAX + 1][JETSAM_REASON_MEMORYSTATUS_MAX - 1]: cause - 1 below idle-exit (9), cause - 2 above it.
+extern unsigned int vm_page_free_count, vm_page_wire_count, vm_page_anonymous_count;
+extern uint32_t c_segment_count, c_swappedout_count, c_swappedout_sparse_count, vm_compressor_pool_size(void);
+extern uint32_t c_segment_pages_compressed;
+extern uint32_t memorystatus_kill_counts[211][16];
+extern uint32_t native_gpu_dcvs_mhz(unsigned slot) __attribute__((weak_import));   // GpuPowerProbe.cpp
 extern uint32_t native_gpu_perf_vote[2] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_windows[8] __attribute__((weak_import));
@@ -914,14 +922,15 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     }
   }
   // [gpu passes] NativeMetal's GPU time by encoder (native_adreno_perf[0..31], from NativeAdrenoUserClient.cpp), for the render server and the
-  // other clients: command buffers, render passes (with a clear: until the clears were done; by render area), compute and blit encoders,
+  // other clients: command buffers, render passes (with a clear: until the clears were done; from 1 MP on, and
+  // of those the ones into an uncompressed shared surface), compute and blit encoders,
   // each n/ms, then mean area and the longest pass.
   if (&native_adreno_perf && native_adreno_perf) {
     for (unsigned r = 0; r < 2; ++r) {
       const volatile uint32_t *p = native_adreno_perf + 16 * r;
       if (!p[0]) continue;
       char row[300];
-      snprintf(row, sizeof row, "[gpu passes] %s cbs %u/%ums | passes %u/%ums clear %u/%ums >=1MP %u/%ums <0.1MP %u/%ums mean %ukpx longest %uus | compute %u/%ums blit %u/%ums",
+      snprintf(row, sizeof row, "[gpu passes] %s cbs %u/%ums | passes %u/%ums clear %u/%ums >=1MP %u/%ums (screen buffer %u/%ums) mean %ukpx longest %uus | compute %u/%ums blit %u/%ums",
                r ? "others" : "server", p[0], p[1] / 1000, p[2], p[3] / 1000, p[4], p[5] / 1000, p[6], p[7] / 1000, p[8], p[9] / 1000,
                p[2] ? (uint32_t)((uint64_t)p[10] * 10 / p[2]) : 0, p[15], p[11], p[12] / 1000, p[13], p[14] / 1000);
       at = put(out, at, cap, row, sizeof row);
@@ -1091,6 +1100,36 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
         at = put(out, at, cap, row, sizeof row);
       }
     }
+    // [mem use] MiB now: free, wired, app memory; compressed (what it was, what it takes); compressor segments swapped to storage;
+    // kills since boot by cause: memory short, over its own limit, compressor or cache thrashing, other; of these in the foreground.
+    {
+      uint32_t kills[4] = {0}, front = 0;
+      for (unsigned band = 0; band < 211; ++band) {
+        for (unsigned i = 0; i < 16; ++i) {
+          const uint32_t n = memorystatus_kill_counts[band][i], cause = i < 8 ? i + 1 : i + 2;
+          if (!n) continue;
+          kills[cause == 4 || cause == 14 || cause == 15 ? 0 : cause == 2 || cause == 7 ? 1
+                : cause == 5 || cause == 6 || (cause >= 11 && cause <= 13) ? 2 : 3] += n;
+          if (band >= 100) front += n;
+        }
+      }
+      char line[220];
+      snprintf(line, sizeof line, "[mem use] free %u wired %u app %u | compressed %u in %u | swapped segs %u of %u | kills short %u limit %u thrash %u other %u front %u",
+               vm_page_free_count >> 6, vm_page_wire_count >> 6, vm_page_anonymous_count >> 6, c_segment_pages_compressed >> 6,
+               vm_compressor_pool_size() >> 6, c_swappedout_count + c_swappedout_sparse_count, c_segment_count,
+               kills[0], kills[1], kills[2], kills[3], front);
+      at = put(out, at, cap, line, sizeof line);
+    }
+    // [mem] the CPUs' L3 and DDR votes; [mem bench] the memory timing around the first ones; [ufs link] the UniPro link (MemVotes.h).
+    if (&native_perf_rows && native_perf_rows) {
+      static const char *const kPerf[3] = {"[mem]", "[mem bench]", "[ufs link]"};
+      for (unsigned i = 0; i < 3; ++i) {
+        if (!native_perf_rows[i][0]) continue;
+        char line[220];
+        snprintf(line, sizeof line, "%s %.199s", kPerf[i], native_perf_rows[i]);
+        at = put(out, at, cap, line, sizeof line);
+      }
+    }
     // [irq] interrupts since boot, to find storms and polling: the 16 busiest SPIs (GIC INTID = DT SPI + 32) and per core the
     // architectural timer and IPIs (SGI 0) taken. Rates: difference two rows against their uptime.
     if (&armcpu_spi_count) {
@@ -1166,10 +1205,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       at = put(out, at, cap, row, sizeof row);
     }
     if (&native_gpu_dcvs && native_gpu_dcvs[0]) {
-      snprintf(row, sizeof row, "[gpu dcvs] level=%u changes=%u failed=%u busy=%u%% at 220:%u 295:%u 348:%u 401:%u 475:%u 550:%u 615:%u 680:%u boosts touch=%u wake=%u",
-               native_gpu_dcvs[1], native_gpu_dcvs[2], native_gpu_dcvs[3], native_gpu_dcvs[4], native_gpu_dcvs[5], native_gpu_dcvs[6],
-               native_gpu_dcvs[7], native_gpu_dcvs[8], native_gpu_dcvs[9], native_gpu_dcvs[10], native_gpu_dcvs[11], native_gpu_dcvs[12],
-               native_gpu_dcvs[13], native_gpu_dcvs[14]);
+      // The eight highest levels of the table the GMU was given, by their MHz.
+      int n = snprintf(row, sizeof row, "[gpu dcvs] level=%u changes=%u failed=%u busy=%u%% at", native_gpu_dcvs[1], native_gpu_dcvs[2],
+                       native_gpu_dcvs[3], native_gpu_dcvs[4]);
+      for (unsigned i = 0; i < 8 && n > 0 && n < (int)sizeof row - 60; ++i)
+        n += snprintf(row + n, sizeof row - (size_t)n, " %u:%u", &native_gpu_dcvs_mhz ? native_gpu_dcvs_mhz(i) : 0, native_gpu_dcvs[5 + i]);
+      if (n > 0 && n < (int)sizeof row) snprintf(row + n, sizeof row - (size_t)n, " boosts touch=%u wake=%u", native_gpu_dcvs[13], native_gpu_dcvs[14]);
       at = put(out, at, cap, row, sizeof row);
       if (&native_gpu_windows && native_gpu_windows[0]) {
         const volatile uint32_t *w = native_gpu_windows;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // asteroids (T35): sheng's CpuFreqProbe.cpp (UniXNU-sheng 08cde20) for the SM7635 EPSS frequency domains. The three domain
 // windows are at sheng's addresses (the 3a's live DT: qcom,cpufreq-epss, iomem freq-domain0/1/2 at 17d91000/17d92000/17d93000);
-// the domains hold 4, 3 and 1 CPUs (volcano.dtsi qcom,freq-domain: cpus 0-3 A520, 4-6 A720, 7 the A720 prime). The 3a has no
-// EPSS L3 node (no qcom,epss-l3 in the live DT, nothing at 17d90000 in iomem), so sheng's L3 vote is left out.
+// the domains hold 4, 3 and 1 CPUs (volcano.dtsi qcom,freq-domain: cpus 0-3 A520, 4-6 A720, 7 the A720 prime). The L3 and
+// DDR votes are described in MemVotes.h.
 // Default-off CPU frequency control for the EPSS frequency domains. `sheng-cpufreq=<n>`:
 //   1  read-only: report each domain's enable bit, current/requested level and its highest LUT entry
 //   2  additionally request that highest non-turbo level in domain 0 (the boot CPU's cluster)
@@ -41,6 +41,7 @@
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
+#include "MemVotes.h"
 
 extern "C" {
 char native_cpufreq_row[120];
@@ -53,7 +54,7 @@ volatile uint32_t native_cpufreq_boosts;
 volatile uint32_t native_cpufreq_frame[2];
 // Mode 4, per domain: busy windows (busiest CPU >= 50 %), throttled ones among them, lowest domain state (MHz) in a throttled one
 volatile uint32_t native_cpufreq_throttle[9];
-extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
+uint32_t native_adreno_submit_count(void) __attribute__((weak_import));   // both submit methods (5 and 19)
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 uint64_t sheng_cpu_idle_mach(int cpu);
 extern "C" void cpu_top_sample(void);   // CpuTopProbe.cpp: CPU time per process for the boot log, every 10 s
@@ -195,7 +196,8 @@ void governorThread(void *, wait_result_t) {
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
-    uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
+    uint32_t submits = &native_adreno_submit_count ? native_adreno_submit_count() : 0, recent = 0;
+    mem_votes_start();
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
     unsigned topTicks = 0;
@@ -210,8 +212,8 @@ void governorThread(void *, wait_result_t) {
             if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
             boostEnd = t + boostAbs;
         }
-        if (frameAbs && &native_adreno_method_stats) {
-            const uint32_t now = native_adreno_method_stats[5][0];
+        if (frameAbs && &native_adreno_submit_count) {
+            const uint32_t now = native_adreno_submit_count();
             recent = ((recent << 1) | (now != submits)) & 15;
             submits = now;
             if (__builtin_popcount(recent) >= 2) {
@@ -280,6 +282,7 @@ void governorThread(void *, wait_result_t) {
             busyNs[d] += busy[d] * ns / 10;
         }
         IOLockUnlock(gLock);
+        mem_votes_window(t, boost || framing, (uint32_t)busy[0], (uint32_t)(busy[1] > busy[2] ? busy[1] : busy[2]), ready[0] && ready[1] && ready[2]);
         if (winNs >= 10000000000ull) {
             for (unsigned d = 0; d < 3; ++d) {
                 native_cpufreq_gov[d * 3] = changes[d];

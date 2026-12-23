@@ -1840,6 +1840,34 @@ int32_t tsensSample(const TsensWindows &w, volatile int32_t *s) {
 }
 }  // namespace
 extern "C" volatile uint32_t native_adreno_submit_ibs[4] __attribute__((weak_import));   // [0] submissions (NativeAdrenoSubmit.cpp)
+// For the CPUs' DDR vote (MemVotes.h): the SH0 and MC0 commands of the GPU's bandwidth row `level`, as the GMU sends them. ACV, the
+// third resource, is the GPU's own; MC0 closes the request, so it carries the commit bit even where the table leaves that to ACV.
+extern "C" unsigned native_gpu_ddr_votes(unsigned level, uint32_t *addresses, uint32_t *values) {
+    if (native_gpu_cmd_db_status[1] != 0x0c0330dbu || native_gpu_cmd_db_status[2] != ShengGmuDbSuccess || native_gpu_cmd_db_status[3] || gStartup.ddr_count < 2 || !level ||
+        level >= gStartup.bandwidth_count) return 0;
+    for (unsigned j = 0; j < 2; ++j) {addresses[j] = gStartup.ddr_addresses[j]; values[j] = gStartup.ddr_data[level][j];}
+    values[1] |= 1u << 30;
+    return addresses[0] && addresses[1] ? 2 : 0;
+}
+// The rest of a request with the DDR's performance mode (DdrVote.h), from the phone's command database: the eight bytes of a BCM's aux data
+// are u32 unit, u16 width, u8 VCD, u8 reserved.
+extern "C" bool native_gpu_ddr_acv(uint32_t *address, uint8_t *vcd) {
+    if (native_gpu_cmd_db_status[1] != 0x0c0330dbu || native_gpu_cmd_db_status[2] != ShengGmuDbSuccess || native_gpu_cmd_db_status[3] || gStartup.ddr_count != 3 ||
+        !gVoteInputs.acv.address || gVoteInputs.acv.address != gStartup.ddr_addresses[2]) return false;
+    const ShengGmuBcmInput *const bcm[3] = {&gVoteInputs.sh0, &gVoteInputs.mc0, &gVoteInputs.acv};
+    for (unsigned i = 0; i < 3; ++i) {
+        if (bcm[i]->aux.bytes != 8) return false;
+        vcd[i] = bcm[i]->aux.data[6];
+    }
+    *address = gVoteInputs.acv.address;
+    return true;
+}
+// MHz of the level counted in native_gpu_dcvs[5 + slot].
+extern "C" uint32_t native_gpu_dcvs_mhz(unsigned slot) {
+    if (gStartup.gpu_count < 2 || gStartup.gpu_count > 16) return 0;
+    const unsigned top = unsigned(gStartup.gpu_count) - 1, level = (top > 8 ? top - 7 : 1) + slot;
+    return level <= top ? uint32_t(gpuMHz(level)) : 0;
+}
 void gpuDcvsThread(void *, wait_result_t) {
     if (gStartup.gpu_count < 2 || gStartup.gpu_count > 16) return;
     const unsigned top = unsigned(gStartup.gpu_count) - 1;
