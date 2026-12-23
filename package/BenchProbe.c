@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The kernel side of BenchProbe.h (lab images only).
+#include <sys/param.h>
+#include <sys/kauth.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
+#include <kern/clock.h>
+#include <kern/kalloc.h>
+#include <libkern/libkern.h>
+#include <mach/mach_time.h>
+#include "BenchProbe.h"
+
+struct bench_kernel *native_bench;
+
+extern volatile uint32_t *native_adreno_perf;            // NativeAdrenoSubmit.h: rows of 16 from [0], processes of 54 words from [1320]
+extern volatile uint32_t native_gpu_dcvs[15], native_gpu_windows[8];
+extern volatile int32_t *native_gpu_thermal;
+extern volatile uint32_t native_cpufreq_throttle[9];
+extern volatile uint32_t native_legacy_direct[14], native_touch_hid_reports, native_hid_input_command;
+extern bool sheng_buttons_press(uint32_t mask, uint32_t ms);
+
+uint64_t bench_now_ns(void) {
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+void bench_frame(bool shown) {
+	struct bench_kernel *b = native_bench;
+	if (!b) {
+		return;
+	}
+	uint32_t *count = shown ? &b->s.presents : &b->s.submits;
+	uint64_t *ring = shown ? b->s.present_ns : b->s.submit_ns;
+	const uint32_t n = __atomic_load_n(count, __ATOMIC_RELAXED);
+	ring[n % BENCH_FRAMES] = bench_now_ns();
+	__atomic_store_n(count, n + 1, __ATOMIC_RELEASE);
+}
+
+// From gpuTimeFences, one caller at a time, also in the GPU's interrupt.
+void bench_job(uint64_t submitted, uint64_t finished) {
+	struct bench_kernel *b = native_bench;
+	if (!b) {
+		return;
+	}
+	const uint32_t n = __atomic_load_n(&b->s.jobs, __ATOMIC_RELAXED);
+	absolutetime_to_nanoseconds(submitted, &b->s.job_ns[n % BENCH_JOBS][0]);
+	absolutetime_to_nanoseconds(finished, &b->s.job_ns[n % BENCH_JOBS][1]);
+	__atomic_store_n(&b->s.jobs, n + 1, __ATOMIC_RELEASE);
+}
+
+// The touch thread's round: takes a waiting gesture, then one step of the running one.
+int bench_round(bool real_finger, int32_t *x, int32_t *y) {
+	struct bench_kernel *b = native_bench;
+	if (!b) {
+		return BENCH_KEEP;
+	}
+	const uint64_t now = bench_now_ns();
+	__atomic_store_n(&b->round_ns, now, __ATOMIC_RELAXED);
+	const uint32_t state = __atomic_load_n(&b->state, __ATOMIC_ACQUIRE);
+	if (state == BENCH_READY) {
+		bench_player_start(&b->player, &b->request);
+		b->s.gesture_points = 0;
+		b->s.gesture_result = BENCH_NONE;
+		b->s.gesture_start_ns = b->s.gesture_end_ns = 0;
+		__atomic_store_n(&b->state, BENCH_RUNNING, __ATOMIC_RELEASE);
+	} else if (state != BENCH_RUNNING) {
+		return BENCH_KEEP;
+	}
+	const int step = bench_player_step(&b->player, now, real_finger, x, y);
+	if (step == BENCH_CONTACT) {
+		if (!b->s.gesture_points++) {
+			b->s.gesture_start_ns = now;
+		}
+	} else {
+		b->s.gesture_end_ns = now;
+		b->s.gesture_result = step == BENCH_LOST ? BENCH_REAL_FINGER : BENCH_DONE;
+		__atomic_store_n(&b->state, BENCH_IDLE, __ATOMIC_RELEASE);
+	}
+	return step;
+}
+
+static bool pinned(struct bench_kernel *b) {
+	return b && bench_now_ns() < __atomic_load_n(&b->pin_until, __ATOMIC_ACQUIRE);
+}
+uint32_t bench_gpu_pin(void) {
+	struct bench_kernel *b = native_bench;
+	return pinned(b) ? b->pin_gpu : 0;
+}
+uint32_t bench_cpu_pin(unsigned domain) {
+	struct bench_kernel *b = native_bench;
+	if (domain > 2 || !pinned(b) || (native_gpu_thermal && native_gpu_thermal[4] > BENCH_CPU_RELEASE_C * 1000)) {
+		return 0;
+	}
+	return b->pin_cpu[domain];
+}
+
+bool bench_governor_held(struct bench_governor *g) {
+	struct bench_kernel *b = native_bench;
+	if (!b || bench_now_ns() >= __atomic_load_n(&b->governor_until, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	*g = b->governor;                    // half written for one window at worst: the governor makes any values safe
+	return true;
+}
+
+static int bench_touch_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	struct bench_kernel *b = native_bench;
+	struct bench_touch t;
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (!b || !req->newptr || req->newlen != sizeof t) {
+		return EINVAL;
+	}
+	int error = SYSCTL_IN(req, &t, sizeof t);
+	if (error) {
+		return error;
+	}
+	if (!bench_touch_valid(&t)) {
+		return EINVAL;
+	}
+	if (t.kind == BENCH_KEY) {
+		if (t.x1 == BENCH_KEY_HOME) {
+			native_hid_input_command = 1;    // the HID driver looks about once a second
+			return 0;
+		}
+		return sheng_buttons_press((uint32_t)t.x1, t.ms) ? 0 : ENXIO;
+	}
+	if (bench_now_ns() - __atomic_load_n(&b->round_ns, __ATOMIC_RELAXED) > 1000000000ull) {
+		return ENXIO;                        // the touch thread does not report
+	}
+	uint32_t idle = BENCH_IDLE;
+	if (!__atomic_compare_exchange_n(&b->state, &idle, BENCH_FILLING, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+		return EBUSY;
+	}
+	b->request = t;
+	b->s.gesture++;
+	__atomic_store_n(&b->state, BENCH_READY, __ATOMIC_RELEASE);
+	return 0;
+}
+
+static int bench_pin_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	struct bench_kernel *b = native_bench;
+	struct bench_pin p;
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (!b || !req->newptr || req->newlen != sizeof p) {
+		return EINVAL;
+	}
+	int error = SYSCTL_IN(req, &p, sizeof p);
+	if (error) {
+		return error;
+	}
+	if (!bench_pin_valid(&p)) {
+		return EINVAL;
+	}
+	__atomic_store_n(&b->pin_until, 0, __ATOMIC_RELEASE);
+	b->pin_gpu = p.gpu_mhz;
+	for (unsigned d = 0; d < 3; ++d) {
+		b->pin_cpu[d] = p.cpu_mhz[d];
+	}
+	if (p.lease_ms) {
+		__atomic_store_n(&b->pin_until, bench_now_ns() + (uint64_t)p.lease_ms * 1000000, __ATOMIC_RELEASE);
+	}
+	return 0;
+}
+
+static int bench_governor_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	struct bench_kernel *b = native_bench;
+	struct bench_governor g;
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (!b || !req->newptr || req->newlen != sizeof g) {
+		return EINVAL;
+	}
+	int error = SYSCTL_IN(req, &g, sizeof g);
+	if (error) {
+		return error;
+	}
+	if (!bench_governor_valid(&g)) {
+		return EINVAL;
+	}
+	__atomic_store_n(&b->governor_until, 0, __ATOMIC_RELEASE);
+	if (!bench_governor_off(&g)) {
+		b->governor = g;
+		__atomic_store_n(&b->governor_until, bench_now_ns() + (uint64_t)g.lease_ms * 1000000, __ATOMIC_RELEASE);
+	}
+	return 0;
+}
+
+static int bench_stats_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	struct bench_kernel *b = native_bench;
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (!b || req->newptr) {
+		return EINVAL;
+	}
+	if (!req->oldptr) {
+		return SYSCTL_OUT(req, NULL, sizeof(struct bench_stats));
+	}
+	struct bench_stats *s = kalloc_data(sizeof *s, Z_WAITOK | Z_ZERO);
+	if (!s) {
+		return ENOMEM;
+	}
+	const uint32_t presents = __atomic_load_n(&b->s.presents, __ATOMIC_ACQUIRE);
+	const uint32_t submits = __atomic_load_n(&b->s.submits, __ATOMIC_ACQUIRE);
+	const uint32_t jobs = __atomic_load_n(&b->s.jobs, __ATOMIC_ACQUIRE);
+	*s = b->s;
+	s->jobs = jobs;
+	s->presents = presents;                      // so the ring holds at least these
+	s->submits = submits;
+	s->version = BENCH_VERSION;
+	s->size = sizeof *s;
+	s->now_ns = bench_now_ns();
+	s->gesture_state = __atomic_load_n(&b->state, __ATOMIC_ACQUIRE);
+	s->touch_reports = native_touch_hid_reports;
+	for (unsigned i = 0; i < 14; ++i) {
+		s->display[i] = native_legacy_direct[i];
+	}
+	s->gpu_level = native_gpu_dcvs[1];
+	s->gpu_changes = native_gpu_dcvs[2];
+	for (unsigned i = 0; i < 8; ++i) {
+		s->gpu_windows[i] = native_gpu_windows[i];
+	}
+	for (unsigned i = 0; native_gpu_thermal && i < 16; ++i) {
+		s->thermal[i] = native_gpu_thermal[i];
+	}
+	for (unsigned i = 0; i < 9; ++i) {
+		s->cpu_throttle[i] = native_cpufreq_throttle[i];
+	}
+	if (pinned(b)) {
+		s->pin_until_ns = b->pin_until;
+		s->pin_gpu_mhz = b->pin_gpu;
+		for (unsigned d = 0; d < 3; ++d) {
+			s->pin_cpu_mhz[d] = b->pin_cpu[d];
+		}
+	}
+	const uint64_t until = __atomic_load_n(&b->governor_until, __ATOMIC_ACQUIRE);
+	const bool held = s->now_ns < until;
+	s->governor = held ? b->governor : b->boot_governor;
+	s->governor.lease_ms = held ? (uint32_t)((until - s->now_ns) / 1000000) : 0;
+	const volatile uint32_t *perf = native_adreno_perf;
+	for (unsigned i = 0; perf && i < 32; ++i) {
+		s->passes[i] = perf[i];
+	}
+	for (unsigned r = 0; perf && r < 8; ++r) {
+		const volatile uint32_t *q = perf + 1320 + 54 * r;
+		struct bench_process *p = &s->processes[r];
+		uint32_t name[5];
+		for (unsigned i = 0; i < 5; ++i) {
+			name[i] = q[1 + i];
+		}
+		p->pid = q[0];
+		memcpy(p->name, name, sizeof name);
+		p->name[sizeof p->name - 1] = 0;
+		p->jobs = q[6]; p->us = q[7]; p->over8 = q[8]; p->over16 = q[9]; p->longest = q[10];
+	}
+	const int error = SYSCTL_OUT(req, s, sizeof *s);
+	kfree_data(s, sizeof *s);
+	return error;
+}
+
+/* Compressed scanout (GopFramebuffer NativeScanUbwc.h): 0 off, 1 on, or 1 with other register values in the bits above. The compositor's
+ * driver asks at its start whether it is on at all; from then on 0 and 1 change what the display fetches, from one frame to the next. */
+extern volatile uint32_t native_scan_ubwc_setting __attribute__((weak_import));
+static int ubwc_scanout_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	if (!&native_scan_ubwc_setting) {
+		return ENOTSUP;
+	}
+	if (req->newptr) {
+		uint32_t value = 0;
+		if (!kauth_cred_issuser(kauth_cred_get())) {
+			return EPERM;
+		}
+		if (req->newlen != sizeof value) {
+			return EINVAL;
+		}
+		int error = SYSCTL_IN(req, &value, sizeof value);
+		if (error) {
+			return error;
+		}
+		if (value & 0xff00000e) {
+			return EINVAL;
+		}
+		native_scan_ubwc_setting = value;
+	}
+	uint32_t now = native_scan_ubwc_setting;
+	return SYSCTL_OUT(req, &now, sizeof now);
+}
+
+/* One frame shown linear and compressed, and the display mixer's signature of each (GopFramebuffer NativeScanUbwc.h has the words). Writing 1
+ * runs it, with kern.ubwc_scanout 0 and a copied frame on the screen; reading gives the last result as text, one line per picture shown, and
+ * the counters of the [UBWC SCAN] row. */
+extern void native_display_scan_check(uint32_t *out) __attribute__((weak_import));
+extern volatile uint32_t native_scan_ubwc_stats[16] __attribute__((weak_import));
+static int ubwc_scan_check_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	static uint32_t words[44], busy;
+	static const char *const codes[6] = {"done", "not-available", "switch-is-on", "no-still-frame", "no-compressed-copy", "register-refused"};
+	static const char *const steps[6] = {"linear", "moved", "0x101a", "0x1012", "0x101e", "linear-again"};
+	static const char *const verdicts[3] = {"unknown", "equal", "different"};
+	if (!&native_display_scan_check || !&native_scan_ubwc_stats) {
+		return ENOTSUP;
+	}
+	if (req->newptr) {
+		uint32_t value = 0;
+		if (!kauth_cred_issuser(kauth_cred_get())) {
+			return EPERM;
+		}
+		if (req->newlen != sizeof value) {
+			return EINVAL;
+		}
+		int error = SYSCTL_IN(req, &value, sizeof value);
+		if (error || value != 1) {
+			return error ? error : EINVAL;
+		}
+		if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
+			return EBUSY;
+		}
+		memset(words, 0, sizeof words);
+		native_display_scan_check(words);
+		__atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+		return 0;
+	}
+	char text[900];
+	int at = scnprintf(text, sizeof text, "run %u %s frame %u control %x mixers %x %x %x %x", words[1], words[1] ? codes[words[0] % 6] : "never",
+	    words[7], words[2], words[3], words[4], words[5], words[6]);
+	for (unsigned i = 0; i < 6 && words[1] && !words[0]; ++i) {
+		const uint32_t *s = words + 8 + 6 * i;
+		at += scnprintf(text + at, sizeof text - (size_t)at, "\n%s %s signature %08x settled %u errors %x underrun %u", steps[i], verdicts[s[5] % 3],
+		    s[2], s[1] == 2, s[3], s[4]);
+	}
+	const volatile uint32_t *c = native_scan_ubwc_stats;
+	at += scnprintf(text + at, sizeof text - (size_t)at, "\nstate %x set %x frames %u switches %u older %u errors %u last %x underruns %u changed %u",
+	    c[0], native_scan_ubwc_setting, c[5], c[6], c[10], c[11], c[12], c[14], c[13]);
+	return SYSCTL_OUT(req, text, (size_t)at + 1);
+}
+
+/* Picture times for iOS (GopFramebuffer NativePictureTime.h): how many microseconds after each picture iOS starts its next frame, 0 off. The
+ * compositor asks at its start whether there are reports at all, so 0 to another value and back needs a restart of the UI; a value in use
+ * can be changed at any time. */
+extern volatile uint32_t native_picture_time_us __attribute__((weak_import));
+static int picture_time_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	if (!&native_picture_time_us) {
+		return ENOTSUP;
+	}
+	if (req->newptr) {
+		uint32_t value = 0;
+		if (!kauth_cred_issuser(kauth_cred_get())) {
+			return EPERM;
+		}
+		if (req->newlen != sizeof value) {
+			return EINVAL;
+		}
+		int error = SYSCTL_IN(req, &value, sizeof value);
+		if (error || value > 8000) {
+			return error ? error : EINVAL;
+		}
+		native_picture_time_us = value;
+	}
+	uint32_t now = native_picture_time_us;
+	return SYSCTL_OUT(req, &now, sizeof now);
+}
+
+/* The DDR's performance mode (MemVotes.h): 1 on, 0 off, both until the next boot. Reads as a line of text with what was last sent. */
+extern int native_ddr_perf_set(uint32_t on) __attribute__((weak_import));
+extern int native_ddr_perf_text(char *row, size_t size) __attribute__((weak_import));
+static int ddr_perf_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	if (!&native_ddr_perf_set || !&native_ddr_perf_text) {
+		return ENOTSUP;
+	}
+	if (req->newptr) {
+		uint32_t value = 0;
+		if (!kauth_cred_issuser(kauth_cred_get())) {
+			return EPERM;
+		}
+		if (req->newlen != sizeof value) {
+			return EINVAL;
+		}
+		int error = SYSCTL_IN(req, &value, sizeof value);
+		if (!error) {
+			error = native_ddr_perf_set(value);
+		}
+		if (error) {
+			return error;
+		}
+	}
+	char row[120];
+	const int n = native_ddr_perf_text(row, sizeof row);
+	return n > 0 ? SYSCTL_OUT(req, row, (size_t)n + 1) : ENOTSUP;
+}
+
+/* ui-points: the [UI SIZE] row of the boot log (BootLog.c), live: display clock, underruns, frames, registers that differ. Read only. */
+extern int boot_log_ui_size(char *row, size_t size) __attribute__((weak_import));
+static int ui_size_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	char row[300];
+	const int n = &boot_log_ui_size ? boot_log_ui_size(row, sizeof row) : 0;
+	return n ? SYSCTL_OUT(req, row, (size_t)n + 1) : ENOTSUP;
+}
+
+static void add(const char *name, int access, int (*handler) SYSCTL_HANDLER_ARGS) {
+	struct sysctl_oid *oid = kalloc_type(struct sysctl_oid, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	oid->oid_parent = &sysctl__kern_children;
+	oid->oid_number = OID_AUTO;
+	oid->oid_kind = CTLTYPE_OPAQUE | CTLFLAG_OID2 | access;
+	oid->oid_name = name;
+	oid->oid_handler = handler;
+	oid->oid_fmt = "S";
+	oid->oid_descr = "";
+	oid->oid_version = SYSCTL_OID_VERSION;
+	sysctl_register_oid(oid);
+}
+
+void bench_start(void) {
+	if (native_bench) {
+		return;
+	}
+	struct bench_kernel *b = kalloc_data(sizeof *b, Z_WAITOK | Z_ZERO);
+	if (!b) {
+		return;
+	}
+	__atomic_store_n(&native_bench, b, __ATOMIC_RELEASE);
+	add("bench_touch", CTLFLAG_LOCKED | CTLFLAG_WR, bench_touch_sysctl);
+	add("bench_pin", CTLFLAG_LOCKED | CTLFLAG_WR, bench_pin_sysctl);
+	add("bench_governor", CTLFLAG_LOCKED | CTLFLAG_WR, bench_governor_sysctl);
+	add("bench_stats", CTLFLAG_LOCKED | CTLFLAG_RD, bench_stats_sysctl);
+	add("ubwc_scanout", CTLFLAG_RW, ubwc_scanout_sysctl);
+	add("ui_size", CTLFLAG_RD, ui_size_sysctl);
+	add("ubwc_scan_check", CTLFLAG_RW, ubwc_scan_check_sysctl);
+	add("picture_time", CTLFLAG_RW, picture_time_sysctl);
+	add("ddr_perf", CTLFLAG_RW, ddr_perf_sysctl);
+	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.ddr_perf, kern.ui_size (lab image)\n");
+}

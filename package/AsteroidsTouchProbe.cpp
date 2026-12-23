@@ -30,6 +30,9 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#if ASTEROIDS_BENCH
+#include "BenchProbe.h"
+#endif
 extern "C" {
 #include "GeniSpi.h"
 #include "QcomRpmh.h"
@@ -709,7 +712,20 @@ void publish(Session &x, const Contact *c, unsigned n) {
     native_touch_published();
     ++x.published;
 }
+#if ASTEROIDS_BENCH
+// Lab images: the played gesture's step, at the end of each round. A real contact (published just before) ends it.
+constexpr int kBenchContact = 11;   // the panel numbers its fingers 0..9
+void benchStep(Session &x, bool realFinger) {
+    Contact c = {kBenchContact, 0, 0};
+    const int step = bench_round(realFinger, &c.x, &c.y);
+    if (step == BENCH_CONTACT) publish(x, &c, 1);
+    else if (step == BENCH_LIFT) publish(x, nullptr, 0);
+}
+#endif
 void reportLoop(Session &x, bool publishing) {
+#if ASTEROIDS_BENCH
+    if (publishing) bench_start();
+#endif
     mark(x, 50);
     uint8_t frame[kReport];
     unsigned logged = 0, lastPublished = 0;
@@ -737,6 +753,9 @@ void reportLoop(Session &x, bool publishing) {
             ++x.skipped;
             if (!(round % 10)) rows(x);
             if (!(round % 1000)) logSummary("loop", x);
+#if ASTEROIDS_BENCH
+            if (publishing) benchStep(x, false);
+#endif
             IOSleep(10);
             continue;
         }
@@ -772,6 +791,9 @@ void reportLoop(Session &x, bool publishing) {
         }
         if (!(round % 10)) rows(x);
         if (!(round % 1000)) logSummary("loop", x);   // every ~10 s
+#if ASTEROIDS_BENCH
+        if (publishing) benchStep(x, lastPublished != 0);
+#endif
         IOSleep(10);
     }
 }

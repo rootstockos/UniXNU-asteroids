@@ -42,6 +42,9 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include "MemVotes.h"
+#if ASTEROIDS_BENCH
+#include "BenchProbe.h"
+#endif
 
 extern "C" {
 char native_cpufreq_row[120];
@@ -235,6 +238,7 @@ void governorThread(void *, wait_result_t) {
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
         winNs += ns;
+        bool pinned = false;
         IOLockLock(gLock);
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
@@ -271,6 +275,12 @@ void governorThread(void *, wait_result_t) {
                 else if (quiet[d] < 12)
                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[l.count - 1]) ++want;
             }
+#if ASTEROIDS_BENCH
+            if (const uint32_t pin = bench_cpu_pin(d)) {   // a clock held for a test: the lowest level from it on, never a turbo one
+                pinned = true; want = 0; down[d] = 4;
+                while (want + 1 < l.count && l.khz[want] < pin * 1000) ++want;
+            }
+#endif
             if (want > cur[d]) {
                 cur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
@@ -280,9 +290,17 @@ void governorThread(void *, wait_result_t) {
             }
             khzNs[d] += (uint64_t)l.khz[cur[d]] / 1000 * ns;
             busyNs[d] += busy[d] * ns / 10;
+#if ASTEROIDS_BENCH
+            if (native_bench) {
+                if (!d) native_bench->s.cpu_ns += ns;
+                native_bench->s.cpu_mhz[d] = l.khz[cur[d]] / 1000;
+                native_bench->s.cpu_mhz_ns[d] += (uint64_t)l.khz[cur[d]] / 1000 * ns;
+                native_bench->s.cpu_busy_ns[d] += busy[d] * ns / 1000;
+            }
+#endif
         }
         IOLockUnlock(gLock);
-        mem_votes_window(t, boost || framing, (uint32_t)busy[0], (uint32_t)(busy[1] > busy[2] ? busy[1] : busy[2]), ready[0] && ready[1] && ready[2]);
+        mem_votes_window(t, boost || framing || pinned, (uint32_t)busy[0], (uint32_t)(busy[1] > busy[2] ? busy[1] : busy[2]), ready[0] && ready[1] && ready[2]);
         if (winNs >= 10000000000ull) {
             for (unsigned d = 0; d < 3; ++d) {
                 native_cpufreq_gov[d * 3] = changes[d];

@@ -13,6 +13,7 @@ The host key is made on the phone at the first start. live-access=0 on the kerne
     unixnu-gpubench      NativeMetal's tools/nm-gpubench, when UNIXNU_LIVE_GPUBENCH names nm_gpubench.mm
     unixnu-driver-NAME   other signed GPU drivers to switch to, when UNIXNU_LIVE_DRIVERS lists NAME=EXECUTABLE ...
     unixnu-launchctl     Procursus launchctl               unixnu-live        package/live/LiveTool.m: log, top, screenshot
+    unixnu-bench         package/live/BenchTool.m: UI tests, with the kernel side of package/BenchProbe.h
     unixnu-arm64test     package/live/Arm64Test.m: a plain arm64 program, to count how often one starts
 """
 import argparse
@@ -44,6 +45,7 @@ TOYBOX_ON = ('TR',)   # not in toybox's default set
 HEADERS = ('libproc.h', 'net/route.h', 'sys/disk.h', 'sys/kern_control.h', 'sys/proc_info.h')
 BASE = {'platform-application': True, 'com.apple.private.security.no-container': True, 'com.apple.private.security.no-sandbox': True}
 ENTITLEMENTS = {
+    'unixnu-bench': {'com.apple.private.kernel.global-proc-info': True, 'com.apple.private.memorystatus': True},
     'unixnu-live': {'com.apple.QuartzCore.global-capture': True, 'com.apple.QuartzCore.secure-capture': True,
                     'com.apple.private.logging.stream': True, 'com.apple.private.logging.diagnostic': True,
                     'com.apple.private.kernel.global-proc-info': True, 'com.apple.system-task-ports.read': True, 'com.apple.private.memoryinfo': True,
@@ -156,7 +158,7 @@ def compile_all(key, target, output):
             f'-Wl,-sectcreate,__TEXT,__info_plist,{path / "Info.plist"}', env=env)
 
     rows = [(name, 'unixnu-toybox') for name in commands] + [(name, 'unixnu-sh') for name in ('sh', 'ksh')]
-    rows += [('toybox', 'unixnu-toybox'), ('scp', 'unixnu-scp'), ('launchctl', 'unixnu-launchctl'), ('live', 'unixnu-live'), ('gpubench', 'unixnu-gpubench'),
+    rows += [('toybox', 'unixnu-toybox'), ('scp', 'unixnu-scp'), ('launchctl', 'unixnu-launchctl'), ('live', 'unixnu-live'), ('bench', 'unixnu-bench'), ('gpubench', 'unixnu-gpubench'),
              ('arm64test', 'unixnu-arm64test')]
     (work / 'live_commands.h').write_text('static const char *const kCommands[][2] = {\n' + ''.join(
         f'    {{"{name}", "/usr/libexec/{program}"}},\n' for name, program in rows) + '};\n')
@@ -168,6 +170,8 @@ def compile_all(key, target, output):
     built['unixnu-live'] = work / 'live'
     run(cc, *strict, '-fobjc-arc', '-o', built['unixnu-live'], LIVE / 'LiveTool.m', '-framework', 'Foundation', '-framework', 'CoreGraphics',
         '-framework', 'ImageIO', '-framework', 'IOSurface', env=env)
+    built['unixnu-bench'] = work / 'bench'
+    run(cc, *strict, '-fobjc-arc', f'-I{ROOT / "package"}', '-o', built['unixnu-bench'], LIVE / 'BenchTool.m', '-framework', 'Foundation', env=env)
     built['unixnu-arm64test'] = work / 'arm64test'   # not arm64e: what a third-party app is
     run(cc, *([] if target == 'host' else ['-target', 'arm64-apple-ios27.0']), *strict, '-fobjc-arc', '-o', built['unixnu-arm64test'],
         LIVE / 'Arm64Test.m', '-framework', 'Foundation', env=env)

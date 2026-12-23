@@ -32,6 +32,9 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "GpuDcvs.h"
+#if ASTEROIDS_BENCH
+#include "BenchProbe.h"
+#endif
 extern "C" {
 #include "GpuPowerBoard.h"
 }
@@ -770,6 +773,9 @@ void gpuTimeFences() {
         const uint64_t at = gSubmitAt[f & 255];
         gSubmitAt[f & 255] = 0;
         if (!at) {native_gpu_time[15] = native_gpu_time[15] + 1; continue;}
+#if ASTEROIDS_BENCH
+        bench_job(at, now);
+#endif
         uint64_t start = at;
         if (gLastDoneAt > at) {uint64_t q = 0; absolutetime_to_nanoseconds(gLastDoneAt - at, &q); gQueuedNs += q; start = gLastDoneAt;}
         else if (gLastDoneAt) {uint64_t idle = 0; absolutetime_to_nanoseconds(at - gLastDoneAt, &idle); gIdleNs += idle;}
@@ -1964,6 +1970,12 @@ void gpuDcvsThread(void *, wait_result_t) {
         lastBusy = busy; lastT = t;
         if (!ns) continue;
         winBusy += busyNs; winNs += ns; atLevel[cur] += ns;
+#if ASTEROIDS_BENCH
+        if (native_bench) {
+            native_bench->s.gpu_busy_ns += busyNs; native_bench->s.gpu_level_ns[cur] += ns;
+            native_bench->s.gpu_level_mhz[cur] = uint32_t(gpuMHz(cur));
+        }
+#endif
         // T40e2: activity is new submissions or a busy share over 2 % of the window. busyNs > 0 || rptr != wptr never settled on the 3a:
         // 4 submissions in two minutes at 0 % busy and the idle drop never fired (T40e2 log, 63-194 s).
         const uint32_t submits = &native_adreno_submit_ibs ? native_adreno_submit_ibs[0] : 0;
@@ -1985,40 +1997,12 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (state.runNs / 1000000 > native_gpu_windows[6]) native_gpu_windows[6] = (uint32_t)(state.runNs / 1000000);
         if (events.touchBoost) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
         if (events.wakeBoost) native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
-        unsigned want = cur;
-        if (busyNs * 100 > ns * 85 || runNs >= 50000000ull) {
-            want = lim;
-        } else if (gpuLevelFor(need * 11 / 10, lim) > cur) {
-            want = gpuLevelFor(need * 11 / 10, lim);
-        } else if (active) {
-            if (cur > floor && need * 10 <= gpuMHz(cur - 1) * 8) {
-                if (++down >= 4 + hold) want = cur - 1;
-            } else {
-                down = 0;
-            }
-        } else {
-            uint64_t idleNs = 0;
-            absolutetime_to_nanoseconds(t - idleSince, &idleNs);
-            if (idleNs >= 80000000ull) want = idleLevel;
+#if ASTEROIDS_BENCH
+        if (const uint32_t pin = bench_gpu_pin()) {   // a clock held for a test: the highest level up to it; the thermal cap below still wins
+            want = 1;
+            while (want < ceiling && gpuMHz(want + 1) <= pin) ++want;
         }
-        if (active) idleSince = t;
-        if (!active && want == idleLevel) idle = true;
-        if (active && idle) {
-            idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
-        }
-        if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
-            touches = native_hid_input_events[6];
-            if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-            touchEnd = t + boostAbs;
-        }
-        if (t < touchEnd) want = lim;
-        else if (t < wakeEnd) {
-            const unsigned wake = gpuLevelFor(gpuMHz(cur) * 2 > 578 ? gpuMHz(cur) * 2 : 578, lim);
-            if (want < wake) want = wake;
-        }
-        // The floor holds while there is work or the wake boost runs; only an idle GPU goes below it.
-        const unsigned low = active || t < wakeEnd || t < touchEnd ? floor : idleLevel;
-        if (want < low) want = low;
+#endif
         if (want > lim) {if (therm) therm[9] = therm[9] + 1; want = lim;}   // the thermal cap wins over the floor
         if (want != cur) {
             if (gpuVote(want)) {state.hold = want > cur; cur = want; native_gpu_dcvs[1] = cur; native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;}

@@ -4,6 +4,7 @@ set -e
 cd "$(dirname "$0")"; out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 sed -n '/^static int new_text(/,/^}/p' ../LiveTool.m > "$out/new_text.inc"
 ${CC:-cc} -Wall -Wextra -I"$out" -o "$out/new_text" new_text_host.c && "$out/new_text"
+${CC:-cc} -Wall -Wextra -fsanitize=undefined,address -o "$out/bench_host" bench_host.c && "$out/bench_host"
 ${CXX:-c++} -std=c++17 -O1 -Wall -Wextra -fsanitize=undefined,address -o "$out/dcvs_host" dcvs_host.cpp && "$out/dcvs_host"
 if [ "$(uname)" = Darwin ]; then   # the phone program against a pretended kernel and screen
     ${CC:-cc} -Wall -Wextra -Werror -fobjc-arc -I../.. -I. -o "$out/live" ../LiveTool.m -framework Foundation -framework CoreGraphics -framework ImageIO -framework IOSurface
@@ -33,4 +34,29 @@ profile: stop, all cores answered" ]
     for wrong in 0 0.01 1.1 x "raw 0" "raw 9" "raw 4096" raw "0.5 1" "panel-restart 1"; do said=0; "$out/live" brightness $wrong 2>/dev/null || said=$?; if [ $said != 64 ]; then echo "brightness $wrong: $said"; exit 1; fi; done
     said=0; "$out/live" brightness > "$out/said" || said=$?   # only reads: a Mac laptop has such a service too, another Mac has none
     if ! grep -q "$( [ $said = 0 ] && echo '^panel service: found, last asked for [0-9]* of [0-9]*\.\.[0-9]*$' || echo '^panel service: NOT FOUND$')" "$out/said"; then cat "$out/said"; exit 1; fi; echo "brightness: ok"
+    ${CC:-cc} -Wall -Wextra -fobjc-arc -DBENCH_STANDIN -I../.. -I. -o "$out/bench" ../BenchTool.m -framework Foundation
+    printf 'wake\nmeasure page 1 700 - swipe 900 1200 150 1200 120\nmeasure app 1 900 Preferences tap 672 1757\n' > "$out/lines"
+    "$out/bench" run "$out/lines" | python3 -c 'import json, sys
+rows = [json.loads(line) for line in sys.stdin]
+assert [r["label"] for r in rows] == ["page", "app"] and all(len(r["shown_us"]) > 30 and not r["real_finger"] for r in rows)
+assert rows[0]["front"] == [] and rows[1]["front"] == ["Preferences"]
+assert all(len(r["jobs_us"]) >= len(r["shown_us"]) - 2 and all(abs(b - a - 5000) <= 1 for a, b in r["jobs_us"]) for r in rows)'
+    BENCH_FINGER=1 "$out/bench" run "$out/lines" | grep -c '"real_finger":true' | grep -qx 2
+    ! BENCH_LOCKED=1 "$out/bench" run "$out/lines" 2>/dev/null
+    ! "$out/bench" swipe 0 0 0 2392 100 2>/dev/null
+    ! "$out/bench" pin 1150 0 0 0 10 2>/dev/null
+    set -- 5 250 3 9 90 70 60                                  # the governor's settings are let go at the end, also when a gesture fails or TERM comes
+    for tail in 'sleep 10' 'nonsense' 'sleep 3000'; do
+        printf 'governor %s\n%s\n' "$*" "$tail" > "$out/lines"
+        "$out/bench" run "$out/lines" 2> "$out/said" & pid=$!
+        if [ "$tail" = 'sleep 3000' ]; then sleep 1; kill -TERM $pid; fi
+        wait $pid || true
+        [ "$(grep -c 'stand-in: governor 5 250 3 9 90 70, 60000 ms' "$out/said")" = 1 ] && grep stand-in "$out/said" | tail -n 1 | grep -q 'governor 0 0 0 0 0 0, 0 ms'
+    done
+    for bad in '0 1000 6 10 85 50 60' '10 1000 6 9 85 50 60' '0 1000 6 9 85 50 0' '0 1000 6 9 85 50 7201' '0 1000 6 9 x 50 60' '0 1000 -6 9 85 50 60' '0 0 0 0 0 0 0' '5'; do
+        ! "$out/bench" governor $bad 2>/dev/null
+    done
+    "$out/bench" governor | grep -q "governor 0 1000 6 9 85 50: the image's own"
+    "$out/bench" stats | grep -q '"governor":\[0,1000,6,9,85,50\],"governor_held":false'
+    echo "bench program: ok"
 fi
