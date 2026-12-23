@@ -31,6 +31,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include "GpuDcvs.h"
 extern "C" {
 #include "GpuPowerBoard.h"
 }
@@ -1736,7 +1737,10 @@ void irqAttach() {
 // which T34 kept below the top three because nothing throttles the GPU for temperature yet. asteroids T40e: `sheng-gpu-dcvs-idle`
 // (default 1, 264 MHz) is the level after the idle drop, below the floor, which then applies only while there is work (or the wake
 // boost runs): with the board's floor at level 6 the GPU otherwise sat at 763 MHz with nothing to draw. Each change is the boot's HFI
-// GX_BW_PERF_VOTE with that level's bandwidth.
+// GX_BW_PERF_VOTE with that level's bandwidth. The rules themselves are in GpuDcvs.h (host test: package/live/tests/dcvs_host.cpp).
+// `gpu-dcvs-boost-level` (default 0, the ceiling) is the level a touch holds: load still goes above it, the thermal cap still below.
+// `gpu-dcvs-target` (default 50) is the busy share the level is picked for and `gpu-dcvs-up` (default 85) the one that asks for the
+// ceiling at once: with a target of 50 % any frame over a third of its time goes to the top whatever the touch level is.
 extern "C" {
 // [0] 1 running, [1] level now, [2] changes, [3] failed votes, [4] busy % over the last 10 s, [5..12] % of those 10 s at the eight
 // highest levels (2..9, 362..1050 MHz on the 3a's bin), [13] touch boosts, [14] wake boosts (sheng's layout, which BootLog.c reads)
@@ -1773,11 +1777,6 @@ bool gpuVote(unsigned level) {
     native_gpu_perf_vote[0] = perf; native_gpu_perf_vote[1] = bw;
     native_gpu_mhz = uint32_t(gpuMHz(perf));
     return true;
-}
-unsigned gpuLevelFor(uint64_t mhz, unsigned ceiling) {
-    unsigned l = 1;
-    while (l < ceiling && gpuMHz(l) < mhz) ++l;
-    return l;
 }
 // asteroids T45: GPU thermal ceiling (`gpu-dcvs-thermal=1`). The governor reads the SM7635's two TSENS v2 controllers (stock DT
 // tsens0@c228000 / tsens1@c229000, SROT at c222000 / c223000; read-only, no interrupt) every 16th window (~256 ms) and lowers its
@@ -1880,18 +1879,26 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned idleLevel = bootArg("gpu-dcvs-idle", 1);
     if (idleLevel < 1) idleLevel = 1;
     if (idleLevel > floor) idleLevel = floor;
+    GpuDcvsTune boot = {};
+    boot.floor = floor; boot.ceiling = ceiling; boot.boostLevel = bootArg("gpu-dcvs-boost-level", 0);
+    boot.up = bootArg("gpu-dcvs-up", 85); boot.target = bootArg("gpu-dcvs-target", 50);
+    if (boot.up < kGpuDcvsMinUp || boot.up > 100) boot.up = 85;
+    if (boot.target < kGpuDcvsMinTarget || boot.target > kGpuDcvsMaxTarget) boot.target = 50;
+    const unsigned boostMs = bootArg("gpu-dcvs-boost-ms", 1000);
+    nanoseconds_to_absolutetime((uint64_t)boostMs * 1000000, &boot.boostAbs);
+    GpuDcvsTune tune = boot;
     const unsigned base = top > 8 ? top - 7 : 1;   // the eight highest levels go to [5..12]
     unsigned cur = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : ceiling;
     native_gpu_dcvs[0] = 1; native_gpu_dcvs[1] = cur; native_gpu_windows[7] = ceiling;
-    uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
-    uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[16] = {};
-    unsigned down = 0, hold = 0;
+    uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time();
+    uint64_t winBusy = 0, winNs = 0, atLevel[16] = {};
+    GpuDcvsState state = {};
+    state.cur = cur; state.idleSince = lastT;
     uint32_t lastSubmits = &native_adreno_submit_ibs ? native_adreno_submit_ibs[0] : 0;
-    uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
-    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 1000) * 1000000, &boostAbs);
-    nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
+    GpuDcvsTimes times = {};
+    nanoseconds_to_absolutetime(80000000ull, &times.idleAbs);
+    nanoseconds_to_absolutetime(50000000ull, &times.wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
-    bool idle = false;
     // T45: thermal ceiling (see native_gpu_thermal above)
     TsensWindows tsens = {};
     volatile int32_t *therm = nullptr;
@@ -1908,6 +1915,23 @@ void gpuDcvsThread(void *, wait_result_t) {
     }
     for (;;) {
         IOSleep(16);
+#if ASTEROIDS_BENCH
+        // Settings held for a test (kern.bench_governor); without one, or when its time is over, those of the boot arguments.
+        if (native_bench && !native_bench->boot_governor.version)
+            native_bench->boot_governor = {BENCH_VERSION, boot.boostLevel, boostMs, boot.floor, boot.ceiling, boot.up, boot.target, 0};
+        bench_governor held;
+        tune = boot;
+        if (bench_governor_held(&held)) {
+            tune.boostLevel = held.boost_level; tune.floor = held.floor; tune.ceiling = held.ceiling; tune.up = held.up; tune.target = held.target;
+            nanoseconds_to_absolutetime((uint64_t)held.boost_ms * 1000000, &tune.boostAbs);
+            gpuDcvsFit(tune, top, gpuMHz, BENCH_MAX_GPU_MHZ);
+        }
+        if (tune.ceiling != ceiling) {
+            ceiling = tune.ceiling; native_gpu_windows[7] = ceiling;
+            lim = gpuDcvsLimit(ceiling, tier, thermMin);
+            if (therm) therm[8] = tier ? int32_t(lim) : 0;
+        }
+#endif
         if (therm && (tick++ & 15) == 0) {
             const int32_t temp = tsensSample(tsens, therm);
             unsigned next = tier;
@@ -1920,8 +1944,7 @@ void gpuDcvsThread(void *, wait_result_t) {
                 tier = next; therm[10] = therm[10] + 1;
                 if (int32_t(tier) > therm[11]) therm[11] = int32_t(tier);
             }
-            lim = ceiling > tier ? ceiling - tier : 1;
-            if (tier && lim < thermMin) lim = thermMin < ceiling ? thermMin : ceiling;
+            lim = gpuDcvsLimit(ceiling, tier, thermMin);
             therm[8] = tier ? int32_t(lim) : 0;
         }
         gpuTimeFences();
@@ -1946,9 +1969,15 @@ void gpuDcvsThread(void *, wait_result_t) {
             native_gpu_windows[b] = native_gpu_windows[b] + 1;
             if (b == 4 && cur == lim) native_gpu_windows[5] = native_gpu_windows[5] + 1;
         }
-        const uint64_t need = busyNs * gpuMHz(cur) * 2 / ns;
-        runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
-        if (runNs / 1000000 > native_gpu_windows[6]) native_gpu_windows[6] = (uint32_t)(runNs / 1000000);
+        const uint32_t reports = &native_hid_input_events ? native_hid_input_events[6] : touches;
+        const GpuDcvsWindow window = {t, ns, busyNs, active, reports != touches};
+        touches = reports;
+        GpuDcvsEvents events = {};
+        state.cur = cur;
+        unsigned want = gpuDcvsStep(tune, state, window, times, gpuMHz, lim, idleLevel < tune.floor ? idleLevel : tune.floor, events);
+        if (state.runNs / 1000000 > native_gpu_windows[6]) native_gpu_windows[6] = (uint32_t)(state.runNs / 1000000);
+        if (events.touchBoost) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+        if (events.wakeBoost) native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
         unsigned want = cur;
         if (busyNs * 100 > ns * 85 || runNs >= 50000000ull) {
             want = lim;
@@ -1985,9 +2014,9 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (want < low) want = low;
         if (want > lim) {if (therm) therm[9] = therm[9] + 1; want = lim;}   // the thermal cap wins over the floor
         if (want != cur) {
-            if (gpuVote(want)) {hold = want > cur; cur = want; native_gpu_dcvs[1] = cur; native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;}
+            if (gpuVote(want)) {state.hold = want > cur; cur = want; native_gpu_dcvs[1] = cur; native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;}
             else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
-            down = 0;
+            state.down = 0;
         }
         if (winNs >= 10000000000ull) {
             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);
