@@ -7,6 +7,7 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/c++/OSIterator.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSKext.h>
@@ -135,6 +136,28 @@ static void publishDigitizer(IORegistryEntry *driver) {
         interface->setProperty("PrimaryUsagePage",(unsigned long long)0x0d,32);interface->setProperty("PrimaryUsage",(unsigned long long)4,32);
     }
 }
+// The side button without a delay. This device calls itself a keyboard, and iOS holds back a keyboard's power key (consumer usage 0x30) for
+// 150 ms; let go within that time, the press is dropped (IOHIDKeyboardFilter::processLockKeyDelay in backboardd). The iPhone's own button
+// driver is no keyboard (usage 0x0B/1), so its side button has no delay. LockKeyDelay is Apple's setting for it; the filter reads it from the
+// service when backboardd opens it. Boot argument buttons-lock-delay-ms: the delay, default 0; 150 leaves everything to iOS.
+static unsigned lockKeyDelay;
+static void publishLockKeyDelay(IORegistryEntry *driver) {
+    static IORegistryEntry *publishedFor;
+    // Not before the service is registered: until then its driver still merges its own values into the same dictionary.
+    IOService *service=OSDynamicCast(IOService,driver);
+    if(lockKeyDelay==150 || publishedFor==driver || !service || !(service->getState()&kIOServiceRegisteredState))return;
+    publishedFor=driver;
+    OSObject *held=driver->copyProperty("HIDEventServiceProperties");
+    OSDictionary *old=OSDynamicCast(OSDictionary,held);
+    if(!old || !old->getObject("LockKeyDelay")) {      // a value iOS has set itself stays
+        OSDictionary *next=old?OSDictionary::withDictionary(old,old->getCount()+1):OSDictionary::withCapacity(1);
+        OSNumber *delay=OSNumber::withNumber(lockKeyDelay,32);
+        const bool done=next && delay && next->setObject("LockKeyDelay",delay) && driver->setProperty("HIDEventServiceProperties",next);
+        IOLog("[hid] side button: delay %u ms %s\n",lockKeyDelay,done?"published":"NOT published");
+        OSSafeReleaseNULL(delay);OSSafeReleaseNULL(next);
+    }
+    OSSafeReleaseNULL(held);
+}
 // backboardd caches the pair when it first sees the service, about 110 ms after the DriverKit driver writes (1,6) and registers it. When
 // backboardd is already matching at that moment, the once-per-second check is too late and every touch is dropped for the whole boot. This
 // thread closes that window: it checks every 2 ms until the service has been registered for 10 s, at most 180 s.
@@ -147,6 +170,7 @@ static void digitizerPairGuard(void *context,wait_result_t) {
                 publishDigitizer(driver);
                 IOLog("[hid] digitizer usage pair published at +%u ms\n",ms);
             }
+            publishLockKeyDelay(driver);
             IOService *service=OSDynamicCast(IOService,driver);
             if(stopAt==180000 && service && (service->getState()&kIOServiceRegisteredState) && ms+10000<stopAt)stopAt=ms+10000;
         }
@@ -166,6 +190,7 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
             publishedFor=driver;
             publishDigitizer(driver);
         }
+        publishLockKeyDelay(driver);      // a driver that came after the guard had ended
         // The Digitizer/DebugState dumps (appendProperty) are not read on hardware runs without a photograph and walk
         // driver-internal state from a foreign thread; only the cheap Built-In readback stays.
         appendProperty(driver,"Built-In","BI",props);
@@ -184,6 +209,7 @@ void native_hid_input_probe(void) {
     if(enabled!=1)return;
     if(native_hid_stage)return;
     native_hid_stage=1;
+    PE_parse_boot_argn("buttons-lock-delay-ms",&lockKeyDelay,sizeof(lockKeyDelay));
     native_hid_load_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     if(!native_hid_load_status)
         native_hid_matching_load_status=OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",
