@@ -7,6 +7,7 @@ build-boot-runtime.py merges its job into the OS launchd cache and adds its trus
 WPSS image and board data are read from the firmware partition in place), so nothing else is staged, except for unattended testing:
 UNIXNU_WIFI_JOIN names a local file (the network name on the first line, its key on the second) that goes to wifi-test/join.txt, which
 the board joins with wifi-aj=1. Never set for a release: the file holds a network key.
+UNIXNU_VIDEO_TEST_CLIP (stage-video-firmware.py) adds package/VtPlay.m, which decodes those clips through VideoToolbox. Test images only.
 UNIXNU_LIVE_ACCESS names an ssh-ed25519 public key and adds the live access (build-live-access.py): a root shell over Wi-Fi for the
 holder of the private key. Off when unset, and never set for a release.
 
@@ -76,6 +77,36 @@ subprocess.run(["codesign", "--verify", "--strict", reset], check=True)
 (out / "daemons/org.unixnu.icon-cache.reset.plist").write_bytes(plistlib.dumps({
     "Label": "org.unixnu.icon-cache.reset", "ProgramArguments": ["/usr/libexec/unixnu-icon-cache-reset", ICON_CACHE_GENERATION],
     "RunAtLoad": True, "LaunchOnlyOnce": True, "UserName": "root"}))
+if os.environ.get("UNIXNU_VIDEO_TEST_CLIP"):
+    # The clips themselves come with the VPU firmware (scripts/stage-video-firmware.py).
+    player = out / "bin/unixnu-vt-play"
+    subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-O2", "-Wall", "-Werror", "-fobjc-arc",
+                    "-framework", "Foundation", "-framework", "IOKit", "-framework", "VideoToolbox", "-framework", "CoreMedia", "-framework", "CoreVideo",
+                    "-lz", "-o", player, root / "package/VtPlay.m"], check=True)
+    # The system policy otherwise refuses it IOSurfaces, and every decoded picture arrives as kVTVideoDecoderMalfunctionErr.
+    surfaces = out / "video-test-entitlements.plist"
+    surfaces.write_bytes(plistlib.dumps({"com.apple.private.security.no-container": True,
+                                         "com.apple.security.iokit-user-client-class": ["IOSurfaceRootUserClient"]}))
+    subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", SIGN_PAGE_SIZE, "--identifier", "org.unixnu.video-test",
+                    "--entitlements", surfaces, player], check=True)
+    (out / "daemons/org.unixnu.video-test.plist").write_bytes(plistlib.dumps({
+        "Label": "org.unixnu.video-test", "ProgramArguments": ["/usr/libexec/unixnu-vt-play"], "RunAtLoad": True, "LaunchOnlyOnce": True,
+        "UserName": "root", "ProcessType": "Interactive"}))
+    print("TEST IMAGE: decodes the video test clips through VideoToolbox (package/VtPlay.m); do not release this build")
+if os.environ.get("UNIXNU_COLOR_TEST"):
+    probe = out / "bin/unixnu-color-test"
+    subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-O2", "-Wall", "-Werror", "-fobjc-arc",
+                    "-Wno-four-char-constants", *(x for name in ("Foundation", "IOKit", "Metal", "QuartzCore", "CoreVideo", "CoreMedia", "CoreGraphics",
+                    "ImageIO", "VideoToolbox", "AudioToolbox", "AVFAudio", "IOSurface") for x in ("-framework", name)), "-o", probe, root / "package/ColorTest.m"], check=True)
+    access = out / "color-test-entitlements.plist"
+    access.write_bytes(plistlib.dumps({"com.apple.private.security.no-container": True, "com.apple.security.iokit-user-client-class": [
+        "IOSurfaceRootUserClient", "AGXDeviceUserClient", "AGXDeviceUserClient1"]}))
+    subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", SIGN_PAGE_SIZE, "--identifier", "org.unixnu.color-test",
+                    "--entitlements", access, probe], check=True)
+    (out / "daemons/org.unixnu.color-test.plist").write_bytes(plistlib.dumps({
+        "Label": "org.unixnu.color-test", "ProgramArguments": ["/usr/libexec/unixnu-color-test"], "RunAtLoad": True, "LaunchOnlyOnce": True,
+        "UserName": "root", "ProcessType": "Interactive"}))
+    print("TEST IMAGE: draws known colors in every pixel format (package/ColorTest.m); do not release this build")
 live = os.environ.get("UNIXNU_LIVE_ACCESS")
 live_report = None
 if live:

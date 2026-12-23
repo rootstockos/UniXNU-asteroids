@@ -38,6 +38,7 @@ extern "C" {
 #include "GeniSpi.h"
 #include "QcomRpmh.h"
 #include "SmmuBypass.h"
+#include "AppsSmmuLock.h"
 }
 
 namespace {
@@ -548,6 +549,8 @@ bool openBus(Session &x) {
     cacheRange(virt, 2 * kDmaBytes, 1);
     mark(x, 32);
     struct smmu_io io = {reinterpret_cast<void *>(x.smmu.va), smmuRd, smmuWr};
+    {
+    AppsSmmuLock guard;   // from the choice of the slot to its use: the other streams' drivers choose theirs too
     struct smmu_plan plan = smmu_plan_bypass(&io, kStreamSe, x.dmaPhys, 2 * kDmaBytes);
     x.smmuSlot = static_cast<int>(plan.slot); x.smmuBank = static_cast<int>(plan.bank);
     x.smmuReuse = plan.reuse; x.smmuReady = plan.bank_ready;
@@ -558,6 +561,7 @@ bool openBus(Session &x) {
     x.smmuError = smmu_configure_bypass(&io, &plan, kStreamSe);
     if (x.smmuError) {fail(s, 33, -101); return false;}
     IOLog("ASTEROIDS TOUCH: smmu routed 0x563 smr %d -> bank %d\n", x.smmuSlot, x.smmuBank);
+    }
     x.spi.use_dma = 1;
     x.spi.dma.ctx = nullptr;
     x.spi.dma.clean = dmaClean;

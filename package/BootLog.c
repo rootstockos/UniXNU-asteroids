@@ -191,6 +191,13 @@ extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile int32_t native_wpss_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_video_stats[24] __attribute__((weak_import));
+extern char native_video_text[128] __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import)), vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_refused, vt_host_sessions,
+    vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_errors, vt_host_error_stage, vt_host_unknown, vt_host_last_unknown,
+    vt_host_trace_count, iris_media_stats[14];
+extern volatile int32_t vt_host_error_value;
+extern char vt_host_trace[8][112];
 extern char native_wpss_text[96] __attribute__((weak_import));
 extern char native_wpss_services[160] __attribute__((weak_import));
 extern char native_wpss_files[256] __attribute__((weak_import));
@@ -1745,6 +1752,31 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // asteroids: the WiFi processor (WpssProbe.cpp, wifi=1 survey, 2 start): stage and error, doorbells, the WPSS's slave-kernel bits, SMEM
   // items, image KiB, ms to ready, GLINK messages in/out, IPCRTR state, last SCM x0, QRTR packets in, the WPSS's node, services, the WLFW
   // instance, WLAN SMP2P bits; then its note and the services it announced (service:instance, hex).
+  // asteroids: the VPU (VideoProbe.cpp, video=N): its first 18 numbers and its text; the steps are in the messages.
+  if (&native_video_stats && native_video_stats[0]) {
+    char row[320];
+    int n = scnprintf(row, sizeof row, "[video]");
+    for (unsigned i = 0; i < 18; ++i) n += scnprintf(row + n, sizeof row - n, " %d", native_video_stats[i]);
+    scnprintf(row + n, sizeof row - n, " %.127s", native_video_text);
+    at = put(out, at, cap, row, sizeof row);
+    // VideoToolbox over it (video=5): the transport's stage (2 published), opens, messages, refused | sessions, frames in, out, dropped,
+    // errors, the last error's stage/value, unknown messages and the last one's type; the decoder device's counts; the host's last lines.
+    if (&vt_paravirt_stage && vt_paravirt_stage) {
+      scnprintf(row, sizeof row, "[video vt] %u %u %u %u | %u %u %u %u %u %u/%d %u %x", vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages,
+                vt_paravirt_refused, vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_errors,
+                vt_host_error_stage, vt_host_error_value, vt_host_unknown, vt_host_last_unknown);
+      at = put(out, at, cap, row, sizeof row);
+      n = scnprintf(row, sizeof row, "[video media]");
+      for (unsigned i = 0; i < 14; ++i) n += scnprintf(row + n, sizeof row - n, " %x", iris_media_stats[i]);
+      at = put(out, at, cap, row, sizeof row);
+      const uint32_t lines = vt_host_trace_count;
+      for (uint32_t i = lines > 8 ? lines - 8 : 0; i < lines; ++i) {
+        scnprintf(row, sizeof row, "[video vt log] %u %.110s", i, vt_host_trace[i % 8]);
+        for (char *c = row; *c; ++c) if (*c == '\n') *c = ' ';
+        at = put(out, at, cap, row, sizeof row);
+      }
+    }
+  }
   if (&native_wpss_stats && native_wpss_stats[0]) {
     char row[200];
     snprintf(row, sizeof row, "[wpss] st=%d err=%d irq=%d slave=%x items=%x fw=%dK rdy=%dms rx=%d tx=%d ch=%x scm=%d qrtr=%d node=%d svcs=%d wlfw=%x wlan=%x",
