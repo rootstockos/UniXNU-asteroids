@@ -557,6 +557,10 @@ NATIVE_METAL_PREFER_SYSMEM_1X = "1"
 # -20 to -45% in every gesture. A job's own variables win over launchctl setenv, so this is only the default: NATIVE_METAL_SCANOUT_TWIN=0 or 1
 # in the environment decides over it.
 NATIVE_METAL_SCANOUT_TWIN_DEFAULT = "1"
+# Fills and pictures that a later opaque draw of the same pass covers completely are not drawn (NativeMetal): 1 is fills only, 3 both.
+# app.close, first GPU job: 20.1 -> 15.6 ms with 3. The default only, as above: NATIVE_METAL_DROP_HIDDEN=0, 1 or 3 in the environment
+# decides over it. A driver that does not know the name ignores it.
+NATIVE_METAL_DROP_HIDDEN_DEFAULT = "3"
 
 [os_overrides."ios-27.0.1-24A446".payload.adt]
 chip_id = "8140"
