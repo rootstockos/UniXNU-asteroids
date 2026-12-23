@@ -32,6 +32,7 @@
 #include <string.h>
 #if ASTEROIDS_BENCH
 #include "BenchProbe.h"
+#include "TouchLog.h"
 #endif
 extern "C" {
 #include "GeniSpi.h"
@@ -790,12 +791,18 @@ void reportLoop(Session &x, bool publishing) {
                 // All 0xFF: idle, or the firmware just (re)started.
                 ++x.idle;
                 if (frame[0] == 0xff) ++x.initFrames;
+#if ASTEROIDS_BENCH
+                touch_log_note(TOUCH_LOG_RESTARTED | (latched ? TOUCH_LOG_LATCHED : 0) | (rc ? TOUCH_LOG_CHECKSUM : 0), frame);
+#endif
                 if (publishing && lastPublished) {publish(x, nullptr, 0); lastPublished = 0;}
             } else {
                 Contact c[kSlots];
                 unsigned type = 0;
                 const int fingers = accept(decode(frame, type, c), !rc, senseless);
                 const unsigned n = fingers > 0 ? fingers : 0;
+#if ASTEROIDS_BENCH
+                touch_log_note((latched ? TOUCH_LOG_LATCHED : 0) | (rc ? TOUCH_LOG_CHECKSUM : 0) | (fingers < 0 ? TOUCH_LOG_LEFT_OUT : 0), frame);
+#endif
                 x.lastType = type; x.lastCount = n;
                 memcpy(x.last, frame, sizeof x.last);
                 if (n) {++x.active; x.lastX = c[0].x / kPart; x.lastY = c[0].y / kPart;}

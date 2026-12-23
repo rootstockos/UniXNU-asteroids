@@ -19,6 +19,9 @@
 //   brightness [LEVEL]      the brightness iOS holds, what it may control, and the last level it asked the panel for; LEVEL 0.02..1 sets it as
 //                           the slider does, `raw` 10..4095 goes to the panel's service past iOS
 //   may-write PID FILE      whether the process's sandbox lets it create FILE (exit status 0 yes, 1 no)
+//   touch-log [on SECONDS | off]   the touch panel's last 2048 frames as they came (TouchLog.h): time, whether the panel had said that there is a new
+//                           one, and every finger's number, event and position. Off until asked for, ends after SECONDS (at most 600), `off`
+//                           empties it. Positions on the keyboard are what was typed: only with somebody who knows that it is on
 //   sysctl NAME [VALUE]     a kernel value, text or number (iOS has no sysctl program); VALUE sets one of kSettable
 //   busy                    whether IOKit still counts itself busy, and with which services; reads only
 //   wired                   who holds the kernel's wired memory, largest first; reads only. iOS answers this twice in 24 h, then refuses
@@ -48,6 +51,7 @@
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include "../BootResetLab.h"
+#include "../TouchLog.h"
 
 // libproc.h is not in the iOS SDK.
 int proc_listallpids(void *buffer, int size);
@@ -793,6 +797,48 @@ static int wired(void) {
     return 0;
 }
 
+static int touch_log(const char *word, const char *time) {
+    if (word) {
+        char *end = NULL;
+        const long asked = time ? strtol(time, &end, 10) : 0;
+        const bool on = !strcmp(word, "on");
+        if (on ? !time || end == time || *end || asked < 1 || asked > (long)TOUCH_LOG_MAX_S : time || strcmp(word, "off")) {
+            fprintf(stderr, "touch-log [on 1..%u | off]\n", TOUCH_LOG_MAX_S);
+            return 64;
+        }
+        uint32_t seconds = (uint32_t)asked;
+        if (sysctlbyname("kern.touch_log", NULL, NULL, &seconds, sizeof seconds)) { perror("kern.touch_log"); return 1; }
+        if (on) fprintf(stderr, "touch log: on for %u s. It shows what is typed on the keyboard; `touch-log off` ends and empties it\n", seconds);
+        else fprintf(stderr, "touch log: off and empty\n");
+        return 0;
+    }
+    static struct touch_log log;
+    size_t size = sizeof log;
+    if (sysctlbyname("kern.touch_log", &log, &size, NULL, 0)) {
+        if (errno == ENXIO) fprintf(stderr, "touch log: off, nothing recorded\n"); else perror("kern.touch_log");
+        return 1;
+    }
+    if (size != sizeof log || log.version != TOUCH_LOG_VERSION || log.size != sizeof log) { fprintf(stderr, "touch log: another version\n"); return 1; }
+    static const char *const events[] = {"down", "up", "at", "?"};
+    // Newer frames may have gone over the oldest ones while this was copied.
+    const uint32_t first = log.count > TOUCH_LOG_FRAMES ? log.count - TOUCH_LOG_FRAMES + 8 : 0;
+    uint64_t before = 0;
+    for (uint32_t n = first; n < log.count; ++n) {
+        const struct touch_log_frame *f = &log.frame[n % TOUCH_LOG_FRAMES];
+        printf("%.4f %+8.1f ms %s", f->ns / 1e9, before ? (f->ns - before) / 1e6 : 0, f->flags & TOUCH_LOG_LATCHED ? "new" : "-  ");
+        before = f->ns;
+        if (f->flags & TOUCH_LOG_RESTARTED) printf("  panel restarted");
+        else printf("  type %u n %u", f->type, f->count);
+        for (unsigned i = 0; i < f->fingers && i < TOUCH_LOG_FINGERS; ++i)
+            printf("  | %u %s %.4f %.4f", f->finger[i].id, events[f->finger[i].event & 3], f->finger[i].x / 16.0, f->finger[i].y / 16.0);
+        printf("%s%s\n", f->flags & TOUCH_LOG_CHECKSUM ? "  CHECKSUM" : "", f->flags & TOUCH_LOG_LEFT_OUT ? "  LEFT OUT" : "");
+    }
+    fprintf(stderr, "touch log: %u frames, %s", log.count, log.until_ns > log.now_ns ? "on" : "ended");
+    if (log.until_ns > log.now_ns) fprintf(stderr, " for %.0f s more", (log.until_ns - log.now_ns) / 1e9);
+    fprintf(stderr, "\n");
+    return 0;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     const char *verb = argc > 1 ? argv[1] : "";
     signal(SIGPIPE, SIG_DFL);
@@ -819,6 +865,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!strcmp(verb, "may-write") && argc == 4) return may_write(atoi(argv[2]), argv[3]);
     if (!strcmp(verb, "sysctl") && argc == 4) { int failed = set_kernel_value(argv[2], argv[3]); return failed ? failed : kernel_value(argv[2]); }
     if (!strcmp(verb, "sysctl") && argc == 3) return kernel_value(argv[2]);
+    if (!strcmp(verb, "touch-log") && argc <= 4) return touch_log(argc > 2 ? argv[2] : NULL, argc > 3 ? argv[3] : NULL);
     if (!strcmp(verb, "busy") && argc == 2) return busy();
     if (!strcmp(verb, "wired") && argc == 2) return wired();
     if (!strcmp(verb, "reboot-bootloader") && argc == 2) return reboot_bootloader();
@@ -829,6 +876,6 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!strcmp(verb, "panic-test") && argc <= 3) return panic_test(argc == 3 ? argv[2] : NULL);
     if (!strcmp(verb, "activation") && argc == 2) return activation();
     if (!strcmp(verb, "lab-driver") && (argc == 2 || (argc == 3 && !strcmp(argv[2], "approve")))) return lab_driver(argc == 3);
-    fprintf(stderr, "usage: unixnu-live dmesg [-f] | top [SECONDS] [ROWS] | shot FILE.png | oslog [PROCESS] | stop NAME | pid NAME | stacks PROCESS SECONDS [MS [main]] | profile PROCESS SECONDS [US] [calls] [kernel] | cpu [PROCESS] | maps PROCESS [TEXT] | brightness [LEVEL | raw 10..4095 | panel-restart] | may-write PID FILE | sysctl NAME [VALUE] | busy | wired | reboot-bootloader | boot-cell | panic-restart on|off | start-guard [off] | panic-test now | activation | lab-driver [approve]\n");
+    fprintf(stderr, "usage: unixnu-live dmesg [-f] | top [SECONDS] [ROWS] | shot FILE.png | oslog [PROCESS] | stop NAME | pid NAME | stacks PROCESS SECONDS [MS [main]] | profile PROCESS SECONDS [US] [calls] [kernel] | cpu [PROCESS] | maps PROCESS [TEXT] | brightness [LEVEL | raw 10..4095 | panel-restart] | may-write PID FILE | touch-log [on SECONDS | off] | sysctl NAME [VALUE] | busy | wired | reboot-bootloader | boot-cell | panic-restart on|off | start-guard [off] | panic-test now | activation | lab-driver [approve]\n");
     return 64;
 }}

@@ -12,6 +12,7 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include "BenchProbe.h"
+#include "TouchLog.h"
 #include "BootResetLab.h"
 
 struct bench_kernel *native_bench;
@@ -609,6 +610,75 @@ static int gpu_faults_sysctl SYSCTL_HANDLER_ARGS {
 	return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
 
+/* kern.touch_log (TouchLog.h). The memory comes with the first order and stays; nothing is written to it while the time is over. */
+static struct touch_log *touch_log;
+static uint32_t touch_log_busy, touch_log_order;
+
+void touch_log_note(uint8_t flags, const uint8_t *frame) {
+	struct touch_log *log = __atomic_load_n(&touch_log, __ATOMIC_ACQUIRE);
+	if (!log || !log->until_ns) {
+		return;
+	}
+	struct touch_log_frame f = {.ns = bench_now_ns(), .flags = flags};
+	touch_log_parse(&f, frame);
+	touch_log_add(log, &touch_log_busy, &f);
+}
+
+static int touch_log_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (req->newptr) {
+		uint32_t seconds = 0, idle = 0;
+		if (req->newlen != sizeof seconds) {
+			return EINVAL;
+		}
+		const int error = SYSCTL_IN(req, &seconds, sizeof seconds);
+		if (error || seconds > TOUCH_LOG_MAX_S) {
+			return error ? error : EINVAL;
+		}
+		if (!__atomic_compare_exchange_n(&touch_log_order, &idle, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			return EBUSY;
+		}
+		struct touch_log *log = touch_log;
+		if (log) {
+			__atomic_store_n(&log->until_ns, 0, __ATOMIC_SEQ_CST);
+			while (__atomic_load_n(&touch_log_busy, __ATOMIC_SEQ_CST)) {
+				delay(100);
+			}
+			bzero(log, sizeof *log);
+		} else if (seconds && (log = kalloc_data(sizeof *log, Z_WAITOK | Z_ZERO))) {
+			__atomic_store_n(&touch_log, log, __ATOMIC_RELEASE);
+		}
+		if (log && seconds) {
+			__atomic_store_n(&log->until_ns, bench_now_ns() + (uint64_t)seconds * 1000000000, __ATOMIC_SEQ_CST);
+		}
+		__atomic_store_n(&touch_log_order, 0, __ATOMIC_RELEASE);
+		return log || !seconds ? 0 : ENOMEM;
+	}
+	if (!touch_log) {
+		return ENXIO;                        // never turned on
+	}
+	if (!req->oldptr) {
+		return SYSCTL_OUT(req, NULL, sizeof(struct touch_log));
+	}
+	struct touch_log *copy = kalloc_data(sizeof *copy, Z_WAITOK | Z_ZERO);
+	if (!copy) {
+		return ENOMEM;
+	}
+	const uint32_t count = __atomic_load_n(&touch_log->count, __ATOMIC_ACQUIRE);
+	*copy = *touch_log;                          // the oldest frame may be half overwritten by now; the program leaves it out
+	copy->count = count;
+	copy->version = TOUCH_LOG_VERSION;
+	copy->size = sizeof *copy;
+	copy->now_ns = bench_now_ns();
+	const int error = SYSCTL_OUT(req, copy, sizeof *copy);
+	bzero(copy, sizeof *copy);
+	kfree_data(copy, sizeof *copy);
+	return error;
+}
+
 static void add(const char *name, int access, int (*handler) SYSCTL_HANDLER_ARGS) {
 	struct sysctl_oid *oid = kalloc_type(struct sysctl_oid, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	oid->oid_parent = &sysctl__kern_children;
@@ -636,6 +706,7 @@ void bench_start(void) {
 	add("bench_governor", CTLFLAG_LOCKED | CTLFLAG_WR, bench_governor_sysctl);
 	add("bench_stats", CTLFLAG_LOCKED | CTLFLAG_RD, bench_stats_sysctl);
 	add("bench_counters", CTLFLAG_LOCKED | CTLFLAG_RW, bench_counters_sysctl);
+	add("touch_log", CTLFLAG_RW, touch_log_sysctl);
 	add("boot_reset", CTLFLAG_RW, boot_reset_sysctl);
 	add("start_guard", CTLFLAG_RW, start_guard_sysctl);
 	add("ubwc_scanout", CTLFLAG_RW, ubwc_scanout_sysctl);

@@ -6,6 +6,7 @@ sed -n '/^static int new_text(/,/^}/p' ../LiveTool.m > "$out/new_text.inc"
 ${CC:-cc} -Wall -Wextra -I"$out" -o "$out/new_text" new_text_host.c && "$out/new_text"
 ${CC:-cc} -Wall -Wextra -fsanitize=undefined,address -o "$out/bench_host" bench_host.c && "$out/bench_host"
 ${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -fsanitize=undefined,address -o "$out/counters_host" thread_counters_host.c && "$out/counters_host"
+${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -fsanitize=undefined,address -o "$out/touch_log" touch_log_host.c && "$out/touch_log"
 if command -v qemu-system-aarch64 > /dev/null && command -v ld.lld > /dev/null; then thread_counters_el1/run.sh; else echo "thread counters at EL1: not run here (needs qemu-system-aarch64, ld.lld)"; fi
 ${CXX:-c++} -std=c++17 -O1 -Wall -Wextra -fsanitize=undefined,address -o "$out/dcvs_host" dcvs_host.cpp && "$out/dcvs_host"
 sed 's/volatile uint32_t \*/Reg */g' ../../BootResetCore.h > "$out/BootResetCoreModel.h"
@@ -29,6 +30,15 @@ if [ "$(uname)" = Darwin ]; then   # the phone program against a pretended kerne
     if GUARD=3 "$out/live" start-guard off 2> "$out/said"; then exit 1; fi; grep -q '^too late' "$out/said"
     if "$out/live" start-guard 2>/dev/null || GUARD=1 "$out/live" start-guard on 2>/dev/null; then exit 1; fi
     echo "start guard, live tool: ok"
+    [ "$("$out/live" touch-log on 30 2>&1 | head -n 1)" = "stand-in: touch log 30 s" ]
+    "$out/live" touch-log off 2>&1 | grep -q '^stand-in: touch log 0 s$'
+    for wrong in "on" "on 0" "on 601" "on 5x" "off 3" "5" "on -1"; do said=0; "$out/live" touch-log $wrong 2> "$out/said" || said=$?; if [ $said != 64 ] || grep -q stand-in "$out/said"; then echo "touch-log $wrong: $said"; exit 1; fi; done
+    if "$out/live" touch-log > "$out/told" 2>/dev/null || [ -s "$out/told" ]; then exit 1; fi
+    [ "$(TOUCH_FRAMES=3 "$out/live" touch-log 2>/dev/null)" = "5.0000     +0.0 ms new  type 2 n 2  | 0 at 500.0625 1000.9375  | 1 up 500.5000 1400.0000
+5.0120    +12.0 ms -    type 2 n 2  | 0 at 500.0625 1000.9375  | 1 up 500.5000 1400.0000
+5.0240    +12.0 ms new  type 2 n 1  | 0 at 500.0625 1000.9375" ]
+    TOUCH_FRAMES=5000 "$out/live" touch-log 2>/dev/null | wc -l | grep -q ' *2040$'
+    echo "touch log, live tool: ok"
     "$out/live" boot-cell 2>/dev/null | grep -q '^restart cell: 0x04 (bootloader), writable$'
     [ "$("$out/live" reboot-bootloader 2>&1 >/dev/null)" = "stand-in: order 1
 stand-in: sync

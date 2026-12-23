@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "BootResetLab.h"
+#include "TouchLog.h"
 static int standin_sysctl(const char *name, void *old, size_t *size, void *new, size_t length) {
     if (!strcmp(name, "kern.start_guard")) {                            // GUARD is its state; a kernel before it does not know the name
         if (!getenv("GUARD")) { errno = ENOENT; return -1; }
@@ -18,6 +19,21 @@ static int standin_sysctl(const char *name, void *old, size_t *size, void *new, 
         if (new && state >= START_GUARD_FIRED) { errno = EBUSY; return -1; }
         if (new && state) state = START_GUARD_ENDED;
         memcpy(old, &state, sizeof state); *size = sizeof state;
+        return 0;
+    }
+    if (!strcmp(name, "kern.touch_log")) {                              // TOUCH_FRAMES: so many were recorded, two fingers and then one
+        if (new) { fprintf(stderr, "stand-in: touch log %u s\n", *(uint32_t *)new); return 0; }
+        if (!getenv("TOUCH_FRAMES")) { errno = ENXIO; return -1; }
+        struct touch_log *log = old;
+        uint32_t busy = 0;
+        memset(log, 0, sizeof *log);
+        *log = (struct touch_log){.version = TOUCH_LOG_VERSION, .size = sizeof *log, .now_ns = 1, .until_ns = 1ull << 62};
+        for (int i = 0, n = atoi(getenv("TOUCH_FRAMES")); i < n; ++i) {
+            struct touch_log_frame f = {.ns = 5000000000ull + i * 12000000ull, .flags = i % 2 ? 0 : TOUCH_LOG_LATCHED};
+            const uint8_t two[84] = {0, 0x22, 0, 0xff, 0x81, 0xf4, 0x03, 0xe8, 0x1f, 0, 0, 0, 0x41, 0xf4, 0x15, 0x78, 0x80}, one[84] = {0, 0x21, 0, 0xff, 0x81, 0xf4, 0x03, 0xe8, 0x1f};
+            touch_log_parse(&f, i + 1 < n ? two : one);
+            touch_log_add(log, &busy, &f);
+        }
         return 0;
     }
     if (strcmp(name, "kern.boot_reset")) return sysctlbyname(name, old, size, new, length);
