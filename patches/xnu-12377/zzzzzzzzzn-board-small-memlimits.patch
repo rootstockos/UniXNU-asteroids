@@ -1,0 +1,39 @@
+asteroids: per-process memory limits of up to 32 MB are doubled when they are set (launchd's JetsamProperties, posix_spawn and
+memorystatus_control all come through this one function). In 12 recordings the services ended for
+passing their own limit were at 14 to 21 of 14 MB, 18 and 21 of 15 MB, and 30 of 30 MB.
+Zero and negative limits (none) and the system-wide pressure levels stay. Off with kern.memlimit_small_factor=1 or memlimit-small=1.
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -3274,6 +3274,21 @@
+ }
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++/*
++ * asteroids: small per-process limits are doubled. iOS sets them for services measured on Apple's phones; here the same services carry
++ * the GPU driver's and the add-ons' libraries as well and are ended for a few MB. Only limits up to 32 MB, so with 2 none ends above 64 MB; the
++ * system-wide pressure levels stay as they are. kern.memlimit_small_factor or the boot argument memlimit-small: 1 (off) to 4, for
++ * processes that get their limit from then on.
++ */
++static TUNABLE_WRITEABLE(int, memstat_small_factor, "memlimit-small", 2);
++static int32_t
++memstat_small_limit(int32_t mb)
++{
++	const int factor = memstat_small_factor;
++	return mb > 0 && mb <= 32 && factor > 1 && factor <= 4 ? mb * factor : mb;
++}
++SYSCTL_INT(_kern, OID_AUTO, memlimit_small_factor, CTLFLAG_RW | CTLFLAG_LOCKED, &memstat_small_factor, 0, "");
++
+ static int
+ memstat_set_memlimits_locked(proc_t p, int32_t active_limit,
+     int32_t inactive_limit, memlimit_options_t options)
+@@ -3321,6 +3336,9 @@
+ 	if (default_inactive_limit && inactive_limit == default_inactive_limit) {
+ 		options |= MEMLIMIT_INACTIVE_FATAL;
+ 	}
++
++	active_limit = memstat_small_limit(active_limit);
++	inactive_limit = memstat_small_limit(inactive_limit);
+ 
+ 	memorystatus_log_debug(
+ 		"memorystatus: setting memlimit for %s [%d], "
