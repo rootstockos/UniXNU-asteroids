@@ -44,6 +44,7 @@ extern "C" {volatile int32_t native_battery_raw[10];}
 // level, [11] charge current mA, [12] adapter watts, [13] bits: 0 cell 1 authenticated, 1 cell 2, 2 PD adapter authenticated, 3 input
 // suspended (each with bit +8 set when read), [14] limit sets | tries << 8 | port type << 16, [15] last limit result
 extern "C" {volatile int32_t native_charger_stats[16];}
+extern "C" {volatile uint64_t native_battery_refreshed;}   // mach time at the end of the last refresh cycle (kern.wakeups)
 
 namespace {
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 64;
@@ -190,6 +191,7 @@ class ShengBattery : public IOPMPowerSource {
         native_battery_stats[14] = (native_battery_stats[14] & 0xffff) | (int32_t)(bm.ignored << 16);
     }
     void handle(int result) {
+        if (result == BmCycleDone) native_battery_refreshed = mach_absolute_time();
         if (result == BmCycleDone || (result == BmAnswer && plugChanged())) publish();
         pump();
         counters();

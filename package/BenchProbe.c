@@ -14,6 +14,7 @@
 #include "BenchProbe.h"
 #include "TouchLog.h"
 #include "AudioPlays.h"
+#include "WakeUps.h"
 #include "BootResetLab.h"
 
 struct bench_kernel *native_bench;
@@ -642,6 +643,61 @@ static int audio_plays_sysctl SYSCTL_HANDLER_ARGS {
 	return req->newptr ? EPERM : SYSCTL_OUT(req, text, (size_t)n + 1);
 }
 
+/* What interrupts the CPUs, their idle time and the battery (WakeUps.h). Read only. The battery values are the last ones the DSP answered:
+ * reading them here asks for nothing. */
+extern uint64_t armcpu_spi_count(uint32_t intid) __attribute__((weak_import));
+extern volatile uint32_t armcpu_core_timer[8] __attribute__((weak_import)), armcpu_core_sgi[8] __attribute__((weak_import));
+extern uint64_t sheng_cpu_idle_mach(int cpu) __attribute__((weak_import));
+extern volatile int32_t native_battery_stats[16] __attribute__((weak_import)), native_charger_stats[16] __attribute__((weak_import));
+extern volatile uint64_t native_battery_refreshed __attribute__((weak_import));
+static uint64_t wakeups_us(uint64_t mach) {
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach, &ns);
+	return ns / 1000;
+}
+static int wakeups_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (req->newptr) {
+		return EINVAL;
+	}
+	if (!&armcpu_spi_count || !&armcpu_core_timer || !&armcpu_core_sgi || !&sheng_cpu_idle_mach) {
+		return ENOTSUP;
+	}
+	char *text = kalloc_data(WAKE_UPS_TEXT, Z_WAITOK | Z_ZERO);
+	if (!text) {
+		return ENOMEM;
+	}
+	struct wake_ups w = {.battery = {-1, -1, 0, 0}, .usb = {-1, -1, -1}};
+	if (&native_battery_stats) {
+		for (int i = 0; i < 3; i++) {
+			w.battery[i] = native_battery_stats[1 + i];
+		}
+		w.battery[3] = native_battery_stats[5] & 15;
+		w.refreshes = native_battery_stats[6];
+	}
+	if (&native_charger_stats) {
+		w.usb[0] = native_charger_stats[6];
+		w.usb[1] = native_charger_stats[7];
+		w.usb[2] = native_charger_stats[4];
+	}
+	if (&native_battery_refreshed) {
+		w.gauge_us = wakeups_us(native_battery_refreshed);
+	}
+	w.now_us = wakeups_us(mach_absolute_time());
+	for (int c = 0; c < 8; c++) {
+		w.idle_us[c] = wakeups_us(sheng_cpu_idle_mach(c));
+		w.timer[c] = armcpu_core_timer[c];
+		w.ipi[c] = armcpu_core_sgi[c];
+	}
+	const int n = wake_ups_text(&w, armcpu_spi_count, text, WAKE_UPS_TEXT);
+	const int error = SYSCTL_OUT(req, text, (size_t)n + 1);
+	kfree_data(text, WAKE_UPS_TEXT);
+	return error;
+}
+
 /* The GPU's SMMU faults (Adreno740 NativeAdrenoFaultLog.h), as text that starts with their count. At the end, whether the rings and fences are
  * closed to GPU programs, and the mark: the last word of the power-up page, 0 unless a program could write there (nm-gpubench private_pages). */
 extern volatile uint32_t native_adreno_faults[12], native_adreno_private_pages;
@@ -769,6 +825,7 @@ void bench_start(void) {
 	add("panel_early_counts", CTLFLAG_RD, panel_early_counts_sysctl);
 	add("ddr_perf", CTLFLAG_RW, ddr_perf_sysctl);
 	add("audio_plays", CTLFLAG_RD, audio_plays_sysctl);
+	add("wakeups", CTLFLAG_RD, wakeups_sysctl);
 	add("gpu_faults", CTLFLAG_LOCKED | CTLFLAG_RD, gpu_faults_sysctl);
-	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.bench_counters, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.panel_early, kern.ddr_perf, kern.ui_size, kern.audio_plays, kern.gpu_faults (lab image)\n");
+	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.bench_counters, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.panel_early, kern.ddr_perf, kern.ui_size, kern.audio_plays, kern.wakeups, kern.gpu_faults (lab image)\n");
 }
