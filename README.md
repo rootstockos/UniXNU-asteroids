@@ -104,6 +104,9 @@ git clone --recursive -b asteroids https://github.com/rootstockos/uefi-asteroids
   installation and its owner key, so they are not in this repository. `scripts/sign-root-policies.py` makes them from the
   userdata image and `scripts/verify-root-policies.py` writes the matching `verification.json`. Never commit the owner key.
 
+- The board's firmware files and the Linux sources the GPU header is made from, fetched once and checked by their SHA-256, in
+  UniXNU-asteroids: `python3 scripts/extract-files.py`, then `python3 scripts/prepare-asteroids-gmu.py --fetch`.
+
 ### Setup
 
 From the UniXNU checkout, in one shell (bash or zsh):
@@ -167,6 +170,61 @@ A first boot, or one after the Data seed or the data protection settings change,
 The board as written is the 8 GB / 128 GB phone. For the other one add `--variant 12gb-256gb` to `A`, so that
 every command has it; it also gives the loader that phone's memory map. It needs its own Data seed (200 GiB); the outputs are
 under `out/asteroids-12gb-256gb/`.
+
+### The state tested on the phone
+
+The branch `dev` of UniXNU, UniXNU-asteroids, NativeMetal and uefi-asteroids holds what runs on a 12 GB / 256 GB phone (iOS 27.0.1,
+December 2026), with the GPU driver of NativeMetal `2bfd7b9`. Clone all four with `-b dev`. Most of it is in `board.toml` and needs
+nothing. These are given to the payload command:
+
+```sh
+./unixnu build payload "${A[@]}" --kernel-arg ui-points=390 --kernel-arg picture-time=2000 --kernel-arg msgbuf=1048576
+```
+
+| Boot argument | Without it | What it does |
+|---|---|---|
+| `ui-points=390` | 360 points | iOS draws 1170 x 2592 pixels at scale 3 and the display fits them to the panel: smaller text, more on the screen, about a tenth fewer frames per second when apps open and close |
+| `picture-time=2000` | off | iOS starts each frame 2 ms after a picture change |
+| `msgbuf=1048576` | 128 KiB | a longer kernel log |
+| `ubwc-scanout=1` | off | the display reads compressed pictures itself; not in daily use |
+| `panic-restart=1`, `mark-bootloader=1` | off | after a panic the hypervisor should restart the phone into the bootloader; the restart itself has not been seen on a phone yet |
+
+Set in `board.toml`, with the measurements beside them:
+
+| Setting | Value | Other values |
+|---|---|---|
+| `gpu-dcvs-min`, `-max`, `-idle` | 6, 7, 3 (763, 895, 510 MHz) | `gpu-dcvs-max=9` allows 1050 MHz |
+| `gpu-dcvs-boost-level`, `-boost-ms`, `-target` | 6, 250, 75 | the level a touch holds, for how long, and how busy the GPU should be in percent |
+| `gpu-start-ms` | 0 | 10000 is the package default |
+| `gpu-pool-mib` | 256 | memory that only the GPU gets |
+| `memlimit-small` | (not set) factor 2 | `memlimit-small=1`: iOS's own limits for its small services |
+
+Variables of `com.apple.backboardd`, also in `board.toml`, read by NativeMetal's driver. The names ending in `_DEFAULT` are defaults;
+the same name without the ending in the environment decides over them:
+
+| Variable | Value | Other values |
+|---|---|---|
+| `NATIVE_METAL_PREFER_SYSMEM_1X` | 1 | |
+| `NATIVE_METAL_SCANOUT_TWIN_DEFAULT` | 1 | 0: the screen buffers are drawn uncompressed |
+| `NATIVE_METAL_DROP_HIDDEN_DEFAULT` | 3 | 1: only covered fills are left out; 0: everything is drawn |
+| `NATIVE_METAL_LOOSE_SHAPES` | (not set) 64 | shapes of the UI with at least so many vertices are drawn without the GPU's ordering of overlapping triangles; 0: none |
+| `NATIVE_METAL_DROP_EXACT` | (not set) | 1: an older rule for what may be left out, whose saving fades with use |
+
+### Lab images
+
+A lab image is one with a root shell for its developer. It is made only when these variables name something at build time, never in CI,
+and must not be given to anyone else: whoever holds the private key is root on the phone.
+
+| Variable | For the step | What it adds |
+|---|---|---|
+| `UNIXNU_LIVE_ACCESS=KEY.pub` | kernel, runtime, payload | an SSH server for this one ssh-ed25519 key, no passwords (`package/live`), and the UI tests (`package/BenchProbe.c`) |
+| `UNIXNU_EXTRA_PATCHES=FILE.patch` | kernel | the patch `scripts/make-lab-driver-patch.py` makes: drivers signed with one key can be tried without a new image |
+| `UNIXNU_LIVE_DRIVERS="NAME=FILE ..."` | payload | more GPU drivers to switch to |
+| `UNIXNU_LIVE_GPUBENCH=nm_gpubench.mm` | payload | NativeMetal's GPU benchmark |
+| `UNIXNU_LIVE_LAB_APP=1` | payload | our own test app and its installer |
+
+Without them none of this is in the kernel or the payload. `scripts/check-no-lab-driver.py FILE...` checks a finished one for the driver
+switch. The kernel and the payload of a lab image belong together: the payload step refuses a kernel without `live_kernel_marks`.
 
 ### Boot
 
