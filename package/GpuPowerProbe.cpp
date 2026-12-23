@@ -923,9 +923,16 @@ ScmReply scmCall(const char *what, uint32_t svc, uint32_t cmd, uint32_t arginfo,
     IOLog("ASTEROIDS GPU: zap scm %s (%08x %02x %llx %llx %llx)\n", what, gpb_scm_fn(svc, cmd), arginfo, a0, a1, a2);
     uint64_t r[8] = {gpb_scm_fn(svc, cmd), arginfo, a0, a1, a2, 0, 0, 0};
     ScmReply out{};
+    unsigned busy = 0;
     for (;;) {
         uint64_t x[8] = {r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]};
         sheng_smc_call(x);
+        if (x[0] == GPB_SCM_EBUSY && busy < 20) {   // another driver's call is running (the DSP and WiFi images load at the same time)
+            ++busy;
+            r[0] = gpb_scm_fn(svc, cmd); r[6] = 0;
+            IOSleep(30);
+            continue;
+        }
         if (x[0] != GPB_SCM_INTERRUPTED || out.again >= 1000) {out.status = x[0]; out.value = x[1]; break;}
         ++out.again;
         r[0] = GPB_SCM_INTERRUPTED; r[6] = x[6];
@@ -2032,7 +2039,10 @@ void startGpuDcvs() {
     IOLog("ASTEROIDS GPU: dcvs started at level %u (%u MHz)\n", native_gpu_perf_vote[0], native_gpu_mhz);
 }
 void probeThread(void *, wait_result_t) {
-    IOSleep(10000);   // after the console and the late probes, as uke does
+    // After the console and the late probes, as uke does. The display server waits for the GPU: every second here is one of the start.
+    unsigned wait = 10000;
+    PE_parse_boot_argn("gpu-start-ms", &wait, sizeof wait);
+    IOSleep(wait > 60000 ? 60000 : wait);
     native_gpu_power_stage = 2;
     unsigned have = 0;
     for (unsigned w = 0; w < GPB_WINDOWS; ++w) {
