@@ -98,7 +98,9 @@ int boot_reset_probe(char *text, unsigned cap) {
 
 // Writes "bootloader" into the reboot-reason cell and verifies it, without restarting. Done once early in an unattended run, it sends every
 // later restart to fastboot: the timed one below, a watchdog bite, or a long press of the power key.
+static uint32_t cell_marked;   // the last try to write "bootloader" was read back
 int boot_reset_mark_bootloader(char *text, unsigned cap) {
+  cell_marked = 0;
   struct reset_maps m;
   uint8_t before = 0xff, after = 0xff;
   int rc = open_maps(&m, 1);
@@ -107,6 +109,7 @@ int boot_reset_mark_bootloader(char *text, unsigned cap) {
   rc = br_set_bootloader(m.obs, m.chn, &m.a, m.f.apid, &before, &after);
   snprintf(text, cap, "mark: cell %02x -> %02x rc=%d", before, after, rc);
   unmap_all(&m);
+  cell_marked = !rc;
   return rc ? 10 + rc : 0;
 }
 
@@ -139,6 +142,40 @@ static int panicked(void) {
 volatile uint32_t boot_reset_hold;
 // No more pings, for good (the start guard). Not the word above: whoever read a register sets that one back to 0.
 volatile uint32_t boot_reset_stop;
+// panic-restart=2: after a panic this thread itself asks for an ordinary restart, as soon as the log on flash holds the panic. It sends no more
+// pings before it asks, so whatever goes wrong here ends as without it: the watchdog bites BOOT_RESET_WATCHDOG_SECONDS after the last ping.
+// The core that panicked stands still for good, with interrupts off and with every lock it held. So nothing here may take a lock (no printf, no
+// IOLog, no mapping, no look at the restart cell: it was read back when it was marked), and nothing may wait for that core.
+extern volatile uint32_t boot_log_state __attribute__((weak_import)), boot_log_rounds __attribute__((weak_import)), boot_log_errors __attribute__((weak_import));
+enum {BootLogWrites = 2,        // boot_log_state
+      // The round that is running now may have begun before the panic. The next one has it, and is on flash when the one after that is counted.
+      PanicAskRounds = 3,
+      PanicAskWaitS = 18,       // with a ping up to BOOT_RESET_PING_SECONDS old this ends before the bite
+      PanicAskPollMs = 500};
+_Static_assert(PanicAskWaitS + BOOT_RESET_PING_SECONDS + 2 * PanicAskPollMs / 1000 < BOOT_RESET_WATCHDOG_SECONDS, "asked before the bite, or not at all");
+volatile uint32_t boot_reset_ask;   // set by boot_lab_early, only with a marked cell and an armed watchdog
+char boot_reset_ask_text[112];      // for the log's pages (BootLog.c)
+static void ask_after_panic(uint64_t f) {
+  if (!boot_reset_ask || !cell_marked || !wdt_deadline || boot_reset_wdt_stats[2]) return;
+  if (__atomic_exchange_n(&boot_reset_ask, 0, __ATOMIC_SEQ_CST) != 1) return;   // once
+  if (!&boot_log_rounds || boot_log_state != BootLogWrites) {   // then the screen is the only place that shows the panic: leave it there
+    strlcpy(boot_reset_ask_text, "no restart asked for: no log is written; left to the watchdog", sizeof boot_reset_ask_text);
+    return;
+  }
+  const uint32_t rounds = boot_log_rounds, errors = boot_log_errors;
+  const uint64_t start = mach_absolute_time();
+  strlcpy(boot_reset_ask_text, "the kernel asks for a restart when this page is on flash; the watchdog stays armed", sizeof boot_reset_ask_text);
+  while (boot_log_rounds - rounds < PanicAskRounds) {
+    if (boot_log_state != BootLogWrites || boot_log_errors != errors || (mach_absolute_time() - start) / f >= PanicAskWaitS) {
+      strlcpy(boot_reset_ask_text, "no restart asked for: the log did not get to flash; left to the watchdog", sizeof boot_reset_ask_text);
+      return;
+    }
+    IOSleep(PanicAskPollMs);
+  }
+  IOSleep(PanicAskPollMs);   // the writer now sleeps between two rounds
+  const int64_t rc = (int64_t)psci(PsciSystemReset, 0);
+  snprintf(boot_reset_ask_text, sizeof boot_reset_ask_text, "the restart was refused (%lld); left to the watchdog", (long long)rc);
+}
 static void wdt_thread(void *arg, wait_result_t wr) {
   (void)arg; (void)wr;
   uint64_t f = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); if (!f) f = 19200000;
@@ -157,6 +194,7 @@ static void wdt_thread(void *arg, wait_result_t wr) {
     IOSleep(BOOT_RESET_PING_SECONDS * 1000);
   }
   __atomic_sub_fetch(&wdt_threads, 1, __ATOMIC_RELAXED);
+  if (panicked() && !boot_reset_stop) ask_after_panic(f);
 }
 // The loader's watchdog (uefi-asteroids, BOOT_GUARD): it may run already when this kernel starts. Until boot_lab_early has decided it is pinged
 // from here, for BOOT_RESET_HANDOVER_SECONDS at most: a start that is slow lives, a start that stops is restarted all the same.

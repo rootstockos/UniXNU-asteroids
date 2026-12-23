@@ -88,7 +88,10 @@ unsigned panic_active(void) { return 0; }                               // as on
 #include "../../BootResetLab.h"
 #include <stdarg.h>
 static char logged[2000];
+static int took_a_lock;                                                 // printed after a panic: the stopped core may hold the lock for that
+extern char boot_progress_panic_text[2048];
 static void IOLog(const char *format, ...) {
+    took_a_lock |= boot_progress_panic_text[0] != 0;
     va_list list; va_start(list, format);
     vsnprintf(logged + strlen(logged), sizeof logged - strlen(logged), format, list); va_end(list);
 }
@@ -97,6 +100,7 @@ int boot_reset_watchdog_off(char *text, unsigned cap);
 int boot_reset_watchdog_check(char *text, unsigned cap);
 static char said[2000];
 static void say(const char *format, ...) {
+    took_a_lock |= boot_progress_panic_text[0] != 0;
     va_list list; va_start(list, format);
     vsnprintf(said + strlen(said), sizeof said - strlen(said), format, list); va_end(list);
 }
@@ -104,15 +108,44 @@ static boolean_t interrupts = 1;
 static boolean_t ml_set_interrupts_enabled(boolean_t on) { const boolean_t before = interrupts; interrupts = on; return before; }
 #define STARTUP(when, rank, function)
 enum { FALSE = 0 };
-static void sheng_smc_call(uint64_t r[8]) { r[0] = smc2(r[0], r[1], r[2], NULL); }
 #ifndef __clang__
 #define weak_import weak                                                // GCC's name for it: the address may be missing, so the check for it stays a check
 #endif
+// The log's writer (BootLog.c): a round reads the panic's text, writes, is counted, and is on flash a moment later.
+extern volatile uint32_t boot_log_state __attribute__((weak_import)), boot_log_rounds __attribute__((weak_import)), boot_log_errors __attribute__((weak_import));
+static unsigned log_half_ms = 100;                                      // before and after a round is counted
+static int log_stops, log_fails, log_has_panic, log_busy;               // it waits for a stopped core; its writes fail; the panic is on flash; in a round
+static void stand_still(void) { for (;;) { threads[self].wake = UINT64_MAX; give(-1, self); } }
+static void log_writer(void *a, wait_result_t w) {
+    (void)a; (void)w;
+    for (boot_log_state = 2;; IOSleep(2000)) {
+        if (log_stops) stand_still();
+        const int has = boot_progress_panic_text[0] != 0;
+        log_busy = 1; IOSleep(log_half_ms); ++boot_log_rounds; IOSleep(log_half_ms); log_busy = 0;
+        if (log_fails) ++boot_log_errors; else log_has_panic |= has;
+    }
+}
+static void log_starts(void) { thread_t t; if (kernel_thread_start_priority(log_writer, NULL, 0, &t)) abort(); }
+// The ordinary restart (PSCI SYSTEM_RESET). Only a thread may ask, never the core that panicked, and nobody asks for more than one.
+enum { GOES, REFUSED, HANGS, PANICS };
+static int asks, answer; static uint64_t asked_at; static int asked_well;
+static uint64_t psci(uint64_t call, uint64_t a) {
+    if (call != 0x84000009u || a || self < 0) abort();
+    look(); ++asks; asked_at = now; asked_well = dog.on && !dog.bitten && log_has_panic && !log_busy && !took_a_lock;
+    if (answer == REFUSED) return -1;
+    if (answer == GOES) { dog.on = 0; for (int i = 0; i < count; ++i) threads[i].wake = UINT64_MAX; }
+    if (answer == PANICS && !boot_progress_panic_text[0]) strcpy(boot_progress_panic_text, "a second one");   // the panic screen keeps the first text
+    stand_still(); abort();
+}
+enum { PsciSystemReset = 0x84000009u };
+static uint32_t cell_marked;
+static void sheng_smc_call(uint64_t r[8]) { r[0] = smc2(r[0], r[1], r[2], NULL); }
 #include "pet.inc"
 #define printf say
 #include "watchdog.inc"
 #undef printf
 char boot_progress_panic_text[2048];
+volatile uint32_t boot_log_state, boot_log_rounds, boot_log_errors;
 static void panic_screen(void) { strcpy(boot_progress_panic_text, "userspace panic: panic-test"); }
 
 // The start guard: its lines go to said, a login is the call the kernel's handler makes for the SSH server.
@@ -127,7 +160,7 @@ static int PE_parse_boot_argn(const char *name, void *value, size_t size) {
     memcpy(value, given, size); return 1;
 }
 static int mark_fails;
-static int boot_reset_mark_bootloader(char *text, unsigned cap) { snprintf(text, cap, "mark"); return mark_fails; }
+static int boot_reset_mark_bootloader(char *text, unsigned cap) { snprintf(text, cap, "mark"); cell_marked = !mark_fails; return mark_fails; }
 #define printf say
 #ifndef __clang__                                                       // GCC does not know "#pragma unused"
 #pragma GCC diagnostic push
@@ -254,6 +287,61 @@ static int refused_let_go(void) {                                       // `pani
     loader(); pass(1); boot_lab_early(); policy(); pass(100); no_disable = 1; const int rc = boot_reset_watchdog_off(text, sizeof text); return rc && lived(3600) && dog.on;
 }
 
+// panic-restart=2: the kernel asks for the restart itself.
+static uint64_t panic_at, last_ping;
+static void ask_start(int wanted) { panic_restart = wanted; log_starts(); boot_lab_early(); policy(); pass(123); }
+static void ask_panic(void) { panic_screen(); panic_at = now; last_ping = dog.last; }
+// Nothing was asked, or it did not help: the same end as without the argument, 25 to 30 s after the panic, and not one ping since.
+static int bites(int asked_before) {
+    pass(24); const int early = dog.bitten; pass(7);
+    return !early && dog.bitten && dog.last == last_ping && asks == asked_before && (!asks || asked_well) && !took_a_lock && !strcmp(boot_progress_panic_text, "userspace panic: panic-test");
+}
+static int says(const char *part) { return strstr(boot_reset_ask_text, part) != NULL; }
+static int ask_not_wanted(void) { ask_start(1); ask_panic(); return bites(0) && !boot_reset_ask_text[0]; }
+static int ask_hour(void) { ask_start(2); pass(3600); return !asks && !dog.bitten && asked(0, "armed and pinged") && heard("armed 0") && !boot_reset_ask_text[0]; }
+static int ask_goes(void) {
+    ask_start(2); int ok = 1;
+    ask_panic(); pass(4); ok &= !asks; pass(30);
+    return ok && asks == 1 && asked_well && !dog.bitten && dog.last == last_ping && asked_at - panic_at < 13000000 && says("asks for a restart");
+}
+static int ask_moments_with(unsigned half_ms) {                         // wherever the panic falls between two pings and two rounds: 0.3 s apart, over a minute
+    for (int tenths = 0; tenths < 200 * 3; tenths += 3) {
+        int status = 0; const pid_t child = fork();
+        if (!child) {
+            log_half_ms = half_ms; ask_start(2); pass(tenths / 10); now += tenths % 10 * 100000; ask_panic(); pass(35);
+            _exit(!(asks == 1 && (asked_well || (half_ms > 1000 && log_has_panic)) && !took_a_lock && !dog.bitten && dog.last == last_ping && asked_at - panic_at < 24000000));
+        }
+        waitpid(child, &status, 0); if (status) { printf("ask: %d.%d s\n", tenths / 10, tenths % 10); return 0; }
+    }
+    return 1;
+}
+static int ask_moments(void) { return ask_moments_with(100); }
+static int ask_moments_slow(void) { return ask_moments_with(1400); }    // the panic is on flash all the same, even if the next round has begun
+static int ask_refused(void) { ask_start(2); answer = REFUSED; ask_panic(); return bites(1) && says("refused (-1)"); }
+static int ask_hangs(void) { ask_start(2); answer = HANGS; ask_panic(); return bites(1); }
+static int ask_panics(void) { ask_start(2); answer = PANICS; ask_panic(); return bites(1); }
+static int ask_twice(void) { ask_start(2); ask_panic(); pass(3); panic_screen(); pass(30); return asks == 1 && asked_well && !dog.bitten; }
+// Threads of a start: 0 the log's, 1 the watchdog's. The second panic takes the core one of them runs on, or the first one held what it needs.
+static int ask_two_threads(void) {                                      // off and on again within a ping: the old thread goes on beside the new one
+    ask_start(2); boot_reset_watchdog_off(text, sizeof text); arm(UINT32_MAX); pass(100); answer = REFUSED; ask_panic(); return wdt_threads == 2 && bites(1);
+}
+static int ask_second_panic(int thread) { ask_start(2); ask_panic(); pass(6); threads[thread].wake = UINT64_MAX; return pass(18), !dog.bitten && (pass(7), dog.bitten) && !asks && dog.last == last_ping; }
+static int ask_second_panic_writer(void) { return ask_second_panic(0) && says("did not get to flash"); }
+static int ask_second_panic_asker(void) { return ask_second_panic(1); }
+static int ask_core_with_the_timer(void) { ask_start(2); ask_panic(); threads[1].wake = UINT64_MAX; return bites(0); }
+static int ask_lock_of_the_log(void) { ask_start(2); log_stops = 1; ask_panic(); return bites(0) && says("did not get to flash"); }
+static int ask_log_fails(void) { ask_start(2); log_fails = 1; ask_panic(); return bites(0) && says("did not get to flash"); }
+static int ask_log_ends(void) { ask_start(2); ask_panic(); pass(5); boot_log_state = 4; pass(26); return !asks && dog.bitten && dog.last == last_ping; }
+static int ask_no_log(void) { panic_restart = 2; boot_lab_early(); policy(); pass(123); ask_panic(); return bites(0) && says("no log is written"); }
+static int ask_too_early(void) { panic_restart = 2; log_starts(); pass(10); panic_screen(); pass(600); return !asks && !dog.on && !boot_reset_ask_text[0]; }
+static int ask_too_early_loader(void) { panic_restart = 2; log_starts(); loader(); pass(3); ask_panic(); return bites(0); }
+static int ask_no_cell(void) { mark_fails = 5; ask_start(2); panic_screen(); pass(600); return !asks && !dog.on && heard("the restart cell is not marked"); }
+static int ask_cell_lost(void) { ask_start(2); mark_fails = 5; boot_reset_mark_bootloader(text, sizeof text); ask_panic(); return bites(0); }
+static int ask_not_armed(void) { no_enable = 1; panic_restart = 2; log_starts(); boot_lab_early(); panic_screen(); pass(600); return !asks && !dog.on; }
+static int ask_let_go(void) { ask_start(2); boot_reset_watchdog_off(text, sizeof text); panic_screen(); pass(600); return !asks && !dog.bitten; }
+static int ask_only_panics(void) { ask_start(2); boot_reset_stop = 1; pass(31); return !asks && dog.bitten; }       // the start guard's way
+static int ask_hold(void) { ask_start(2); boot_reset_hold = 1; pass(31); return !asks && dog.bitten; }              // a stuck register
+
 int main(void) {
     static const struct { const char *name; int (*run)(void); } cases[] = {
         {"not armed: refused", not_armed}, {"no ping yet: refused", not_pinged_yet}, {"armed: pinged for an hour, and said so", ready},
@@ -277,6 +365,14 @@ int main(void) {
         {"loader: the time is refused", loader_no_time}, {"loader: the enabling is refused", loader_no_enable},
         {"loader: the status is refused", loader_no_status}, {"loader: no thread", loader_no_thread}, {"loader: no thread for the first pings", loader_no_early_thread},
         {"loader: it cannot be switched off", loader_stays_on}, {"let go, and the hypervisor refuses", refused_let_go},
+        {"ask: panic-restart=1 never does", ask_not_wanted}, {"ask: an hour without a panic", ask_hour}, {"ask: after the log, before the bite, armed", ask_goes},
+        {"ask: a panic at 200 different moments", ask_moments}, {"ask: the same with a slow flash", ask_moments_slow}, {"ask: refused", ask_refused}, {"ask: the call hangs", ask_hangs}, {"ask: a panic inside the call", ask_panics},
+        {"ask: a second panic elsewhere", ask_twice}, {"ask: two threads, one request", ask_two_threads}, {"ask: a second panic stops the log", ask_second_panic_writer}, {"ask: a second panic stops the asking thread", ask_second_panic_asker},
+        {"ask: the stopped core has the thread's timer", ask_core_with_the_timer}, {"ask: the stopped core has the log's lock", ask_lock_of_the_log},
+        {"ask: the log's writes fail", ask_log_fails}, {"ask: the log ends", ask_log_ends}, {"ask: no log", ask_no_log},
+        {"ask: a panic before the cell is marked", ask_too_early}, {"ask: the same after an armed loader", ask_too_early_loader},
+        {"ask: the cell is not marked", ask_no_cell}, {"ask: the cell was marked, a later try failed", ask_cell_lost}, {"ask: the watchdog is not armed", ask_not_armed},
+        {"ask: let go before the panic", ask_let_go}, {"ask: not for the start guard", ask_only_panics}, {"ask: not for a hang", ask_hold},
     };
     int failed = 0;
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {

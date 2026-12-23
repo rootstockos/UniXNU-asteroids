@@ -30,6 +30,7 @@ extern volatile unsigned boot_progress_banner_rows __attribute__((weak_import));
 extern char boot_progress_ext[8][48] __attribute__((weak_import));
 extern char boot_progress_ext_wide[2][112] __attribute__((weak_import));
 extern char boot_progress_panic_text[2048] __attribute__((weak_import));
+extern char boot_reset_ask_text[112] __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_header __attribute__((weak_import));
 extern volatile uint32_t native_data_persist_gpt __attribute__((weak_import));
@@ -2276,6 +2277,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   if (&boot_progress_panic_text && boot_progress_panic_text[0]) {
     at = put(out, at, cap, "[panic]", 8);
     at = put(out, at, cap, boot_progress_panic_text, 2048);
+    if (&boot_reset_ask_text && boot_reset_ask_text[0]) at = put(out, at, cap, boot_reset_ask_text, sizeof boot_reset_ask_text);
   }
   return at;
 }

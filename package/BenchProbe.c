@@ -287,6 +287,7 @@ extern void IOSleep(unsigned ms);
 extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, int priority, thread_t *thread);
 #define START_GUARD_PRIORITY 95                 // MAXPRI_KERNEL, as the watchdog's own thread
 extern volatile uint32_t boot_reset_stop;       // BootReset.c: no more pings
+extern volatile uint32_t boot_reset_ask;        // BootReset.c: after a panic, ask for the restart
 extern int boot_reset_watchdog_taken(void);
 static uint32_t guard_state, guard_seconds;
 static uint64_t guard_from;
@@ -381,6 +382,7 @@ static int start_guard_sysctl SYSCTL_HANDLER_ARGS {
 // mark-bootloader=1: every restart of this run ends in the bootloader, however it comes about, unless the cell cannot be written.
 // panic-restart=1 with it: the watchdog from here on, so that a panic or a hang restarts the phone half a minute later. Only with a marked cell
 // that was read back: a restart into iOS could go round for ever. `phone panic-restart off` ends it.
+// panic-restart=2: the same, and after a panic the kernel asks for the restart itself once the log holds it (BootReset.c, ask_after_panic).
 void boot_lab_early(void) {
 	uint32_t on = 0, watch = 0;
 	char text[160] = "";
@@ -389,11 +391,12 @@ void boot_lab_early(void) {
 		refused = boot_reset_mark_bootloader(text, sizeof text);
 		printf("ASTEROIDS BOOT RESET: %s: %s\n", refused ? "NOT marked" : "marked", text);
 	}
-	if (PE_parse_boot_argn("panic-restart", &watch, sizeof watch) && watch == 1) {
+	if (PE_parse_boot_argn("panic-restart", &watch, sizeof watch) && (watch == 1 || watch == 2)) {
 		if (refused) {
 			printf("ASTEROIDS PANIC RESTART: NOT armed: the restart cell is not marked\n");
 		} else {
 			armed = !boot_reset_watchdog(UINT32_MAX, text, sizeof text);
+			boot_reset_ask = armed && watch == 2;
 			printf("ASTEROIDS PANIC RESTART: %s: %s\n", armed ? "armed" : "NOT armed", text);
 		}
 	}

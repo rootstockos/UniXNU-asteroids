@@ -188,7 +188,8 @@ nothing. These are given to the payload command:
 | `msgbuf=1048576` | 128 KiB | a longer kernel log |
 | `gpu-private-pages=0` | closed | leaves the kernel's own GPU buffers (rings, fences, saved contexts) open to GPU programs, for a comparison |
 | `ubwc-scanout=1` | off | the display reads compressed pictures itself; not in daily use |
-| `panic-restart=1`, `mark-bootloader=1` | off | after a panic the hypervisor should restart the phone into the bootloader; the restart itself has not been seen on a phone yet |
+| `panic-restart=1`, `mark-bootloader=1` | off | after a panic the hypervisor restarts the phone into the bootloader, 70 to 75 s later (seen twice); a hang should end the same way |
+| `panic-restart=2`, `mark-bootloader=1` | off | the same, and after a panic the kernel asks for the restart itself once the log is on flash; the watchdog stays armed behind it. Not yet run on a phone. A kernel without this takes 2 for off |
 
 Set in `board.toml`, with the measurements beside them:
 
