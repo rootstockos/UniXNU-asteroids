@@ -553,6 +553,10 @@ bluetooth_target = "ios27"
 # The compositor's multi-tile passes in SYSMEM. Without VSC binning every GMEM tile replays every draw and loads/stores its slice; 96%
 # of backboardd's area was in passes of 17+ tiles. nm66: jobs over 16 ms 13.6% -> 4.2%, GPU ms per megapixel -18%.
 NATIVE_METAL_PREFER_SYSMEM_1X = "1"
+# The compositor draws its screen buffers compressed and copies what changed to the surface (NativeMetal, NMV2ScanTwin): GPU ms per frame
+# -20 to -45% in every gesture. A job's own variables win over launchctl setenv, so this is only the default: NATIVE_METAL_SCANOUT_TWIN=0 or 1
+# in the environment decides over it.
+NATIVE_METAL_SCANOUT_TWIN_DEFAULT = "1"
 
 [os_overrides."ios-27.0.1-24A446".payload.adt]
 chip_id = "8140"
