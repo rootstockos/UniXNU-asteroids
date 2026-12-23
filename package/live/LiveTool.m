@@ -729,7 +729,7 @@ static int panic_test(const char *word) {
     printf("\nCRASHING THE PHONE ON PURPOSE in 5 seconds.\n"
            "  1. Every program ends, the volumes are written out and unmounted. The picture stops or goes black: seconds, at worst nearly 4 minutes.\n"
            "  2. The kernel panics. Perhaps white text: userspace panic: panic-test\n"
-           "  3. Within about 40 seconds after that the phone restarts into the bootloader: `fastboot devices` prints a line.\n"
+           "  3. Within about 75 seconds after that the phone restarts into the bootloader: `fastboot devices` prints a line.\n"
            "FIRST TEST: hold volume down from the moment the picture stops until the bootloader is there. SECOND TEST: touch nothing.\n"
            "NOTHING AFTER 6 MINUTES: hold power and volume down until the bootloader is there. The test has failed then.\n"
            "This connection ends now.\n");
