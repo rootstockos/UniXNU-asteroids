@@ -93,6 +93,20 @@ if os.environ.get("UNIXNU_VIDEO_TEST_CLIP"):
         "Label": "org.unixnu.video-test", "ProgramArguments": ["/usr/libexec/unixnu-vt-play"], "RunAtLoad": True, "LaunchOnlyOnce": True,
         "UserName": "root", "ProcessType": "Interactive"}))
     print("TEST IMAGE: decodes the video test clips through VideoToolbox (package/VtPlay.m); do not release this build")
+if os.environ.get("UNIXNU_COLOR_TEST"):
+    probe = out / "bin/unixnu-color-test"
+    subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-O2", "-Wall", "-Werror", "-fobjc-arc",
+                    "-Wno-four-char-constants", *(x for name in ("Foundation", "IOKit", "Metal", "QuartzCore", "CoreVideo", "CoreMedia", "CoreGraphics",
+                    "ImageIO", "VideoToolbox", "AudioToolbox", "AVFAudio", "IOSurface") for x in ("-framework", name)), "-o", probe, root / "package/ColorTest.m"], check=True)
+    access = out / "color-test-entitlements.plist"
+    access.write_bytes(plistlib.dumps({"com.apple.private.security.no-container": True, "com.apple.security.iokit-user-client-class": [
+        "IOSurfaceRootUserClient", "AGXDeviceUserClient", "AGXDeviceUserClient1"]}))
+    subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", SIGN_PAGE_SIZE, "--identifier", "org.unixnu.color-test",
+                    "--entitlements", access, probe], check=True)
+    (out / "daemons/org.unixnu.color-test.plist").write_bytes(plistlib.dumps({
+        "Label": "org.unixnu.color-test", "ProgramArguments": ["/usr/libexec/unixnu-color-test"], "RunAtLoad": True, "LaunchOnlyOnce": True,
+        "UserName": "root", "ProcessType": "Interactive"}))
+    print("TEST IMAGE: draws known colors in every pixel format (package/ColorTest.m); do not release this build")
 live = os.environ.get("UNIXNU_LIVE_ACCESS")
 live_report = None
 if live:
