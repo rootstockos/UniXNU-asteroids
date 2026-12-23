@@ -7,6 +7,8 @@ ${CC:-cc} -Wall -Wextra -I"$out" -o "$out/new_text" new_text_host.c && "$out/new
 ${CC:-cc} -Wall -Wextra -fsanitize=undefined,address -o "$out/bench_host" bench_host.c && "$out/bench_host"
 ${CXX:-c++} -std=c++17 -O1 -Wall -Wextra -fsanitize=undefined,address -o "$out/dcvs_host" dcvs_host.cpp && "$out/dcvs_host"
 if [ "$(uname)" = Darwin ]; then   # the phone program against a pretended kernel and screen
+    ${CC:-cc} -Wall -Wextra -Werror -fobjc-arc -fsanitize=undefined,address -o "$out/labapp" labapp_host.m -framework Foundation
+    "$out/labapp" "$out/phone" 2> "$out/said" || { tail -n 5 "$out/said"; exit 1; }
     ${CC:-cc} -Wall -Wextra -Werror -fobjc-arc -I../.. -I. -o "$out/live" ../LiveTool.m -framework Foundation -framework CoreGraphics -framework ImageIO -framework IOSurface
     "$out/live" stacks live 0.3 2 2>/dev/null | awk '$1 == "at" {at++} $1 == "stack" && NF > 4 {stack++} $1 == "end" && $2 > 50 {end = 1} END {exit !(at && stack && end)}'
     "$out/live" stacks live 0.3 1 main 2>/dev/null | awk '$1 == "thread" {++n; first = $3 > 90} $1 == "end" && $2 > 100 {end = 1} END {exit !(n == 1 && first && end)}'   # one thread, at a real-time priority

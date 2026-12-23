@@ -15,6 +15,8 @@ The host key is made on the phone at the first start. live-access=0 on the kerne
     unixnu-launchctl     Procursus launchctl               unixnu-live        package/live/LiveTool.m: log, top, screenshot
     unixnu-bench         package/live/BenchTool.m: UI tests, with the kernel side of package/BenchProbe.h
     unixnu-arm64test     package/live/Arm64Test.m: a plain arm64 program, to count how often one starts
+    unixnu-labapp        package/live/LabAppTool.m: puts the test app among iOS's apps and takes it away again
+    unixnu-labcard/      that app (package/live/LabCard), only with UNIXNU_LIVE_LAB_APP=1; its hash is the one more this image trusts
 """
 import argparse
 import hashlib
@@ -24,8 +26,10 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 LIVE = ROOT / 'package/live'
@@ -51,6 +55,12 @@ ENTITLEMENTS = {
                     'com.apple.private.kernel.global-proc-info': True, 'com.apple.system-task-ports.read': True, 'com.apple.private.memoryinfo': True,
                     'com.apple.backboard.client': True, 'com.apple.backboard.displaybrightness': True,
                     'com.apple.security.iokit-user-client-class': ['IOSurfaceRootUserClient']},
+    # Containers from containermanagerd, installd's description of one app, one record into and out of LaunchServices' database.
+    'unixnu-labapp': {'com.apple.private.MobileContainerManager.allowed': True, 'com.apple.private.security.container-manager': True,
+                      'com.apple.private.security.storage.AppBundles': True,
+                      'com.apple.private.mobileinstall.allowedSPI': ['CopyContainerizedAppInfoForLaunchServices'],
+                      'com.apple.private.coreservices.can-register-install-results': True,
+                      'com.apple.private.coreservices.canmaplsdatabase': True, 'com.apple.private.kernel.global-proc-info': True},
     # Its compositor and shared-surface scenarios make IOSurfaces, which the system policy otherwise refuses even without a sandbox.
     'unixnu-gpubench': {'com.apple.security.iokit-user-client-class': ['IOSurfaceRootUserClient']},
 }
@@ -114,6 +124,40 @@ def toolchain(target):
     return compiler
 
 
+def icon(size):
+    """A PNG of the test app's icon: a light card on teal. iOS rounds the corners."""
+    def colour(x, y):
+        x, y = x / size, y / size
+        if not (0.22 < x < 0.78 and 0.3 < y < 0.7):
+            return b'\x1f\x7a\x7a'
+        return b'\x1f\x7a\x7a' if 0.4 < y < 0.46 else b'\xf2\xf5\xf0'
+    rows = b''.join(b'\0' + b''.join(colour(x, y) for x in range(size)) for y in range(size))
+    return b'\x89PNG\r\n\x1a\n' + b''.join(struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body)) for kind, body in (
+        (b'IHDR', struct.pack('>IIBBBBB', size, size, 8, 2, 0, 0, 0)), (b'IDAT', zlib.compress(rows, 9)), (b'IEND', b'')))
+
+
+def lab_app(folder, page):
+    """The test app as a signed bundle, sandboxed like any other: a plain arm64 program with no rights besides its own container."""
+    app = folder / 'LabCard.app'
+    shutil.rmtree(folder, ignore_errors=True)
+    app.mkdir(parents=True)
+    info = plistlib.loads((LIVE / 'LabCard/Info.plist').read_bytes())
+    program = app / info['CFBundleExecutable']
+    run('xcrun', '--sdk', 'iphoneos', 'clang', '-target', f'arm64-apple-ios{info["MinimumOSVersion"]}', '-O2', '-Wall', '-Wextra', '-Werror', '-fobjc-arc',
+        '-o', program, LIVE / 'LabCard/LabCard.m', *(part for name in ('UIKit', 'Metal', 'QuartzCore', 'Foundation', 'CoreGraphics') for part in ('-framework', name)))
+    run('strip', '-x', program)
+    program.chmod(0o755)
+    (app / 'Info.plist').write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
+    for scale in (2, 3):
+        (app / f'AppIcon60x60@{scale}x.png').write_bytes(icon(60 * scale))
+    entitlements = CACHE / 'entitlements.plist'
+    entitlements.write_bytes(plistlib.dumps({'application-identifier': info['CFBundleIdentifier'], 'com.apple.private.security.container-required': True}))
+    run('codesign', '--force', '--sign', '-', '--pagesize', page, '--digest-algorithm', 'sha256', '--generate-entitlement-der', '--entitlements', entitlements, app)
+    run('codesign', '--verify', '--strict', app)
+    detail = subprocess.run(['codesign', '-d', '--verbose=4', app], check=True, capture_output=True, text=True).stderr
+    return re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M)[1]
+
+
 def compile_all(key, target, output):
     env = {name: value for name, value in os.environ.items() if name not in ('SDKROOT', 'CC', 'CFLAGS', 'LDFLAGS')}
     cc = toolchain(target)
@@ -159,7 +203,7 @@ def compile_all(key, target, output):
 
     rows = [(name, 'unixnu-toybox') for name in commands] + [(name, 'unixnu-sh') for name in ('sh', 'ksh')]
     rows += [('toybox', 'unixnu-toybox'), ('scp', 'unixnu-scp'), ('launchctl', 'unixnu-launchctl'), ('live', 'unixnu-live'), ('bench', 'unixnu-bench'), ('gpubench', 'unixnu-gpubench'),
-             ('arm64test', 'unixnu-arm64test')]
+             ('arm64test', 'unixnu-arm64test'), ('labapp', 'unixnu-labapp')]
     (work / 'live_commands.h').write_text('static const char *const kCommands[][2] = {\n' + ''.join(
         f'    {{"{name}", "/usr/libexec/{program}"}},\n' for name, program in rows) + '};\n')
     strict = ('-O2', '-Wall', '-Wextra', '-Werror')
@@ -175,6 +219,8 @@ def compile_all(key, target, output):
     built['unixnu-arm64test'] = work / 'arm64test'   # not arm64e: what a third-party app is
     run(cc, *([] if target == 'host' else ['-target', 'arm64-apple-ios27.0']), *strict, '-fobjc-arc', '-o', built['unixnu-arm64test'],
         LIVE / 'Arm64Test.m', '-framework', 'Foundation', env=env)
+    built['unixnu-labapp'] = work / 'labapp'
+    run(cc, *strict, '-fobjc-arc', '-o', built['unixnu-labapp'], LIVE / 'LabAppTool.m', '-framework', 'Foundation', env=env)
     benchmark = os.environ.get('UNIXNU_LIVE_GPUBENCH')
     if benchmark:
         built['unixnu-gpubench'] = work / 'gpubench'
@@ -229,6 +275,11 @@ def main():
         run('codesign', '--verify', '--strict', target)
         detail = subprocess.run(['codesign', '-d', '--verbose=4', target], check=True, capture_output=True, text=True).stderr
         report['programs'][name] = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M)[1]
+    lab = os.environ.get('UNIXNU_LIVE_LAB_APP', '0')
+    if lab not in ('0', '1'):
+        raise SystemExit('UNIXNU_LIVE_LAB_APP is 1 or 0')
+    if lab == '1' and not args.host:
+        report['lab_app'] = lab_app(args.output / 'bin/unixnu-labcard', page)
     (args.output / 'daemons/org.unixnu.live.access.plist').write_bytes(plistlib.dumps({
         'Label': 'org.unixnu.live.access', 'ProgramArguments': ['/usr/libexec/unixnu-live-access'], 'RunAtLoad': True,
         'KeepAlive': {'SuccessfulExit': False}, 'ThrottleInterval': 5, 'UserName': 'root', 'ProcessType': 'Interactive'}))
