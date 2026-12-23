@@ -487,6 +487,12 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 # - -[SBSwitcherController updateWindowVisibilityForSwitcherContentController:] (0x224b2784c, SpringBoard): the question isWindowVisible gets
 #   the answer 1, so the switcher's window, which carries the open app, is hidden only while the phone is locked and no longer on the home
 #   screen. Showing it again took part of every opening of an app (0-15 ms, 9 on average).
+# Pictures that Apple ships only for P3 screens, two in CoreUI (dyld_shared_cache_arm64e.15), which every app runs:
+# - -[CUICatalog _private_resolvedRenditionKeyFromThemeRef:...] (0x1bb4c5da0, seven instructions): asked for P3, the lookup tries sRGB when there
+#   is no P3 picture; asked for sRGB, it gives up. The system image of the iPhone17,4 carries 4295 pictures only in P3 (the needle of Maps'
+#   compass, most of Messages' pictures), and we report sRGB (artwork-display-gamut), so they were missing. Now each of the two falls
+#   back to the other: `cbz x22` goes and the value set is `eor x2, x22, #1` instead of 0. Asked for P3 nothing changes. The pictures are
+#   16 bits per channel; the screen still counts as sRGB, so layers stay 8-bit. The two lines belong together: one alone breaks the lookup.
 text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5",
                "dyld_shared_cache_arm64e.38,2660138,c0030054,1f2003d5",
                "dyld_shared_cache_arm64e.38,25f3290,e8079f1a,08008052",
@@ -496,7 +502,9 @@ text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5",
                "dyld_shared_cache_arm64e.36,41d3f90,020080d2,420080d2",
                "dyld_shared_cache_arm64e.17,4b9e194,41000054,43000054",
                "dyld_shared_cache_arm64e.36,47025a8,721cd794,1f2003d5",
-               "dyld_shared_cache_arm64e.36,472784c,e1ccd694,20008052"]
+               "dyld_shared_cache_arm64e.36,472784c,e1ccd694,20008052",
+               "dyld_shared_cache_arm64e.15,30c5da0,960200b4e00313aafe952e951f0016eb,e00313aaff952e951f0016eb21020054",
+               "dyld_shared_cache_arm64e.15,30c5db0,0102005411060094,c20240d2e00313aa"]
 # The line may have 1000 characters. Left out because they change nothing here: gpu-irq=1, offline-hid-home=1, gpu-dcvs-up=85 and
 # offline-key-events=1 (the defaults in the one place that reads each), and memlimit-scale and cs-lazy, which no code of this OS's kernel reads.
 kernel_args = ["offline-legacy-unit-scale=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
