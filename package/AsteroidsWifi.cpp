@@ -31,6 +31,7 @@
 #include <mach/kmod.h>
 #include "nw_control_endpoint.h"
 #include "SmmuBypass.h"
+#include "AppsSmmuLock.h"
 #include "AsteroidsRemote.h"
 #include "BootResetCore.h"
 extern "C" {
@@ -289,6 +290,7 @@ bool setupSmmu() {
     if (memory) memory->release();
     if (!map) return false;
     struct smmu_io io = {reinterpret_cast<void *>(map->getVirtualAddress()), smmuRd, smmuWr};
+    AppsSmmuLock guard;   // from the choice of the slots to their use: the other streams' drivers choose theirs too
     describeStreams(io, "before");
     int32_t result = 0;
     unsigned bypassBank = ~0u;
@@ -332,6 +334,7 @@ unsigned smmuGuard(const char *when, bool describe) {
         for (unsigned i = 0; i < count && slot == ~0u; ++i)
             if (smmuRd(io.ctx, 0x800 + 4 * i) == (0x80000000u | stream)) slot = i;
         if (slot == ~0u) {
+            AppsSmmuLock guard;
             struct smmu_plan plan = smmu_plan_bypass(&io, stream, gArena.pa, gArena.bytes);
             const char *e = plan.error ? plan.error : smmu_configure_bypass(&io, &plan, stream);
             logf(3, "wifi: smmu %s: stream %x had no stream-match group; set up again: %s", when, stream, e ? e : "ok");

@@ -35,6 +35,7 @@ extern "C" {
 #include "AsteroidsTfa9873.h"
 #include "GeniI2c.h"
 #include "SmmuBypass.h"
+#include "AppsSmmuLock.h"
 #include "QcomRpmh.h"
 #include "ShengAudioAbi.h"
 #include "BootResetCore.h"
@@ -273,6 +274,7 @@ bool runProgram(unsigned amp, const TfaStep *steps, unsigned count, TfaRun &run)
 bool setupSmmu() {
     if (!mapRegion(kSmmu, kSmmuBytes, gAudio.smmu)) return false;
     struct smmu_io io = {reinterpret_cast<void *>(gAudio.smmu.va), smmuRd, smmuWr};
+    AppsSmmuLock guard;   // from the choice of the slots to their use: the other streams' drivers choose theirs too
     int32_t result = 0;
     for (unsigned i = 0; i < sizeof kStreams / sizeof *kStreams; ++i) {
         struct smmu_plan plan = smmu_plan_bypass(&io, kStreams[i], gAudio.bufferPa, kBufferBytes);
