@@ -23,6 +23,10 @@ def resolve(name, source, check_only):
             raise SystemExit(f"missing source: {directory}")
         subprocess.run(["git", "clone", "--depth", "1", "--branch", source["ref"],
                         "--filter=blob:none", "--sparse", source["url"], str(directory)], check=True)
+        if git(directory, "rev-parse", "HEAD") != source["commit"]:
+            # The ref is a release branch that has moved on since the lock was written: take the locked commit itself.
+            git(directory, "fetch", "--depth", "1", "--filter=blob:none", "origin", source["commit"])
+            git(directory, "checkout", "--detach", source["commit"])
     revision = git(directory, "rev-parse", "HEAD")
     if revision != source["commit"]:
         raise SystemExit(f"{name}: expected {source['commit']}, found {revision}; preserve the existing checkout and select the locked source")
