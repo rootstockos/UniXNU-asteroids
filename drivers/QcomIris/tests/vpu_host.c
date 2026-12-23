@@ -63,6 +63,9 @@ int main(void)
     assert(regs[0xb0088 / 4] == 0 && regs[0x1f000 / 4] == 0 && regs[0xa0160 / 4] == 0);
     qcom_iris_vpu_power_off_controller(&io);
     assert(regs[0xa0168 / 4] == 3 && regs[0xb005c / 4] == 1 && regs[0xc0014 / 4] == 0 && regs[0xc0018 / 4] == 0);
+    memset(regs, 0, sizeof regs);   /* VPU 2: neither the CPU NoC nor the TZ FIFO registers are written */
+    qcom_iris_vpu2_power_off_controller(&io);
+    assert(regs[0xa0168 / 4] == 3 && regs[0xe0000 / 4] == 1 && regs[0xb0054 / 4] == 0 && regs[0xb005c / 4] == 0 && regs[0xc0018 / 4] == 0);
     printf("vpu: preset, boot, doorbell, interrupt clear, watchdog, power collapse checks, power-off: ok\n");
     return 0;
 }

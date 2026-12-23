@@ -19,6 +19,11 @@ int main(void)
     for (const struct qcom_iris_hfi_packet *p = qcom_iris_hfi_next(b, NULL); p; p = qcom_iris_hfi_next(b, p), ++i)
         assert(p->type == expect[i][0] && p->payload[0] == expect[i][1] && p->port == HFI_PORT_NONE);
     assert(i == 8);
+    uint8_t other[4096];
+    uint32_t h2 = 0, p2 = 0;
+    assert(qcom_iris_system_init_hbb(other, sizeof other, &h2, &p2, 15) == n);
+    for (const struct qcom_iris_hfi_packet *p = qcom_iris_hfi_next(other, NULL); p; p = qcom_iris_hfi_next(other, p))
+        if (p->type == HFI_PROP_UBWC_HBB) assert(p->payload[0] == 15);
     assert(qcom_iris_system_image_version(b, sizeof b, &header, &packet) == 64);
     assert(((const struct qcom_iris_hfi_packet *)(b + 32))->flags == (HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_GET_PROPERTY));
     assert(qcom_iris_system_interframe_powercollapse(b, sizeof b, &header, &packet) == 68);

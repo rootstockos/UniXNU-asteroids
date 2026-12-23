@@ -25,13 +25,19 @@ void qcom_iris_core_setup(struct qcom_iris_core *c, const struct qcom_iris_core_
 }
 
 /* iris_vpu_power_on: the clock rate is fixed by the platform (one level, never lowered) */
+static void controller_registers_off(struct qcom_iris_core *c)
+{
+    if (c->vpu2) qcom_iris_vpu2_power_off_controller(&c->vpu);
+    else qcom_iris_vpu_power_off_controller(&c->vpu);
+}
+
 static int power_on(struct qcom_iris_core *c)
 {
     int ret = c->ops->power_on_controller(c->ops->context);
     if (ret) return ret;
     ret = c->ops->power_on_hardware(c->ops->context);
     if (ret) {
-        qcom_iris_vpu_power_off_controller(&c->vpu);
+        controller_registers_off(c);
         c->ops->power_off_controller(c->ops->context);
         return ret;
     }
@@ -46,9 +52,9 @@ static int power_on(struct qcom_iris_core *c)
 static void power_off(struct qcom_iris_core *c)
 {
     if (!c->powered) return;
-    qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
+    if (!c->vpu2) qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
     c->ops->power_off_hardware(c->ops->context);
-    qcom_iris_vpu_power_off_controller(&c->vpu);
+    controller_registers_off(c);
     c->ops->power_off_controller(c->ops->context);
     c->powered = false;
     if (!qcom_iris_vpu_watchdog(c->intr_status)) c->ops->disable_irq(c->ops->context);
@@ -82,7 +88,7 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
     if (ret) goto power;
     ret = boot(c);
     if (ret) goto firmware;
-    uint32_t n = qcom_iris_system_init(c->command, sizeof c->command, &c->header_id, &c->packet_id);
+    uint32_t n = qcom_iris_system_init_hbb(c->command, sizeof c->command, &c->header_id, &c->packet_id, c->ubwc_hbb);
     ret = n ? write_locked(c, c->command, n) : -EINVAL;
     if (!ret) {
         n = qcom_iris_system_image_version(c->command, sizeof c->command, &c->header_id, &c->packet_id);

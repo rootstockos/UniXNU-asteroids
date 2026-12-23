@@ -576,6 +576,8 @@ wifi_tool = "scripts/build-wifi-userspace.py"
 wifi_target = "ios27"
 wifi_launchd_cache = true
 wifi_bin_prefix = "wifi-bin"
+# The VPU firmware (proprietary-files.txt), staged as data under the add-on's firmware/ prefix for package/VideoProbe.cpp (video=3).
+firmware_tools = ["scripts/stage-video-firmware.py"]
 # The audio server plug-in (hal/ShengAudioPlugIn.c) for 27's arm64e audio server, in the add-on's audio/, a union mount over
 # /System/Library/Audio/Plug-Ins/HAL (patches/xnu-12377/zzyd): the system's plug-ins stay listed (audio1 loaded OctaviaHalogen and the
 # others from /System), so none is carried, unlike sheng's board (BTAudioHALPlugin.driver). Its XPC listener failures ("Operation already

@@ -12,13 +12,18 @@
 
 uint32_t qcom_iris_system_init(uint8_t *buffer, uint32_t capacity, uint32_t *header_id, uint32_t *packet_id)
 {
+    return qcom_iris_system_init_hbb(buffer, capacity, header_id, packet_id, UBWC_HBB);
+}
+
+uint32_t qcom_iris_system_init_hbb(uint8_t *buffer, uint32_t capacity, uint32_t *header_id, uint32_t *packet_id, uint32_t hbb)
+{
     struct qcom_iris_hfi_writer w;
     qcom_iris_hfi_begin(&w, buffer, capacity, 0, (*header_id)++);
     uint32_t v = HFI_VIDEO_ARCH_LX;
     qcom_iris_hfi_add(&w, HFI_CMD_INIT, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,
                       HFI_PAYLOAD_U32, HFI_PORT_NONE, (*packet_id)++, &v, 4);
     const struct {uint32_t type, value;} props[] = {
-        {HFI_PROP_UBWC_MAX_CHANNELS, UBWC_MAX_CHANNELS}, {HFI_PROP_UBWC_MAL_LENGTH, UBWC_MAL_LENGTH}, {HFI_PROP_UBWC_HBB, UBWC_HBB},
+        {HFI_PROP_UBWC_MAX_CHANNELS, UBWC_MAX_CHANNELS}, {HFI_PROP_UBWC_MAL_LENGTH, UBWC_MAL_LENGTH}, {HFI_PROP_UBWC_HBB, hbb ? hbb : UBWC_HBB},
         {HFI_PROP_UBWC_BANK_SWZL_LEVEL1, UBWC_SWIZZLE_L1}, {HFI_PROP_UBWC_BANK_SWZL_LEVEL2, UBWC_SWIZZLE_L2},
         {HFI_PROP_UBWC_BANK_SWZL_LEVEL3, UBWC_SWIZZLE_L3}, {HFI_PROP_UBWC_BANK_SPREADING, UBWC_BANK_SPREADING},
     };

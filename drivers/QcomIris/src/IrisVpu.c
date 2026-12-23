@@ -151,3 +151,14 @@ void qcom_iris_vpu_power_off_controller(const struct qcom_iris_vpu_io *io)
     wr(io, WRAPPER_TZ_QNS4PDXFIFO_RESET, 0);
     wr(io, WRAPPER_TZ_CTL_AXI_CLOCK_CONFIG, 0);
 }
+
+void qcom_iris_vpu2_power_off_controller(const struct qcom_iris_vpu_io *io)
+{
+    wr(io, CPU_CS_X2RPMH, MSK_SIGNAL_FROM_TENSILICA | MSK_CORE_POWER_ON);
+    wr(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL, rd(io, AON_WRAPPER_MVP_NOC_LPI_CONTROL) | REQ_POWER_DOWN_PREP);
+    (void)poll(io, AON_WRAPPER_MVP_NOC_LPI_STATUS, 1, 1, 200, 2000);
+    wr(io, WRAPPER_DEBUG_BRIDGE_LPI_CONTROL, 7);
+    (void)poll(io, WRAPPER_DEBUG_BRIDGE_LPI_STATUS, 7, 7, 200, 2000);
+    wr(io, WRAPPER_DEBUG_BRIDGE_LPI_CONTROL, 0);
+    (void)poll(io, WRAPPER_DEBUG_BRIDGE_LPI_STATUS, 0xffffffffu, 0, 200, 2000);
+}

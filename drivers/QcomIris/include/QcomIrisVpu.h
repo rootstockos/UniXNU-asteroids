@@ -43,6 +43,10 @@ bool qcom_iris_vpu_pc_wait(const struct qcom_iris_vpu_io *);
 void qcom_iris_vpu3_power_off_hardware(const struct qcom_iris_vpu_io *, unsigned num_vpp_pipe);
 /* iris_vpu_power_off_controller's register part; the caller then turns the controller clocks and MVS0C off. */
 void qcom_iris_vpu_power_off_controller(const struct qcom_iris_vpu_io *);
+/* asteroids: the same for a VPU 2 (SM7635), as its vendor driver does it (msm_vidc_iris2.c __power_off_iris2_controller): this
+ * generation has no CPU NoC low power and no QNS4PDXFIFO registers. Its hardware half has no register part while the firmware
+ * controls the domain (__power_off_iris2_hardware, and mainline's iris_vpu2_ops). */
+void qcom_iris_vpu2_power_off_controller(const struct qcom_iris_vpu_io *);
 #ifdef __cplusplus
 }
 #endif

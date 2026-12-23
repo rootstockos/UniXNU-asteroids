@@ -57,6 +57,8 @@ struct qcom_iris_core {
     volatile uint32_t *sfr;
     uint32_t sfr_device_addr;
     unsigned num_vpp_pipe;
+    bool vpu2;                        /* asteroids: a VPU 2; set after qcom_iris_core_setup */
+    uint32_t ubwc_hbb;                /* asteroids: the highest DRAM bank bit the firmware is told; 0: SM8550's 16 */
     enum qcom_iris_core_state state;
     bool powered, suspended;
     unsigned usage;                   /* runtime PM usage count */

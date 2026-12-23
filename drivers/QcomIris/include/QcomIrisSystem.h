@@ -11,6 +11,8 @@ extern "C" {
 #endif
 /* Each writes one message into buffer and returns its size (0 when it does not fit). */
 uint32_t qcom_iris_system_init(uint8_t *buffer, uint32_t capacity, uint32_t *header_id, uint32_t *packet_id);
+/* asteroids: with the highest DRAM bank bit of the SoC (SM7635 15, msm_vidc_volcano.c ubwc_config_volcano; 0: SM8550's 16). */
+uint32_t qcom_iris_system_init_hbb(uint8_t *buffer, uint32_t capacity, uint32_t *header_id, uint32_t *packet_id, uint32_t hbb);
 uint32_t qcom_iris_system_image_version(uint8_t *buffer, uint32_t capacity, uint32_t *header_id, uint32_t *packet_id);
 /* The firmware's debug messages: the debug configuration (0: the default) and the message kinds it writes to the debug queue
  * (1 errors, 2 fatal, 8 high). The firmware writes none until it is told a level. */
