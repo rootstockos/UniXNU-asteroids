@@ -64,7 +64,8 @@ constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kI
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16, kEvWpss = 32;  // kEvWpss: a WPSS doorbell or send
+constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16, kEvWpss = 32,  // kEvWpss: a WPSS doorbell or send
+                   kEvModem = 64;
 constexpr unsigned kClients = 4, kQueue = 8;
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -135,6 +136,7 @@ void ipccIrq(void *) {
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvAop;
         else if ((id >> 16) == asteroids_remote::kIpccWpss) bits |= kEvWpss;  // asteroids: the WPSS (WpssProbe.cpp) shares this line
+        else if ((id >> 16) == asteroids_remote::kIpccModem) bits |= kEvModem;   // and the modem (ModemProbe.cpp)
     }
     native_adsp_stats[2] = native_adsp_stats[2] + 1;
     if (bits) wake(bits);
@@ -276,6 +278,11 @@ int voteResources(const QcomRpmhResource &ra, const QcomRpmhResource &rb, uint32
     while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) && mach_absolute_time() < deadline) service(waitEvents(20));
     bool done = (__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) != 0;
     if (!done && (rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits)) done = true;  // one look in case the line is not ours
+    if (!done) {  // the interrupt gets lost now and then: each command's own status (after its data) tells that it completed
+        done = true;
+        for (unsigned i = 0; i < (ra.address == rb.address ? 1u : 2u); ++i)
+            done = done && (rd(gRsc, kRscTcs + gLayout.tcs_stride * (unsigned)gTcs + gLayout.cmd_stride * i + gLayout.cmd_data + 4) & 1u << 16);
+    }
     const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
     if (seen) *seen = done;
@@ -298,15 +305,16 @@ extern "C" void sheng_scm_lock(void) {
 extern "C" void sheng_scm_unlock(void) {IOLockUnlock(gScmLock);}
 namespace {
 struct ScmResult {int64_t x0; uint64_t x1;};
-ScmResult scm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
+// call: x0 (the function) to x5.
+ScmResult scmCall(const uint64_t call[6]) {
     ScmResult result = {-1, 0};
     for (unsigned busy = 0; busy < 20; ++busy) {
-        uint64_t function = qcom_scm_fn(QCOM_SCM_SVC_PIL, command), session = 0;
+        uint64_t function = call[0], session = 0;
         unsigned resumes = 0;
         sheng_scm_lock();
         for (;;) {
-            register uint64_t x0 __asm__("x0") = function, x1 __asm__("x1") = arginfo, x2 __asm__("x2") = a, x3 __asm__("x3") = b,
-                              x4 __asm__("x4") = c, x5 __asm__("x5") = 0, x6 __asm__("x6") = session, x7 __asm__("x7") = 0;
+            register uint64_t x0 __asm__("x0") = function, x1 __asm__("x1") = call[1], x2 __asm__("x2") = call[2], x3 __asm__("x3") = call[3],
+                              x4 __asm__("x4") = call[4], x5 __asm__("x5") = call[5], x6 __asm__("x6") = session, x7 __asm__("x7") = 0;
             __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
                              :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
             result = {(int64_t)x0, x1};
@@ -321,6 +329,10 @@ ScmResult scm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64
     native_adsp_stats[13] = (int32_t)result.x0;
     native_adsp_stats[14] = (int32_t)result.x1;
     return result;
+}
+ScmResult scm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
+    const uint64_t call[6] = {qcom_scm_fn(QCOM_SCM_SVC_PIL, command), arginfo, a, b, c, 0};
+    return scmCall(call);
 }
 bool scmOk(const ScmResult &r) {return r.x0 == 0 && r.x1 == 0;}
 
@@ -354,8 +366,24 @@ int openImage(Image &image, const char *path) {
     return rc ? 1000 - rc : 0;
 }
 // init_image with the metadata in physically contiguous memory, then the memory setup of a relocatable image.
-int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
+int authenticateHeader(Image &image, uint32_t pas, uint64_t base, uint64_t metadata = 0) {
     const uint64_t bytes = qcom_mdt_metadata_size(&image.mdt);
+    if (metadata) {   // reserved memory at a given address (the modem's has to be below 4 GiB)
+        Window low = {};
+        uint8_t *copy = bytes <= asteroids_remote::kMetadataMax ? static_cast<uint8_t *>(IOMallocData(bytes)) : nullptr;
+        int rc = copy && mapWindow(low, metadata, asteroids_remote::kMetadataMax, kIOMapWriteCombineCache) ? 0 : -12;
+        if (!rc && qcom_mdt_metadata(&image.mdt, fileRead, image.file, copy, bytes)) rc = -5;
+        if (!rc) memcpy(const_cast<uint8_t *>(low.va), copy, bytes);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (copy) IOFreeData(copy, bytes);
+        unmap(low);
+        if (rc) return rc;
+        if (!scmOk(scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), pas, metadata, 0))) return -1;
+        if (image.mdt.relocatable &&
+            !scmOk(scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), pas, base, qcom_mdt_span(&image.mdt))))
+            return -2;
+        return 0;
+    }
     image.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, bytes,
                                                                  0xfffffffffffff000ull);
     if (!image.meta || image.meta->prepare() != kIOReturnSuccess) return -12;
@@ -437,6 +465,7 @@ void serviceGlink() {
 void service(uint32_t bits) {
     if (bits & kEvAop) qcom_qmp_step(&gQmp);
     if (bits & (kEvWpss | kEvSend)) asteroids_wpss_service();
+    if (bits & (kEvModem | kEvSend)) asteroids_modem_service();
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
 }
@@ -660,7 +689,7 @@ bool startGlink() {
 
 // asteroids: the VPU's rails (asteroids_video_rails), voted here because this thread owns the TCS and the WPSS's votes of cx and mx. The
 // MM1 bus clock goes with them: a BCM with an enable mask (Linux milos.c bcm_mm1): commit, valid, vote 1.
-uint32_t gVideoRails, gWpssRails[2];
+uint32_t gVideoRails, gWpssRails[2], gModemCx;
 volatile uint32_t gVideoAsk;      // the level asked for; 0: nothing asked
 volatile int32_t gVideoAnswer;    // 1: none yet
 void voteVideo() {
@@ -691,13 +720,14 @@ void adspThread(void *, wait_result_t) {
     if (mode < 2 || !start() || !startGlink()) return;
     asteroids_wpss_run();  // asteroids: the WiFi processor, with wifi=2 or more (WpssProbe.cpp); returns at once without it
     asteroids_wpss_decided = 1;
+    asteroids_modem_run();   // asteroids: the modem, with modem=1 or more (ModemProbe.cpp)
     // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
     // a send waits for an intent or FIFO room (then it looks again every second).
     for (;;) {
         voteVideo();
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-        pending |= asteroids_wpss_pending() != 0;
+        pending |= asteroids_wpss_pending() != 0 || asteroids_modem_pending() != 0;
         service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
     }
 }
@@ -728,7 +758,7 @@ int qmp(const char *message) {
     if (!::waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {qcom_qmp_abandon(&gQmp); return -60;}
     return 0;
 }
-int voteRails(const char *a, const char *b, uint32_t level_a, uint32_t level_b) {
+int voteRails(const char *a, const char *b, uint32_t level_a, uint32_t level_b, bool *seen) {
     QcomRpmhResource ra, rb;
     uint32_t ia = 0, ib = 0;
     if (!gDb || !gDbRead) return -19;
@@ -737,10 +767,15 @@ int voteRails(const char *a, const char *b, uint32_t level_a, uint32_t level_b) 
     if (!strcmp(a, "cx.lvl") && !strcmp(b, "mx.lvl")) {
         gWpssRails[0] = level_a; gWpssRails[1] = level_b;
         if (level_a < gVideoRails) level_a = gVideoRails;
+        if (level_a < gModemCx) level_a = gModemCx;
         if (level_b < gVideoRails) level_b = gVideoRails;
+    } else if (!strcmp(a, "cx.lvl") && !strcmp(b, "mss.lvl")) {   // the modem's
+        gModemCx = level_a;
+        if (level_a < gVideoRails) level_a = gVideoRails;
+        if (level_a < gWpssRails[0]) level_a = gWpssRails[0];
     }
     if (qcom_rpmh_level_index(&ra, level_a, &ia) || qcom_rpmh_level_index(&rb, level_b, &ib)) return -22;
-    return voteResources(ra, rb, ia, ib, nullptr);
+    return voteResources(ra, rb, ia, ib, seen);
 }
 // A VRM regulator (cmd-db name, e.g. "smpb3") on at mv millivolts: one active request for its voltage (+0) and enable (+4) words.
 int voteVrm(const char *name, uint32_t mv) {
@@ -751,14 +786,30 @@ int voteVrm(const char *name, uint32_t mv) {
     e.address = r.address + 4;
     return voteResources(r, e, mv, 1, nullptr);
 }
-int pasBoot(const char *path, uint32_t pas, uint64_t base, uint64_t size, int32_t *kib, int32_t *scm_x0) {
+uint8_t *shareWithModem(uint64_t pa, uint32_t bytes, uint64_t table_pa, int32_t *answer) {
+    Window table = {}, shared = {};
+    if (!mapWindow(table, table_pa, 0x4000, kIOMapWriteCombineCache)) return nullptr;
+    uint32_t words[QCOM_SCM_SHARE_BYTES / 4];
+    uint64_t call[6];
+    qcom_scm_share(call, words, table_pa, pa, bytes);
+    memcpy(const_cast<uint8_t *>(table.va), words, sizeof words);
+    __asm__ volatile("dsb sy" ::: "memory");
+    const ScmResult r = scmCall(call);
+    *answer = (int32_t)(r.x0 ? r.x0 : (int64_t)r.x1);
+    unmap(table);
+    if (!scmOk(r) || !mapWindow(shared, pa, bytes, kIOMapWriteCombineCache)) return nullptr;
+    bzero(const_cast<uint8_t *>(shared.va), bytes);
+    __asm__ volatile("dsb sy" ::: "memory");
+    return const_cast<uint8_t *>(shared.va);   // for good: the modem keeps its access until the phone restarts
+}
+int pasBoot(const char *path, uint32_t pas, uint64_t base, uint64_t size, int32_t *kib, int32_t *scm_x0, uint64_t metadata) {
     static Image image;  // a few KiB of header table: static, as the DSP's two
     bzero(&image, sizeof image);
     int rc = sheng_fw_open(path, &image.file, &image.size);
     if (rc) {image.file = nullptr; return -1;}
     if (kib) *kib = (int32_t)(image.size >> 10);
     if (qcom_mdt_parse(&image.mdt, image.size, fileRead, image.file)) {release(image); return -2;}
-    rc = authenticateHeader(image, pas, base);
+    rc = authenticateHeader(image, pas, base, metadata);
     if (scm_x0) *scm_x0 = native_adsp_stats[13];
     if (rc) {release(image); return rc == -1 || rc == -12 || rc == -5 ? -3 : -4;}
     if (loadSegments(image, base, size)) {pasShutdown(pas); release(image); return -5;}

@@ -596,7 +596,7 @@ for header in ('ShengGmuVotesSource.h', 'ShengGmuCommandDbSource.h', 'ShengGmuSo
                'ShengZapFirmware.h'):
     require((gmu_gen / header).is_file(), 'build/sheng-gmu/' + header + ' is missing; run prepare-asteroids-gmu-votes.py and prepare-asteroids-gmu.py first')
 vote_flags = ('-I', str(KITS), '-I', str(soc_kit), '-I', str(hfi_kit), '-I', str(gmu_gen))
-for stem, extra in [('CpuFreqProbe', ('-Os',)), ('CpuTopProbe', ()), ('PanelProbe', ()), ('AdspProbe', ()), ('WpssProbe', ()), ('BatteryProbe', ()), ('ButtonProbe', ()), ('TouchState', ()),
+for stem, extra in [('CpuFreqProbe', ('-Os',)), ('CpuTopProbe', ()), ('PanelProbe', ()), ('AdspProbe', ()), ('WpssProbe', ()), ('ModemProbe', ('-Os',)), ('BatteryProbe', ()), ('ButtonProbe', ()), ('TouchState', ()),
                     ('AsteroidsAudioProbe', ('-I', str(KITS), '-I', str(tfa_gen), '-Os')),   # -Os: native code ends one page below the collection's __DATA (ActivityRecorder.c)
                     ('AsteroidsTouchProbe', ('-I', str(geni), '-I', str(KITS))),
                     ('GpuPowerProbe', adreno_flags + vote_flags + ('-Os',))]:   # -Os: mostly one-time bring-up; the code window has no slack
@@ -629,7 +629,7 @@ smmu_sources = sorted(smmu4k.glob('ArmSmmu4K*.c')) + [pm4 / 'AdrenoPM4.c']
 vote_sources = [KITS / 'ShengGmuVotes.c', soc_kit / 'ShengGmuCommandDb.c', hfi_kit / 'AdrenoHfiVotes.c', hfi_kit / 'AdrenoHfiStartup.c',
                 hfi_kit / 'AdrenoHfi.c', soc_kit / 'ShengGmu.c', hfi_kit / 'AdrenoFirmware.c']
 kit_sources = [geni / 'GeniSpi.c', KITS / 'QcomRpmh.c'] + \
-    [KITS / (n + '.c') for n in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp',
+    [KITS / (n + '.c') for n in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ModemServices', 'ModemStorage', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp',
                                  'ShengBattmgr', 'ShengGpr', 'ShengAudioReach', 'GeniI2c', 'AsteroidsTfa9873', 'SafeRead')]
 for sources_, extra, tag in ((smmu_sources, ('-I', str(smmu4k), '-I', str(pm4)), 'kit'), (vote_sources, vote_flags, 'kit'),
                              (kit_sources, ('-I', str(geni), '-I', str(KITS), '-I', str(tfa_gen)), 'board')):
@@ -716,7 +716,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.c', KITS / 'BluetoothFirmware.h', KITS / 'WcnPower.h',
            KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', KITS / 'Sm7635VideoCc.c', KITS / 'Sm8550AppsSmmu.c', KITS / 'ShengScm.h',
            KITS / 'AppsSmmuLock.h', KITS / 'AsteroidsGeniUart.c', KITS / 'AsteroidsGeniUart.h',
-           *kit_sources, *[KITS / (stem + '.cpp') for stem in ('CpuFreqProbe', 'CpuTopProbe', 'PanelProbe', 'AdspProbe', 'WpssProbe', 'BatteryProbe', 'ButtonProbe',
+           *kit_sources, *[KITS / (stem + '.cpp') for stem in ('CpuFreqProbe', 'CpuTopProbe', 'PanelProbe', 'AdspProbe', 'WpssProbe', 'ModemProbe', 'BatteryProbe', 'ButtonProbe',
                                                                'TouchState', 'AsteroidsAudioProbe', 'AsteroidsTouchProbe', 'GpuPowerProbe',
                                                                'AsteroidsBacklight', 'ShengAudioService', 'ShengBattery')],
            KITS / 'LegacyDisplayStubs.c', KITS / 'GpuPowerBoard.h', tfa_gen / 'AsteroidsTfaConfig.h']

@@ -28,6 +28,30 @@ static inline uint32_t qcom_scm_args(unsigned count, unsigned t0, unsigned t1, u
     return (count & 0xf) | (t0 & 3) << 4 | (t1 & 3) << 6 | (t2 & 3) << 8;
 }
 
+/* Memory given to more owners (service 12): from Linux alone to Linux and the modem, both to read and write, as Linux shares the modem's
+ * storage buffer. The three lists the call reads, and its arguments past the third, go into table (QCOM_SCM_SHARE_BYTES, 64-byte aligned,
+ * at table_pa); x gets the call. */
+#define QCOM_SCM_SVC_MP 0x0cu
+#define QCOM_SCM_MP_ASSIGN 0x16u
+#define QCOM_SCM_VMID_HLOS 3u
+#define QCOM_SCM_VMID_MODEM 15u
+#define QCOM_SCM_SHARE_BYTES 320u
+static inline void qcom_scm_share(uint64_t x[6], uint32_t table[QCOM_SCM_SHARE_BYTES / 4], uint64_t table_pa, uint64_t pa, uint64_t bytes)
+{
+    const uint64_t map = table_pa + 64, owners = table_pa + 128, more = table_pa + 256;
+    for (unsigned i = 0; i < QCOM_SCM_SHARE_BYTES / 4; ++i) table[i] = 0;
+    table[0] = QCOM_SCM_VMID_HLOS;
+    table[16] = (uint32_t)pa; table[17] = (uint32_t)(pa >> 32); table[18] = (uint32_t)bytes; table[19] = (uint32_t)(bytes >> 32);
+    table[32] = QCOM_SCM_VMID_HLOS; table[33] = 6;    /* read and write; then a context, its size and a spare word: none */
+    table[38] = QCOM_SCM_VMID_MODEM; table[39] = 6;
+    table[64] = 4;                                    /* arguments four to seven: the size of the first list, ... */
+    table[66] = (uint32_t)owners; table[67] = (uint32_t)(owners >> 32);
+    table[68] = 48;
+    x[0] = qcom_scm_fn(QCOM_SCM_SVC_MP, QCOM_SCM_MP_ASSIGN);
+    x[1] = qcom_scm_args(7, QCOM_SCM_RO, QCOM_SCM_VAL, QCOM_SCM_RO) | QCOM_SCM_RO << 12;   /* the rest are values */
+    x[2] = map; x[3] = 16; x[4] = table_pa; x[5] = more;
+}
+
 /* IPCC (the inter-processor doorbells): a doorbell id is client << 16 | signal. */
 #define QCOM_IPCC_SEND 0x0cu
 #define QCOM_IPCC_RECV_ID 0x10u

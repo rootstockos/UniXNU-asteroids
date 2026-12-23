@@ -12,6 +12,8 @@
 namespace asteroids_remote {
 // IPCC client of the WPSS (qcom,ipcc mboxes <&ipcc_mproc 0x18 ...> in the 3a's devicetree).
 constexpr uint32_t kIpccWpss = 24;
+// IPCC client of the modem (MPSS).
+constexpr uint32_t kIpccModem = 2;
 // Rings client:signal; enables the receive of client:signal.
 void ring(uint32_t client, uint32_t signal);
 void enableDoorbell(uint32_t client, uint32_t signal);
@@ -24,11 +26,16 @@ volatile uint8_t *item(const QcomSmemPartition &part, uint16_t id, uint32_t *siz
 // One message to the AOSS (the open QMP channel of the DSP bring-up); 0 when the AOSS took it within a second.
 int qmp(const char *message);
 // Votes two RPMh ARC resources (cmd-db names) to the levels given (RPMh level values; 0 drops the vote). 0 or a negative error.
-int voteRails(const char *a, const char *b, uint32_t level_a, uint32_t level_b);
+int voteRails(const char *a, const char *b, uint32_t level_a, uint32_t level_b, bool *seen = nullptr);
 // A PAS image: firmware path (as sheng_fw_open takes it), authenticated, its segments loaded into base/size, then started.
-// Returns 0, or -step (1 open, 2 parse, 3 init_image, 4 mem_setup, 5 load, 6 auth_and_reset); *kib gets the file size in KiB.
-int pasBoot(const char *path, uint32_t pas, uint64_t base, uint64_t size, int32_t *kib, int32_t *scm_x0);
+// Returns 0, or -step (1 open, 2 parse, 3 init_image, 4 mem_setup, 5 load, 6 auth_and_reset); *kib gets the file size in KiB. metadata: the
+// physical address of reserved memory for the image's metadata (kMetadataMax bytes), 0 for a buffer of XNU's (above 4 GiB).
+constexpr uint64_t kMetadataMax = 0x100000;
+int pasBoot(const char *path, uint32_t pas, uint64_t base, uint64_t size, int32_t *kib, int32_t *scm_x0, uint64_t metadata = 0);
 void pasShutdown(uint32_t pas);
+// Reserved memory made the modem's too, zeroed and mapped for good; null when refused (*answer: the secure world's). table_pa: a reserved
+// 16 KiB page for the call's lists.
+uint8_t *shareWithModem(uint64_t pa, uint32_t bytes, uint64_t table_pa, int32_t *answer);
 // A VRM regulator (cmd-db name) on at mv millivolts (an active vote); 0 or a negative error.
 int voteVrm(const char *name, uint32_t mv);
 // From any thread: makes the thread call asteroids_wpss_service() soon.
@@ -41,4 +48,8 @@ extern "C" volatile int asteroids_wpss_decided;   // 1 once that has returned
 extern "C" int asteroids_wifi_sleep_clock(void);   // AsteroidsWifi.cpp: PMK8550 GPIO5, the WCN's 32 kHz sleep clock
 extern "C" void asteroids_wpss_service(void);
 extern "C" int asteroids_wpss_pending(void);
+// ModemProbe.cpp, linked the same way.
+extern "C" void asteroids_modem_run(void);
+extern "C" void asteroids_modem_service(void);
+extern "C" int asteroids_modem_pending(void);
 #endif
