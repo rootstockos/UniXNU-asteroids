@@ -447,7 +447,12 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 # The render server composites in 8-bit BGRA (see the iPadOS 27 payload): the iPhone17,4 cache has QuartzCore's
 # IOMFBDisplay::framebuffer_pixel_format branch at the same place (0x184461928, dyld_shared_cache_arm64e.01 file offset 0x4061928, checked
 # 2026-11-13 in the D48 SystemOS cryptex 043-69270-710).
-text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5"]
+# Weather's Moon view asks for a wide-colour (BGR10_XR_sRGB) layer when WeatherUI's -[MetalDeviceInfo supportXR10] says so, which is a
+# constant YES; NativeMetal has no XR10 formats on iOS and says NO to supportsExtendedXR10Formats, so CAMetalLayer raised "unsupported
+# extended range format" and Weather died on scrolling to it. The method returns NO instead (dyld_shared_cache_arm64e.28 file offset
+# 0x39663f0, mov w0, #1 -> mov w0, #0) and the view takes 8-bit sRGB.
+text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5",
+               "dyld_shared_cache_arm64e.28,39663f0,20008052,00008052"]
 kernel_args = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
                "ml-timeout-lock-panic-scale=40", "armcpu-diagnostics=1", "native-source-storage=1", "native-ufs-root=1",
                "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=0", "offline-legacy-register=1", "offline-legacy-gop=1",
