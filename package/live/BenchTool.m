@@ -10,23 +10,31 @@
 //                                  the GPU governor's settings for that long (levels: 3 = 510, 6 = 763, 7 = 895, 8 = 960, 9 = 1050 MHz;
 //                                  boost level 0: the ceiling; UP and TARGET in %). "governor 0" goes back to the image's own, "governor"
 //                                  shows what is in force
+//   count PROCESS where|often SECONDS
+//                                  where the time of its main thread goes, from the cores' own counters (package/ThreadCounters.h). While it
+//                                  is on, "measure" writes every stretch of app code from the gesture to 600 ms after the finger lifts.
+//                                  "count 0" ends it, "count" shows the counters and what each core says, "count cost" what it costs here
 //   wake                           display on and past a lock screen without a passcode; fails if it stays locked
 //   awake SECONDS                  keep system and display awake that long: power assertions, and a tap on the status bar if nothing
 //                                  touched the screen for 20 s. Ends with this program
 //   run FILE                       the lines of FILE, awake; one line of JSON per measured gesture:
 //       measure LABEL ROUND WINDOW_MS APP|- tap|swipe ...    APP: the process that must be in front afterwards, -: none of the kind
-//       tap|swipe|key ...     sleep MS     pin ...     governor ...     wake
+//       tap|swipe|key ...     sleep MS     pin ...     governor ...     count ...     wake
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <mach/mach_time.h>
 #include <notify.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 #include "BenchProbe.h"
+#include "ThreadCounters.h"
 
 int proc_name(int pid, void *buffer, uint32_t size);
+struct counts { struct counts_state s; struct counts_stretch ring[COUNTS_RING]; uint32_t after; };
 #ifdef BENCH_STANDIN
 #include "bench_standin.h"        // tests/run.sh: a pretended kernel and screen, to test this program on the build Mac
 #else
@@ -39,6 +47,22 @@ static int kernel_stats(struct bench_stats *s) {
     if (size == sizeof *s && s->version == BENCH_VERSION && s->size == sizeof *s) return 0;
     errno = EPROTONOSUPPORT;
     return -1;
+}
+static int kernel_counts(struct counts *c) {
+    size_t size = sizeof *c;
+    if (sysctlbyname("kern.bench_counters", c, &size, NULL, 0)) return -1;
+    if (size == sizeof *c && c->s.version == COUNTS_VERSION && c->s.size == sizeof c->s && c->s.ring == COUNTS_RING) return 0;
+    errno = EPROTONOSUPPORT;
+    return -1;
+}
+int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int size);
+// The thread a process began with: thread numbers only grow.
+static uint64_t main_thread(int pid) {
+    static uint64_t ids[4096];
+    const int n = proc_pidinfo(pid, 28 /* PROC_PIDLISTTHREADIDS */, 0, ids, sizeof ids) / (int)sizeof *ids;
+    uint64_t first = 0;
+    for (int i = 0; i < n; ++i) if (ids[i] && (!first || ids[i] < first)) first = ids[i];
+    return first;
 }
 // A darwin notification's value: what SpringBoard says about its lock screen. -1 unknown.
 static int told(const char *name) {
@@ -192,6 +216,116 @@ static void list32(const char *name, const uint32_t *after, const uint32_t *befo
     for (int i = 0; i < n; ++i) printf("%s%u", i ? "," : "", after[i] - (before ? before[i] : 0));
     printf("]");
 }
+static const struct counts_group *counting;      // the group `count` turned on
+static struct counts counted;
+static bool counts(void) {                       // false: errno says why
+    if (!kernel_counts(&counted)) return true;
+    const int error = errno;
+    fprintf(stderr, "kern.bench_counters: %s\n", errno == ENXIO ? "nothing counted since the start" : errno == ENOENT || errno == ENOTSUP ? "this image's kernel cannot count" : strerror(errno));
+    errno = error;
+    return false;
+}
+static int count_order(uint64_t tid, const struct counts_group *group, uint32_t lease_ms) {
+    struct counts_order o = {.version = COUNTS_VERSION, .tid = tid, .lease_ms = tid ? lease_ms : 0};
+    if (tid) memcpy(o.events, group->events, sizeof o.events);
+    if (!kernel_set("kern.bench_counters", &o, sizeof o)) return 0;
+    fprintf(stderr, "kern.bench_counters: %s\n", errno == ENOENT || errno == ENOTSUP ? "this image's kernel cannot count" : strerror(errno));
+    return 1;
+}
+// Ends the counting. Settings that somebody changed in between make the numbers worthless.
+static int count_end(void) {
+    if (!counting) return 0;
+    counting = NULL;
+    if (count_order(0, NULL, 0)) return 1;
+    if (!counts()) return errno != ENXIO;
+    int error = 0;
+    for (unsigned i = 0; i < COUNTS_CPUS; ++i) if (counted.s.status[i] == COUNTS_CHANGED) { fprintf(stderr, "core %u: %s\n", i, counts_status_text(COUNTS_CHANGED)); error = 1; }
+    return error;
+}
+static double call_ns(void) {                    // the smallest way into the kernel and back, the best of five
+    double best = 1e9;
+    for (int k = 0; k < 5; ++k) {
+        const uint64_t start = now_ns();
+        for (int i = 0; i < 40000; ++i) (void)getppid();
+        best = MIN(best, (now_ns() - start) / 40000.);
+    }
+    return best;
+}
+static int count_cost(void) {
+    uint64_t me = 0;
+    pthread_threadid_np(NULL, &me);
+    if (count_order(0, NULL, 0)) return 1;
+    const double off = call_ns();
+    if (count_order(UINT64_MAX, &counts_groups[0], 60000)) return 1;     // nobody has this number
+    const double other = call_ns();
+    if (count_order(me, &counts_groups[0], 60000)) return 1;
+    const double self = call_ns();
+    if (count_order(0, NULL, 0)) return 1;
+    printf("a system call: %.0f ns off, %.0f ns while another thread is counted, %.0f ns in the counted thread\n", off, other, self);
+    return 0;
+}
+static int count(char **word, int words) {
+    if (words == 1) {
+        if (!counts()) return 1;
+        printf("counting %s, %u s left, %u stretches\n", counted.s.tid ? "on" : "off", counted.s.lease_ms / 1000, counted.s.count);
+        for (unsigned g = 0; g < COUNTS_GROUPS; ++g) {
+            printf("%s%s\n", counts_groups[g].name, memcmp(counted.s.events, counts_groups[g].events, sizeof counted.s.events) ? "" : " (the last one asked for)");
+            for (unsigned i = 0; i < COUNTS_EVENTS; ++i) printf("  0x%04x %-24s %s\n", counts_groups[g].events[i], counts_groups[g].names[i], counts_groups[g].meanings[i]);
+        }
+        for (unsigned i = 0; i < COUNTS_CPUS; ++i) printf("core %u, id %08x: %s\n", i, counted.s.cpu_id[i], counts_status_text(counted.s.status[i]));
+        return 0;
+    }
+    if (words == 2 && !strcmp(word[1], "0")) { counting = &counts_groups[0]; return count_end(); }
+    if (words == 2 && !strcmp(word[1], "cost")) return count_cost();
+    const struct counts_group *group = NULL;
+    for (unsigned g = 0; words == 4 && g < COUNTS_GROUPS; ++g) if (!strcmp(word[2], counts_groups[g].name)) group = &counts_groups[g];
+    const int seconds = words == 4 ? atoi(word[3]) : 0;
+    if (!group || seconds < 1 || seconds > (int)COUNTS_MAX_LEASE_MS / 1000) { fprintf(stderr, "count PROCESS where|often SECONDS (up to %u), count 0, count cost or count\n", COUNTS_MAX_LEASE_MS / 1000); return 64; }
+    const int n = priorities(rows, 4096);
+    int pid = 0;
+    for (int i = 0; i < n; ++i) {
+        char name[64] = {0};
+        if (proc_name(rows[i].pid, name, sizeof name) > 0 && !strcmp(name, word[1])) pid = rows[i].pid;
+    }
+    const uint64_t tid = pid ? main_thread(pid) : 0;
+    if (!tid) { fprintf(stderr, "no process %s\n", word[1]); return 1; }
+    if (count_order(tid, group, seconds * 1000)) return 1;
+    counting = group;
+    if (!counts()) return 1;
+    for (unsigned i = 0; i < COUNTS_CPUS; ++i) if (counted.s.status[i] != COUNTS_READY) fprintf(stderr, "core %u: %s\n", i, counts_status_text(counted.s.status[i]));
+    return 0;
+}
+// The stretches of app code from `from` to `to`: [start, length, core, counted, kernel time before it, cycles, six events], in ns from `zero`;
+// the kernel time counts from the first one listed.
+static bool stretches(uint64_t from, uint64_t to, uint64_t zero) {
+    static mach_timebase_info_data_t base;
+    if (!base.denom) mach_timebase_info(&base);
+    #define NS(t) ((uint64_t)((__uint128_t)(t) * base.numer / base.denom))
+    if (!counts()) return false;
+    const uint32_t before = counted.s.count, after = counted.after;
+    printf(",\"counts\":{\"group\":\"%s\",\"on\":%s", counting->name, counted.s.tid ? "true" : "false");
+    printf(",\"events\":[");
+    for (unsigned i = 0; i < COUNTS_EVENTS; ++i) printf("%s%u", i ? "," : "", counted.s.events[i]);
+    printf("]");
+    list32("status", counted.s.status, NULL, COUNTS_CPUS); list32("cpu_id", counted.s.cpu_id, NULL, COUNTS_CPUS);
+    printf(",\"stretches\":[");
+    bool some = false;
+    uint64_t kernel = 0;
+    for (uint32_t n = after > COUNTS_RING ? after - COUNTS_RING : 0; n < before; ++n) {
+        const struct counts_stretch *s = &counted.ring[n % COUNTS_RING];
+        if (!counts_whole(n, before, after, s->number)) continue;
+        const uint64_t start = NS(s->start), length = NS(s->length);
+        if (start + length < from || start > to) continue;
+        if (!some) kernel = s->kernel;
+        printf("%s[%lld,%llu,%u,%u,%llu,%u", some ? "," : "", (long long)(start - zero), length, s->cpu, s->counted, NS(s->kernel - kernel), s->cycles);
+        for (unsigned i = 0; i < COUNTS_EVENTS; ++i) printf(",%u", s->events[i]);
+        printf("]"); some = true;
+    }
+    const struct counts_stretch *oldest = &counted.ring[(after + 1) % COUNTS_RING];
+    printf("],\"lost\":%s}", after >= COUNTS_RING && NS(oldest->start) > from ? "true" : "false");
+    return true;
+}
+
 static void list64(const char *name, const uint64_t *after, const uint64_t *before, int n) {
     printf(",\"%s\":[", name);
     for (int i = 0; i < n; ++i) printf("%s%llu", i ? "," : "", after[i] - (before ? before[i] : 0));
@@ -284,9 +418,10 @@ static int measure(char **word, int words) {
     frames("shown_us", after.present_ns, after.presents, start, zero);
     frames("submitted_us", after.submit_ns, after.submits, start, zero);
     jobs(&after, start, zero);
+    const bool complete = !counting || stretches(zero, (start ? end : zero) + 600000000ull, zero);
     printf("}\n");
     fflush(stdout);
-    return 0;
+    return complete ? 0 : 1;
 }
 
 static void let_go(int number) {
@@ -294,6 +429,7 @@ static void let_go(int number) {
     struct bench_governor g = {.version = BENCH_VERSION};
     kernel_set("kern.bench_pin", &p, sizeof p);
     kernel_set("kern.bench_governor", &g, sizeof g);
+    if (counting) { struct counts_order o = {.version = COUNTS_VERSION}; kernel_set("kern.bench_counters", &o, sizeof o); }
     _exit(128 + number);
 }
 static int one(char **word, int words) {
@@ -302,6 +438,7 @@ static int one(char **word, int words) {
     if (!strcmp(word[0], "sleep") && words == 2) { pause_ms(MIN(atof(word[1]), 60000)); return 0; }
     if (!strcmp(word[0], "pin")) return pin(word, words);
     if (!strcmp(word[0], "governor")) return governor(word, words);
+    if (!strcmp(word[0], "count")) return count(word, words);
     if (!strcmp(word[0], "wake")) return wake();
     return play(word, words, &s);
 }
@@ -322,6 +459,7 @@ static int run_file(const char *path) {
     fclose(file);
     char *off[] = {"pin", "0"}, *own[] = {"governor", "0"};
     pin(off, 2); governor(own, 2);
+    if (count_end() && !error) error = 1;
     return error;
 }
 
@@ -340,9 +478,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!strcmp(verb, "stats")) { if (!stats(&s)) return 1; printf("{"); counters(NULL, &s); printf("}\n"); return 0; }
     if (!strcmp(verb, "awake") && argc == 3 && atoi(argv[2]) > 0) return awake(MIN(atoi(argv[2]), 7200));
     if (!strcmp(verb, "run") && argc == 3) return run_file(argv[2]);
-    if (!strcmp(verb, "tap") || !strcmp(verb, "swipe") || !strcmp(verb, "key") || !strcmp(verb, "pin") || !strcmp(verb, "governor") || !strcmp(verb, "wake"))
+    if (!strcmp(verb, "tap") || !strcmp(verb, "swipe") || !strcmp(verb, "key") || !strcmp(verb, "pin") || !strcmp(verb, "governor") || !strcmp(verb, "count") || !strcmp(verb, "wake"))
         return one(argv + 1, argc - 1);
     fprintf(stderr, "usage: bench state | stats | tap X Y [MS] | swipe X1 Y1 X2 Y2 MS [HOLD] | key home|power|up|down | "
-                    "pin GPU CPU0 CPU4 CPU7 SECONDS | pin 0 | governor [0 | BOOST_LEVEL BOOST_MS FLOOR CEILING UP TARGET SECONDS] | wake | awake SECONDS | run FILE\n");
+                    "pin GPU CPU0 CPU4 CPU7 SECONDS | pin 0 | governor [0 | BOOST_LEVEL BOOST_MS FLOOR CEILING UP TARGET SECONDS] | count [PROCESS where|often SECONDS | 0 | cost] | wake | awake SECONDS | run FILE\n");
     return 64;
 }}

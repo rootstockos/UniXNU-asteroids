@@ -6,6 +6,7 @@
 //   kern.bench_pin    write struct bench_pin: hold the clocks for lease_ms; all zero goes back to automatic at once.
 //   kern.bench_governor  write struct bench_governor: the GPU governor's settings for lease_ms; all zero goes back to the boot's at once.
 //   kern.bench_stats  read struct bench_stats.
+//   kern.bench_counters  where one thread's time goes (ThreadCounters.h).
 #ifndef ASTEROIDS_BENCH_PROBE_H
 #define ASTEROIDS_BENCH_PROBE_H
 #include <stdbool.h>

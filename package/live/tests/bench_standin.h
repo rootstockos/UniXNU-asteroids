@@ -1,6 +1,9 @@
+// Counting is pretended too: a millisecond is 700 us of app code, 100 us in the kernel and 200 us asleep, see kernel_counts. COUNTS_REFUSED=1: no
+// counters; COUNTS_CHANGED=1: somebody changed them; COUNTS_OLD=1: a kernel without them; COUNTS_NONE=1: no order yet.
 // A pretended phone for BenchTool.m on the build Mac: a thread plays the gestures with the kernel's own player and shows frames at 120 Hz
 // while something moves. BENCH_SLOW=N drops every Nth frame, BENCH_LOCKED=1 and BENCH_FINGER=1 pretend a lock screen and a real finger.
 #include <pthread.h>
+#include <mach/mach_time.h>
 struct priority_entry { pid_t pid; int32_t priority; uint64_t user_data; int32_t limit; uint32_t state; };
 static const struct bench_governor own = {BENCH_VERSION, 0, 1000, 6, 9, 85, 50, 0};
 static struct bench_stats fake = {.governor = {BENCH_VERSION, 0, 1000, 6, 9, 85, 50, 0}};
@@ -49,9 +52,18 @@ static void standin(void) {
     pthread_once(&once, standin_start);
 }
 void standin_start(void) { pthread_t t; pthread_create(&t, NULL, panel, NULL); pthread_create(&t, NULL, screen, NULL); }
+static struct counts_order standin_order;
 static int kernel_set(const char *name, void *value, size_t size) {
     (void)size; standin();
     if (!strcmp(name, "kern.bench_pin")) return 0;
+    if (!strcmp(name, "kern.bench_counters")) {
+        const struct counts_order o = *(struct counts_order *)value;
+        if (knob("COUNTS_OLD")) { errno = ENOTSUP; return -1; }
+        if (!counts_order_valid(&o)) { errno = EINVAL; return -1; }
+        pthread_mutex_lock(&lock); standin_order = o; pthread_mutex_unlock(&lock);
+        fprintf(stderr, "stand-in: count %s, event 0x%x, %u ms\n", o.tid ? "on" : "off", o.events[0], o.lease_ms);
+        return 0;
+    }
     if (!strcmp(name, "kern.bench_governor")) {
         const struct bench_governor g = *(struct bench_governor *)value;
         if (!bench_governor_valid(&g)) { errno = EINVAL; return -1; }
@@ -74,6 +86,40 @@ static int kernel_stats(struct bench_stats *s) {
     s->version = BENCH_VERSION; s->size = sizeof *s; s->now_ns = standin_ns(); s->thermal[2] = 41000; s->thermal[4] = 45000;
     return 0;
 }
+// Stretch n begins n ms after the first contact less 50 ms. One in ten runs on core 2 at 1.2 GHz, the rest on 4 to 7 at 2.4 GHz.
+// Event i takes (i + 1) % of the cycles. The ring keeps the newest ones up to now.
+static int kernel_counts(struct counts *c) {
+    static mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    if (knob("COUNTS_OLD")) { errno = ENOTSUP; return -1; }
+    if (knob("COUNTS_NONE")) { errno = ENXIO; return -1; }
+    memset(c, 0, sizeof *c);
+    pthread_mutex_lock(&lock);
+    const struct counts_order o = standin_order;
+    const uint64_t first = fake.gesture_start_ns ? fake.gesture_start_ns - 50000000 : standin_ns(), now = standin_ns();
+    pthread_mutex_unlock(&lock);
+    #define MACH(ns) ((uint64_t)((__uint128_t)(ns) * base.denom / base.numer))
+    c->s = (struct counts_state){.version = COUNTS_VERSION, .size = sizeof c->s, .tid = o.tid, .ring = COUNTS_RING, .lease_ms = o.lease_ms};
+    memcpy(c->s.events, o.events, sizeof o.events);
+    for (unsigned i = 0; i < COUNTS_CPUS; ++i) {
+        c->s.status[i] = knob("COUNTS_REFUSED") ? COUNTS_REFUSED : knob("COUNTS_CHANGED") && !o.tid && i == 5 ? COUNTS_CHANGED : COUNTS_READY;
+        c->s.cpu_id[i] = i < 4 ? 0x411fd801 : 0x411fd811;
+    }
+    if (!o.tid) return 0;
+    for (uint32_t n = 0; first + n * 1000000ull + 700000 < now; ++n) {
+        struct counts_stretch *s = &c->ring[n % COUNTS_RING];
+        *s = (struct counts_stretch){.start = MACH(first + n * 1000000ull), .length = (uint32_t)MACH(700000), .kernel = MACH(n * 100000ull), .number = n};
+        s->cpu = n % 10 ? 4 + n % 4 : 2; s->counted = c->s.status[s->cpu] == COUNTS_READY;
+        if (s->counted) {
+            s->cycles = s->cpu < 4 ? 840000 : 1680000;
+            for (unsigned i = 0; i < COUNTS_EVENTS; ++i) s->events[i] = s->cycles / 100 * (i + 1);
+        }
+        c->s.count = n + 1;
+    }
+    c->after = c->s.count;
+    return 0;
+}
+static uint64_t main_thread(int pid) { (void)pid; return 77; }
 static int locked(void) { return knob("BENCH_LOCKED"); }
 static int blanked(void) { return 0; }
 static int priorities(struct priority_entry *r, int most) { (void)most; r[0] = (struct priority_entry){.pid = getpid(), .priority = in_app ? 100 : 0}; return 1; }

@@ -5,6 +5,8 @@ cd "$(dirname "$0")"; out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 sed -n '/^static int new_text(/,/^}/p' ../LiveTool.m > "$out/new_text.inc"
 ${CC:-cc} -Wall -Wextra -I"$out" -o "$out/new_text" new_text_host.c && "$out/new_text"
 ${CC:-cc} -Wall -Wextra -fsanitize=undefined,address -o "$out/bench_host" bench_host.c && "$out/bench_host"
+${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -fsanitize=undefined,address -o "$out/counters_host" thread_counters_host.c && "$out/counters_host"
+if command -v qemu-system-aarch64 > /dev/null && command -v ld.lld > /dev/null; then thread_counters_el1/run.sh; else echo "thread counters at EL1: not run here (needs qemu-system-aarch64, ld.lld)"; fi
 ${CXX:-c++} -std=c++17 -O1 -Wall -Wextra -fsanitize=undefined,address -o "$out/dcvs_host" dcvs_host.cpp && "$out/dcvs_host"
 sed 's/volatile uint32_t \*/Reg */g' ../../BootResetCore.h > "$out/BootResetCoreModel.h"
 ${CXX:-c++} -std=c++17 -Wall -Wextra -fsanitize=undefined,address -I"$out" -o "$out/boot_reset_host" boot_reset_host.cpp && "$out/boot_reset_host"
@@ -110,5 +112,28 @@ assert all(len(r["jobs_us"]) >= len(r["shown_us"]) - 2 and all(abs(b - a - 5000)
     done
     "$out/bench" governor | grep -q "governor 0 1000 6 9 85 50: the image's own"
     "$out/bench" stats | grep -q '"governor":\[0,1000,6,9,85,50\],"governor_held":false'
+    printf 'count Preferences where 60\nmeasure app 1 900 Preferences tap 672 1757 60\ncount 0\nmeasure app 2 900 Preferences tap 672 1757 60\n' > "$out/lines"
+    "$out/bench" run "$out/lines" 2> "$out/said" | python3 -c 'import json, sys
+a, b = [json.loads(line) for line in sys.stdin]
+c = a["counts"]; s = c["stretches"]; lift = a["finger_ms"] * 1e6
+assert "counts" not in b and c["group"] == "where" and c["events"] == [0x23, 0x24, 0x815c, 0x8167, 0x815b, 0x4005] and c["status"] == [1] * 8 and not c["lost"] and c["on"]
+assert -1e6 < s[0][0] <= 0 and lift + 598e6 < s[-1][0] <= lift + 601e6 and all(abs(y[0] - x[0] - 1e6) < 200 for x, y in zip(s, s[1:]))
+assert all(abs(x[1] - 700000) < 100 and x[3] == 1 and abs(x[4] - i * 100000) < 100 and x[6:] == [x[5] // 100 * k for k in range(1, 7)] for i, x in enumerate(s))
+assert {x[2] for x in s} == {2, 4, 5, 6, 7}'
+    [ "$(grep -c 'count on, event 0x23, 60000 ms' "$out/said")" = 1 ] && grep 'stand-in: count' "$out/said" | tail -n 1 | grep -q 'count off'
+    printf 'count Preferences often 60\nmeasure app 1 900 Preferences tap 672 1757 60\n' > "$out/lines"       # the end turns it off, too
+    "$out/bench" run "$out/lines" 2> "$out/said" | grep -q '"group":"often","on":true,"events":\[8,53,52,42,33112,33124\]'
+    grep 'stand-in: count' "$out/said" | tail -n 1 | grep -q 'count off'
+    COUNTS_REFUSED=1 "$out/bench" run "$out/lines" 2> "$out/said" | python3 -c 'import json, sys
+c = json.loads(sys.stdin.readline())["counts"]
+assert c["status"] == [3] * 8 and c["stretches"] and all(x[3] == 0 and not any(x[5:]) for x in c["stretches"])'   # times and cores remain
+    grep -q '^core 7: not available: the system register was refused$' "$out/said"
+    if COUNTS_CHANGED=1 "$out/bench" run "$out/lines" > /dev/null 2> "$out/said"; then exit 1; fi; grep -q '^core 5: not usable' "$out/said"
+    if COUNTS_OLD=1 "$out/bench" run "$out/lines" > /dev/null 2> "$out/said"; then exit 1; fi; grep -q 'this image.s kernel cannot count' "$out/said"
+    printf 'count Preferences where 60\nsleep 3000\n' > "$out/lines"; "$out/bench" run "$out/lines" 2> "$out/said" & pid=$!; sleep 1; kill -TERM $pid; wait $pid || true
+    grep stand-in "$out/said" | tail -n 1 | grep -q 'count off'
+    for bad in 'Preferences where 0' 'Preferences where 901' 'Preferences all 60' 'Preferences where' 'cost 1'; do said=0; "$out/bench" count $bad 2>/dev/null || said=$?; if [ $said != 64 ]; then echo "count $bad: $said"; exit 1; fi; done
+    COUNTS_NONE=1 "$out/bench" count 0 2>/dev/null; if COUNTS_NONE=1 "$out/bench" count 2> "$out/said"; then exit 1; fi; grep -q 'nothing counted since the start' "$out/said"
+    "$out/bench" count | grep -q '0x815c STALL_FRONTEND_TLB '; "$out/bench" count cost 2>/dev/null | grep -q '^a system call: [0-9]* ns off, '
     echo "bench program: ok"
 fi
