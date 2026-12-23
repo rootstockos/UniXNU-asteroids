@@ -17,6 +17,9 @@ sed -n '/^#define START_GUARD_PRIORITY/,/^\/\/ end of the start guard/p' ../../B
 sed -n '/^void boot_lab_early/,/^}/p' ../../BenchProbe.c > "$out/early.inc"
 ${CC:-cc} -Wall -Wextra -Werror -fsanitize=undefined,address -I"$out" -o "$out/watchdog_host" watchdog_host.c -lpthread
 "$out/watchdog_host"
+sed -n '/^static const char policy_head/,/^volatile int sheng_watchdog_policy_status/p; /^static const char lite_kept_for_addon/p; /^static int append_job/,/^}/p; /^static int sheng_boot_setup_reset/,/^}/p; /^int sheng_boot_watchdog_policy/,/^}/p' ../../BootWatchdogPolicy.c > "$out/policy.inc"
+${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -Wno-misleading-indentation -fsanitize=undefined,address -I"$out" -o "$out/policy_host" policy_host.c
+"$out/policy_host"
 if [ "$(uname)" = Darwin ]; then   # the phone program against a pretended kernel and screen
     ${CC:-cc} -Wall -Wextra -Werror -fobjc-arc -fsanitize=undefined,address -o "$out/labapp" labapp_host.m -framework Foundation
     "$out/labapp" "$out/phone" 2> "$out/said" || { tail -n 5 "$out/said"; exit 1; }

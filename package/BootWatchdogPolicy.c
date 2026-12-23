@@ -47,7 +47,10 @@ static const char lite_jobs[]=
  // iOS 27 (iPhone17,4), merged1: KeepAlive daemons that exit(0) within seconds, so launchd respawns each every 10 s all boot (about
  // 30 launches apiece): fairplayd.H2 is the iPhone's fairplayd.A2, fskitd cannot hand its mach port to the kernel (no FSKit there),
  // aonsensed asks Wi-Fi for its interface and exits.
- "com.apple.fairplayd.H2,com.apple.filesystems.fskitd,com.apple.aonsensed";
+ "com.apple.fairplayd.H2,com.apple.filesystems.fskitd,com.apple.aonsensed,"
+ // lskdd, the helper for protected video, ends again within a second. From about six minutes after the start, when daily work becomes due,
+ // launchd runs it again every 1.04 s for as long as the phone is on (1158 starts in 20 minutes); its job has ThrottleInterval 0.
+ "com.apple.lskdd";
 static char policy[4096],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 

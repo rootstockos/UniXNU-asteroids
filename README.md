@@ -49,6 +49,7 @@ stays busy (the big cores at 85–90% over a boot); what keeps them busy is not 
   (four boots, 2026-11-15 to 2026-12-02) completed without the panic.
 - Lite mode (`lite=1`) also leaves out `fairplayd.H2`, `fskitd` and `aonsensed` (2026-11-15), which kept relaunching;
   no launchd job relaunched in the next boot.
+  Since 2026-12-23 also `lskdd`, which restarted every second from the sixth minute on. `lite-keep=com.apple.lskdd` starts it again.
 - Upstream (2026-11-30 and 2026-12-02): UniXNU, Adreno740, GopFramebuffer, ArmDTPlatform, ShengUfs, AdrenoFirmware and
   XnuPrelink are merged with upstream (UniXNU 11837dd). Upstream's metal2vulkan asks for host-cached coherent memory,
   which the Adreno 810 lacks (no IO coherence), so without UniXNU's `patches/metal2vulkan/0101` everything was drawn
