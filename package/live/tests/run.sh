@@ -119,6 +119,38 @@ assert rows[0]["front"] == [] and rows[1]["front"] == ["Preferences"]
 assert all(len(r["jobs_us"]) >= len(r["shown_us"]) - 2 and all(abs(b - a - 5000) <= 1 for a, b in r["jobs_us"]) for r in rows)'
     BENCH_FINGER=1 "$out/bench" run "$out/lines" | grep -c '"real_finger":true' | grep -qx 2
     refused env BENCH_LOCKED=1 "$out/bench" run "$out/lines" 2>/dev/null
+    export BENCH_POWER_FILE="$out/power"
+    # wake: DARK LOCKED, how it ends, what it did, its last word. A slow display gets one key; without a display there is no swipe.
+    while read -r dark locked ends keys gestures word; do
+        rm -f "$BENCH_POWER_FILE"; said=0; BENCH_DARK=$dark BENCH_LOCKED=$locked "$out/bench" wake 2> "$out/said" || said=$?
+        did="$said $(grep -c 'stand-in: key, 250 ms, display off' "$out/said" || true) $(grep -c 'stand-in: gesture, 180 ms, display on' "$out/said" || true) $(grep -c stand-in "$out/said" || true)"
+        if [ "$did" != "$ends $keys $gestures $((keys + gestures))" ] || [ "$(grep -v stand-in "$out/said")" != "$word" ]; then echo "wake, display $dark, lock $locked: $did"; cat "$out/said"; exit 1; fi
+    done <<'END'
+0 0 0 0 0
+0 2 0 0 0
+0 1 3 0 0 the phone stays locked: unlock it by hand
+300 0 0 1 0
+2500 2 0 1 1
+300 1 3 1 3 the phone stays locked: unlock it by hand
+60000 0 4 1 0 the display stays off
+60000 2 4 1 0 the display stays off
+END
+    rm -f "$BENCH_POWER_FILE"
+    for key in "power:key, 250 ms" "power 90:key, 90 ms" "up:key, 100 ms" "home:key, 100 ms"; do
+        BENCH_DARK=300 "$out/bench" key ${key%:*} 2> "$out/said"; grep -q "stand-in: ${key#*:}, display off" "$out/said"
+    done
+    # The two presses above were the last ones for 5 s, also for wake and a file of lines; the other keys go on.
+    printf 'key power\n' > "$out/lines"
+    for third in "key power" "key power 1000" wake "run $out/lines"; do
+        said=0; BENCH_DARK=300 "$out/bench" $third 2> "$out/said" || said=$?
+        if [ $said != 64 ] || grep -q 'stand-in: key' "$out/said" || ! grep -q 'not a third press' "$out/said"; then echo "a third press, $third: $said"; cat "$out/said"; exit 1; fi
+    done
+    "$out/bench" key up; "$out/bench" key home
+    sleep 5; "$out/bench" key power; "$out/bench" key power; refused "$out/bench" key power 2>/dev/null
+    printf '\377\377\377\377\377\377\377\177\377\377\377\377\377\377\377\177' > "$BENCH_POWER_FILE"      # times from before a restart
+    "$out/bench" key power
+    refused env BENCH_POWER_FILE="$out/no/such" "$out/bench" key power 2>/dev/null
+    echo "wake, keys: ok"
     refused "$out/bench" swipe 0 0 0 2392 100 2>/dev/null
     refused "$out/bench" pin 1150 0 0 0 10 2>/dev/null
     for kind in pinch pinch-old; do

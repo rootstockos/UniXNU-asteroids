@@ -7,7 +7,9 @@
 //   pinch X Y FROM TO MS [STAY]    two fingers above each other around X, Y; their distance goes from FROM to TO. The lower one lifts
 //                                  first, the upper one stays STAY ms longer. "pinch-old" numbers the fingers from 0 as the touch driver
 //                                  once did, to see its fault next to the repair: the staying finger is lifted at 0,0 and put down again
-//   key home|power|up|down [MS]    one press
+//   key home|power|up|down [MS]    one press, 100 ms, the power key 250: iOS drops a keyboard's power key that is let go within 150 ms
+//                                  (IOHIDKeyboardFilter, LockKeyDelay), and SpringBoard takes 400 ms for a long press. A third press of the
+//                                  power key within 5 s is refused (64): quick presses place an emergency call
 //   pin GPU CPU0 CPU4 CPU7 SECONDS hold clocks in MHz (0: automatic); "pin 0" lets go. The thermal limits stay in force
 //   governor BOOST_LEVEL BOOST_MS FLOOR CEILING UP TARGET SECONDS
 //                                  the GPU governor's settings for that long (levels: 3 = 510, 6 = 763, 7 = 895, 8 = 960, 9 = 1050 MHz;
@@ -17,7 +19,8 @@
 //                                  where the time of its main thread goes, from the cores' own counters (package/ThreadCounters.h). While it
 //                                  is on, "measure" writes every stretch of app code from the gesture to 600 ms after the finger lifts.
 //                                  "count 0" ends it, "count" shows the counters and what each core says, "count cost" what it costs here
-//   wake                           display on and past a lock screen without a passcode; fails if it stays locked
+//   wake                           display on and past a lock screen without a passcode: one press of the power key, up to 4 s for the
+//                                  display, then the swipes. Ends with 4 if the display stays off, with 3 if the phone stays locked
 //   awake SECONDS                  keep system and display awake that long: power assertions, and a tap on the status bar if nothing
 //                                  touched the screen for 20 s. Ends with this program
 //   run FILE                       the lines of FILE, awake; one line of JSON per measured gesture:
@@ -26,10 +29,12 @@
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <mach/mach_time.h>
 #include <notify.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -118,15 +123,38 @@ static bool parse_touch(char **word, int words, struct bench_touch *t) {
         t->ms = atoi(word[5]); t->hold_ms = words > 6 ? atoi(word[6]) : 0;
     } else if (words >= 2 && !strcmp(word[0], "key")) {
         static const char *const names[] = {"home", "power", "up", "down"};
-        t->kind = BENCH_KEY; t->ms = words > 2 ? atoi(word[2]) : 100;
+        t->kind = BENCH_KEY;
         for (int i = 0; i < 4; ++i) if (!strcmp(word[1], names[i])) t->x1 = 1 << i;
+        t->ms = words > 2 ? atoi(word[2]) : t->x1 == BENCH_KEY_POWER ? 250 : 100;
     } else return false;
     return bench_touch_valid(t);
+}
+// iOS places an emergency call after 5, on some settings 3, quick presses of the side button. So the third press within 5 s of the first is
+// refused, whoever asked for the others: each run of this tool leaves the times of the last two in a file. Without the file there is no press.
+static int power_allowed(void) {
+    uint64_t last[2] = {0, 0}, now;
+    const char *path = getenv("BENCH_POWER_FILE") ?: "/private/var/tmp/unixnu-bench-power";
+    const int f = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (f < 0 || flock(f, LOCK_EX)) { fprintf(stderr, "%s: %s: no press without it\n", path, strerror(errno)); if (f >= 0) close(f); return 1; }
+    if (pread(f, last, sizeof last, 0) != sizeof last) last[0] = last[1] = 0;
+    now = now_ns();
+    // A time still to come is from before a restart: the clock begins at the start of the phone.
+    const bool quick = last[0] && last[0] <= now && last[1] <= now && now - last[0] < 5000000000ull;
+    int e = quick ? 64 : 0;
+    if (quick) fprintf(stderr, "not a third press of the power key within 5 s: quick presses place an emergency call\n");
+    else {
+        const uint64_t next[2] = {last[1] <= now ? last[1] : 0, now};
+        if (pwrite(f, next, sizeof next, 0) != sizeof next) { fprintf(stderr, "%s: %s: no press without it\n", path, strerror(errno)); e = 1; }
+    }
+    close(f);
+    return e;
 }
 // Plays one gesture and waits for the finger-up. 0, or an exit status.
 static int play(char **word, int words, struct bench_stats *after) {
     struct bench_touch t;
     if (!parse_touch(word, words, &t)) { fprintf(stderr, "not a gesture on this screen: %s\n", words ? word[0] : ""); return 64; }
+    const int refused = t.kind == BENCH_KEY && t.x1 == BENCH_KEY_POWER ? power_allowed() : 0;
+    if (refused) return refused;
     if (kernel_set("kern.bench_touch", &t, sizeof t)) { fprintf(stderr, "kern.bench_touch: %s\n", strerror(errno)); return 1; }
     if (t.kind == BENCH_KEY) return 0;
     const uint64_t limit = now_ns() + (t.ms + t.hold_ms + 2000ull) * 1000000;
@@ -191,14 +219,21 @@ static void stay_awake(int seconds) {
 }
 static int wake(void) {
     struct bench_stats s;
-    if (blanked() == 1) { char *w[] = {"key", "power"}; const int e = play(w, 2, &s); if (e) return e; pause_ms(1200); }
-    for (int i = 0; i < 3 && locked() == 1; ++i) {
+    if (blanked() == 1) {         // one press only: a second one could switch a slow display off again
+        char *w[] = {"key", "power"};
+        const int e = play(w, 2, &s);
+        if (e) return e;
+        for (const uint64_t end = now_ns() + 4000000000ull; blanked() == 1 && now_ns() < end;) pause_ms(50);
+        if (blanked() != 1) pause_ms(1200);
+    }
+    for (int i = 0; i < 3 && blanked() != 1 && locked() == 1; ++i) {
         char *w[] = {"swipe", "540", "2388", "540", "1000", "180"};
         const int e = play(w, 6, &s);
         if (e) return e;
         pause_ms(1200);
     }
-    if (locked() == 1 || blanked() == 1) { fprintf(stderr, "the phone stays locked: unlock it by hand\n"); return 3; }
+    if (blanked() == 1) { fprintf(stderr, "the display stays off\n"); return 4; }
+    if (locked() == 1) { fprintf(stderr, "the phone stays locked: unlock it by hand\n"); return 3; }
     return 0;
 }
 static int awake(int seconds) {
