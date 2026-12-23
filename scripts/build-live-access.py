@@ -76,15 +76,17 @@ def sdk(name):
 
 def source(name):
     url, commit = SOURCES[name]
-    path = CACHE / f'{name}-{commit[:12]}'
+    patch = LIVE / 'dropbear.patch' if name == 'dropbear' else None
+    # A changed patch gets a folder of its own: the old one would go on without it.
+    path = CACHE / (f'{name}-{commit[:12]}' + (f'-{hashlib.sha256(patch.read_bytes()).hexdigest()[:8]}' if patch else ''))
     if not (path / '.fetched').is_file():
         shutil.rmtree(path, ignore_errors=True)
         path.mkdir(parents=True)
         run('git', 'init', '-q', path)
         run('git', '-C', path, 'fetch', '-q', '--depth=1', url, commit)
         run('git', '-C', path, 'checkout', '-q', '--detach', commit)
-        if name == 'dropbear':
-            run('git', '-C', path, 'apply', LIVE / 'dropbear.patch')
+        if patch:
+            run('git', '-C', path, 'apply', patch)
         (path / '.fetched').touch()
     return path
 
@@ -175,6 +177,8 @@ def compile_all(key, target, output):
         f'CC={cc}', 'CFLAGS=-O2 -w', cwd=path, env=env)
     run('make', '-s', '-j8', 'PROGRAMS=dropbear dropbearkey scp', cwd=path, env=env)
     built.update({f'unixnu-{name}': path / name for name in ('dropbear', 'dropbearkey', 'scp')})
+    if b'kern.start_guard' not in built['unixnu-dropbear'].read_bytes():   # with start-guard= the phone would restart in spite of a login
+        raise SystemExit('the SSH server does not end the start guard')
 
     path = work / 'mksh'
     path.mkdir()

@@ -8,10 +8,25 @@ ${CC:-cc} -Wall -Wextra -fsanitize=undefined,address -o "$out/bench_host" bench_
 ${CXX:-c++} -std=c++17 -O1 -Wall -Wextra -fsanitize=undefined,address -o "$out/dcvs_host" dcvs_host.cpp && "$out/dcvs_host"
 sed 's/volatile uint32_t \*/Reg */g' ../../BootResetCore.h > "$out/BootResetCoreModel.h"
 ${CXX:-c++} -std=c++17 -Wall -Wextra -fsanitize=undefined,address -I"$out" -o "$out/boot_reset_host" boot_reset_host.cpp && "$out/boot_reset_host"
+sed -n '/^enum {GunyahWdtControl/,/^\/\/ Writes "bootloader"/p' ../../BootReset.c | sed 's/__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f))/f = 1000000/' > "$out/watchdog.inc"
+sed -n '/^extern int boot_reset_watchdog_taken/p; /^static void uke_gunyah_wdt_pet_thread/,/^}/p; /^static int uke_gunyah_wdt_started/,/^}/p' ../../BootWatchdogPolicy.c > "$out/pet.inc"
+sed -n '/^#define START_GUARD_PRIORITY/,/^\/\/ end of the start guard/p' ../../BenchProbe.c > "$out/guard.inc"
+${CC:-cc} -Wall -Wextra -Werror -fsanitize=undefined,address -I"$out" -o "$out/watchdog_host" watchdog_host.c -lpthread
+"$out/watchdog_host"
 if [ "$(uname)" = Darwin ]; then   # the phone program against a pretended kernel and screen
     ${CC:-cc} -Wall -Wextra -Werror -fobjc-arc -fsanitize=undefined,address -o "$out/labapp" labapp_host.m -framework Foundation
     "$out/labapp" "$out/phone" 2> "$out/said" || { tail -n 5 "$out/said"; exit 1; }
     ${CC:-cc} -Wall -Wextra -Werror -fobjc-arc -include reboot_standin.h -I../.. -I. -o "$out/live" ../LiveTool.m -framework Foundation -framework CoreGraphics -framework ImageIO -framework IOSurface
+    echo 'static const char *const kCommands[][2] = {{"live", "x"}};' > "$out/live_commands.h"
+    ${CC:-cc} -Wall -Wextra -Werror -Wno-unused-function -I"$out" -o "$out/live_access" live_access_host.c
+    "$out/live_access"
+    [ "$(GUARD=1 "$out/live" start-guard)" = "start guard: waiting for the first ssh login" ]
+    [ "$(GUARD=1 "$out/live" start-guard off)" = "start guard: ended" ]
+    [ "$(GUARD=0 "$out/live" start-guard off)" = "start guard: off" ]
+    GUARD=3 "$out/live" start-guard | grep -q FIRED
+    if GUARD=3 "$out/live" start-guard off 2> "$out/said"; then exit 1; fi; grep -q '^too late' "$out/said"
+    if "$out/live" start-guard 2>/dev/null || GUARD=1 "$out/live" start-guard on 2>/dev/null; then exit 1; fi
+    echo "start guard, live tool: ok"
     "$out/live" boot-cell 2>/dev/null | grep -q '^restart cell: 0x04 (bootloader), writable$'
     [ "$("$out/live" reboot-bootloader 2>&1 >/dev/null)" = "stand-in: order 1
 stand-in: sync
@@ -26,6 +41,7 @@ stand-in: /usr/libexec/unixnu-launchctl reboot system" ]
     "$out/live" panic-restart off 2>&1 | grep -q 'stand-in: order 3'
     if "$out/live" panic-restart 2>/dev/null; then exit 1; fi
     echo "restart into the bootloader: ok"
+    # the crash on purpose: watchdog, then cell, then what will happen, then the one call that unmounts first (0x800 and no other bit)
     if "$out/live" panic-test now > "$out/told" 2> "$out/said"; then exit 1; fi      # the stand-in comes back, so it says it did not work
     [ "$(grep stand-in "$out/said")" = "stand-in: order 4
 stand-in: order 1

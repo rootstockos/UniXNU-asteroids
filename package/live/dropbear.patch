@@ -65,10 +65,20 @@ index 9f12d67..b4c1436 100644
  	if (fd < 0) {
  		dropbear_log(LOG_ERR,
 diff --git a/src/svr-auth.c b/src/svr-auth.c
-index ca19382..8341dd0 100644
+index ca19382..a3468f0 100644
 --- a/src/svr-auth.c
 +++ b/src/svr-auth.c
-@@ -312,27 +312,8 @@ static int checkusername(const char *username, unsigned int userlen) {
+@@ -27,6 +27,9 @@
+ 
+ 
+ #include "includes.h"
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++#endif
+ #include "dbutil.h"
+ #include "session.h"
+ #include "buffer.h"
+@@ -312,27 +315,8 @@ static int checkusername(const char *username, unsigned int userlen) {
  		usershell = "/bin/sh";
  	}
  
@@ -98,7 +108,20 @@ index ca19382..8341dd0 100644
  	TRACE(("matching shell"))
  
  	TRACE(("uid = %d", ses.authstate.pw_uid))
-@@ -505,8 +486,7 @@ void svr_switch_user(void) {
+@@ -455,6 +439,12 @@ void send_msg_userauth_success() {
+ 	/* authdone must be set after encrypt_packet() for 
+ 	 * delayed-zlib mode */
+ 	ses.authstate.authdone = 1;
++#ifdef __APPLE__
++	{	/* Live access: a login ends the start guard (package/BootResetLab.h); kernels without one do not know the name. */
++		int32_t end = 0;
++		(void)sysctlbyname("kern.start_guard", NULL, NULL, &end, sizeof(end));
++	}
++#endif
+ 
+ #if DROPBEAR_SVR_DROP_PRIVS
+ 	/* Drop privileges as soon as authentication has happened. */
+@@ -505,8 +495,7 @@ void svr_switch_user(void) {
  	if (getuid() == 0) {
  
  		if ((setgid(ses.authstate.pw_gid) < 0) ||

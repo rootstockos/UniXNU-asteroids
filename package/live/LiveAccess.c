@@ -16,6 +16,7 @@
 #include <sys/wait.h>
 #include <syslog.h>
 #include <unistd.h>
+#include "../BootResetLab.h"
 #include "live_commands.h"   // generated: {"name", "/usr/libexec/program"} rows
 
 // The build Mac's test (build-live-access.py --host) sets its own paths, listens on 127.0.0.1 and announces to that Mac only.
@@ -71,6 +72,19 @@ static void announce(void) {
     again();
 }
 
+// start-guard (BootResetLab.h): the kernel keeps the time and says when it is over; the restart is the one `live reboot-bootloader` makes.
+static void guard(void) {
+    int32_t state = 0;
+    size_t size = sizeof state;
+    if (sysctlbyname("kern.start_guard", &state, &size, NULL, 0) || size != sizeof state) return;
+    if (state == START_GUARD_WAITING)
+        return dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ guard(); });
+    if (state < START_GUARD_FIRED) return;
+    char *order[] = {PROGRAMS "unixnu-live", "reboot-bootloader", NULL};
+    syslog(LOG_NOTICE, "unixnu live: no login in time, restarting into the bootloader");
+    syslog(LOG_NOTICE, "unixnu live: the restart's answer: %d", run(order));
+}
+
 static void stop(int signal) {
     if (server > 0) kill(server, SIGTERM);
     _exit(signal == SIGTERM ? 0 : 1);
@@ -94,6 +108,7 @@ int main(void) {
     }
     signal(SIGTERM, stop);
     announce();
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ guard(); });
     for (;;) {
         char port[32];
         snprintf(port, sizeof port, LISTEN "%d", LIVE_PORT);

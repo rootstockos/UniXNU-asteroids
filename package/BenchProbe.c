@@ -7,6 +7,7 @@
 #include <sys/systm.h>
 #include <kern/clock.h>
 #include <kern/kalloc.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
@@ -274,7 +275,102 @@ static int bench_stats_sysctl SYSCTL_HANDLER_ARGS {
 	return error;
 }
 
+// start-guard=SECONDS (BootResetLab.h has the states): only for images that run with nobody at the phone.
+extern void IOSleep(unsigned ms);
+extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, int priority, thread_t *thread);
+#define START_GUARD_PRIORITY 95                 // MAXPRI_KERNEL, as the watchdog's own thread
+extern volatile uint32_t boot_reset_stop;       // BootReset.c: no more pings
+extern int boot_reset_watchdog_taken(void);
+static uint32_t guard_state, guard_seconds;
+static uint64_t guard_from;
+
+static bool guard_move(uint32_t from, uint32_t to) {
+	return __atomic_compare_exchange_n(&guard_state, &from, to, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+static void guard_thread(void *parameter, wait_result_t result) {
+#pragma unused(parameter, result)
+	uint64_t fired = 0;
+	for (;; IOSleep(1000)) {
+		const uint64_t now = bench_now_ns();
+		if (fired) {
+			if (now - fired < START_GUARD_GRACE * NSEC_PER_SEC) {
+				continue;
+			}
+			__atomic_store_n(&guard_state, START_GUARD_HELD, __ATOMIC_SEQ_CST);
+			boot_reset_stop = 1;
+			printf("ASTEROIDS START GUARD: still running %u s after the order: %s\n", START_GUARD_GRACE,
 			    boot_reset_watchdog_taken() ? "no more watchdog pings, the hardware restarts the phone within half a minute" : "the watchdog is NOT armed, nothing more to do");
+			return;
+		}
+		if (now - guard_from >= guard_seconds * NSEC_PER_SEC && guard_move(START_GUARD_WAITING, START_GUARD_FIRED)) {
+			fired = now;
+			printf("ASTEROIDS START GUARD: FIRED: no ssh login in %u s, restart into the bootloader ordered\n", guard_seconds);
+		} else if (__atomic_load_n(&guard_state, __ATOMIC_SEQ_CST) != START_GUARD_WAITING) {
+			return;
+		}
+	}
+}
+
+// refused: the restart cell is not marked. A restart would then start the other system.
+static void guard_arm(int refused) {
+	uint32_t seconds = 0;
+	thread_t thread;
+	if (!PE_parse_boot_argn("start-guard", &seconds, sizeof seconds) || !seconds) {
+		return;
+	}
+	if (refused || seconds < START_GUARD_MIN || seconds > START_GUARD_MAX) {
+		printf("ASTEROIDS START GUARD: NOT armed: %s\n", refused ? "the restart cell is not marked" : "start-guard takes 60 to 3600 seconds");
+		return;
+	}
+	guard_seconds = seconds;
+	guard_from = bench_now_ns();
+	__atomic_store_n(&guard_state, START_GUARD_WAITING, __ATOMIC_SEQ_CST);
+	if (kernel_thread_start_priority(guard_thread, NULL, START_GUARD_PRIORITY, &thread) != KERN_SUCCESS) {
+		__atomic_store_n(&guard_state, START_GUARD_OFF, __ATOMIC_SEQ_CST);
+		printf("ASTEROIDS START GUARD: NOT armed: no thread\n");
+		return;
+	}
+	thread_deallocate(thread);
+	printf("ASTEROIDS START GUARD: armed: %u s for the first ssh login\n", seconds);
+}
+
+static int guard_end(const char *who) {
+	if (guard_move(START_GUARD_WAITING, START_GUARD_ENDED)) {
+		printf("ASTEROIDS START GUARD: ended by %s after %llu s\n", who, (bench_now_ns() - guard_from) / NSEC_PER_SEC);
+	}
+	if (__atomic_load_n(&guard_state, __ATOMIC_SEQ_CST) < START_GUARD_FIRED) {
+		return 0;
+	}
+	printf("ASTEROIDS START GUARD: %s came too late, the restart is on its way\n", who);
+	return EBUSY;
+}
+// end of the start guard (tests/run.sh takes it from here)
+
+static int start_guard_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (req->newptr) {
+		int32_t value = 0;
+		if (req->newlen != sizeof value) {
+			return EINVAL;
+		}
+		int error = SYSCTL_IN(req, &value, sizeof value);
+		if (error || value) {
+			return error ? error : EINVAL;
+		}
+		char who[MAXCOMLEN + 1] = "";
+		proc_selfname(who, sizeof who);
+		if ((error = guard_end(who))) {
+			return error;
+		}
+	}
+	const int32_t now = (int32_t)__atomic_load_n(&guard_state, __ATOMIC_SEQ_CST);
+	return SYSCTL_OUT(req, &now, sizeof now);
+}
+
 // mark-bootloader=1: every restart of this run ends in the bootloader, however it comes about, unless the cell cannot be written.
 // panic-restart=1 with it: the watchdog from here on, so that a panic or a hang restarts the phone half a minute later. Only with a marked cell
 // that was read back: a restart into iOS could go round for ever. `phone panic-restart off` ends it.
@@ -294,6 +390,7 @@ void boot_lab_early(void) {
 			printf("ASTEROIDS PANIC RESTART: %s: %s\n", rc ? "NOT armed" : "armed", text);
 		}
 	}
+	guard_arm(refused);
 }
 
 // Without CTLFLAG_LOCKED: the kernel lets one caller in at a time.
@@ -513,6 +610,7 @@ void bench_start(void) {
 	add("bench_governor", CTLFLAG_LOCKED | CTLFLAG_WR, bench_governor_sysctl);
 	add("bench_stats", CTLFLAG_LOCKED | CTLFLAG_RD, bench_stats_sysctl);
 	add("boot_reset", CTLFLAG_RW, boot_reset_sysctl);
+	add("start_guard", CTLFLAG_RW, start_guard_sysctl);
 	add("ubwc_scanout", CTLFLAG_RW, ubwc_scanout_sysctl);
 	add("ui_size", CTLFLAG_RD, ui_size_sysctl);
 	add("ubwc_scan_check", CTLFLAG_RW, ubwc_scan_check_sysctl);

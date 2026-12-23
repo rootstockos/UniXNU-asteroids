@@ -136,6 +136,8 @@ static int panicked(void) {
 }
 // Set around a register access that may never come back (a stuck bus stops one core, not this thread): no pings, so the watchdog bites.
 volatile uint32_t boot_reset_hold;
+// No more pings, for good (the start guard). Not the word above: whoever read a register sets that one back to 0.
+volatile uint32_t boot_reset_stop;
 static void wdt_thread(void *arg, wait_result_t wr) {
   (void)arg; (void)wr;
   uint64_t f = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); if (!f) f = 19200000;
@@ -143,7 +145,7 @@ static void wdt_thread(void *arg, wait_result_t wr) {
   int pinged = 0;
   __atomic_add_fetch(&wdt_threads, 1, __ATOMIC_RELAXED);
   while ((mach_absolute_time() - start) / f < wdt_deadline) {
-    if (panicked()) break;   // no more pings: the hypervisor restarts the phone BOOT_RESET_WATCHDOG_SECONDS after the last one
+    if (panicked() || boot_reset_stop) break;   // no more pings: the hypervisor restarts the phone BOOT_RESET_WATCHDOG_SECONDS after the last one
     if (!boot_reset_hold) {
       if (pinged) wdt_measure();
       smc2(GunyahWdtPing, 0, 0, NULL);
@@ -197,7 +199,7 @@ int boot_reset_watchdog_check(char *text, unsigned cap) {
   uint64_t ns = 0;
   if (last) absolutetime_to_nanoseconds(mach_absolute_time() - last, &ns);
   const uint64_t ms = last ? ns / 1000000 : UINT64_MAX;
-  const int runs = boot_reset_watchdog_runs(wdt_deadline, boot_reset_wdt_stats[2], threads, boot_reset_wdt_stats[3], ms, boot_reset_hold != 0, panicked());
+  const int runs = boot_reset_watchdog_runs(wdt_deadline, boot_reset_wdt_stats[2], threads, boot_reset_wdt_stats[3], ms, boot_reset_hold != 0 || boot_reset_stop != 0, panicked());
   const int core = kdp_has_polled_corefile() != 0;
   snprintf(text, cap, "%swatchdog: %s, threads=%u pings=%d last=%lld ms ago longest=%u enable=%d hold=%u core=%d",
            core ? "core file open, a panic would NOT unmount the volumes; " : "", !wdt_deadline ? "not armed" : runs ? "armed and pinged" : "NOT pinged",

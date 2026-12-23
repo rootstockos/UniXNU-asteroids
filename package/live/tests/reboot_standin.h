@@ -12,6 +12,14 @@
 #include <unistd.h>
 #include "BootResetLab.h"
 static int standin_sysctl(const char *name, void *old, size_t *size, void *new, size_t length) {
+    if (!strcmp(name, "kern.start_guard")) {                            // GUARD is its state; a kernel before it does not know the name
+        if (!getenv("GUARD")) { errno = ENOENT; return -1; }
+        int state = atoi(getenv("GUARD"));
+        if (new && state >= START_GUARD_FIRED) { errno = EBUSY; return -1; }
+        if (new && state) state = START_GUARD_ENDED;
+        memcpy(old, &state, sizeof state); *size = sizeof state;
+        return 0;
+    }
     if (strcmp(name, "kern.boot_reset")) return sysctlbyname(name, old, size, new, length);
     if (getenv("OLD_IMAGE")) { errno = ENOENT; return -1; }
     const int order = new && length == 4 ? *(int *)new : 0;
