@@ -45,9 +45,9 @@ stays busy (the big cores at 85–90% over a boot); what keeps them busy is not 
 - Video (2026-12-23): `video=5` lets VideoToolbox decode H.264 and HEVC on the VPU (`drivers/QcomIris`), checked picture by
   picture up to 1080p. Off by default: VP9, 10-bit, sleep and recovery after errors are untested. The firmware `vpu20_2v.mbn` is
   in `proprietary-files.txt`.
-- Modem (2026-12-23): `modem=2` starts the phone's own modem and lists the services it offers, 48 of them. Its storage
-  is served from copies in memory; nothing is written to flash. No SIM, calls, messages or mobile data yet. It runs
-  beside Wi-Fi. Off by default.
+- Modem (2026-12-23): `modem=3` starts the phone's own modem and switches its radio on: with a SIM it registers with the
+  carrier over LTE. `modem=2` leaves the radio off. iOS does not know of the modem yet: no signal bars, calls, messages or
+  mobile data. Its storage is served from copies in memory; nothing is written to flash. It runs beside Wi-Fi. Off by default.
 - Bluetooth (2026-11-14): the WCN6750 through sheng's QcaBluetooth (`drivers/QcaBluetooth`), firmware read from the
   `bluetooth_a/b` partition, iOS 27 only: the controller starts and scanning works. Pairing, Bluetooth audio and sleep/wake
   are untested.
