@@ -25,20 +25,32 @@ UniXNU's:
 | `drivers/GopFramebuffer` | [rootstockos/GopFramebuffer](https://github.com/rootstockos/GopFramebuffer) (branch `asteroids`: UniXNU's current driver with this board's scanout pipes; `archive/2026-12-22/ipados-17` holds the iPadOS 17 fork) | GOP framebuffer, zero-copy scanout and the GPU copy presenter |
 | `kits/AdrenoFirmware` | [rootstockos/AdrenoFirmware](https://github.com/rootstockos/AdrenoFirmware) (branch `asteroids`) | GMU/HFI kit with the A8xx performance table and votes |
 
-## State (2026-12-02)
+## State (2026-12-23)
 
-**iOS 27.0.1 (24A446, the iPhone17,4 images)** boots to the UI on the DEVELOPMENT kernel (2026-11-14; the iPhone
-kernelcache leaves less room, so `patches/xnu-12377-ios27` moves DTrace's probe records out of `__DATA_CONST`). It is
-somewhat sluggish and the wallpaper appears late. Typing is fast since 2026-12-02: the Data seed had no `Offline Dictation
-Status` (`com.apple.assistant.support`), so each dictation availability query announced a change and the iPhone keyboard's
-dock rebuilt itself in a loop; UniXNU 1f3f2a8 seeds it empty (`scripts/seed-data-prefs.py` adds it to an existing seed, which
-then needs one boot with `data-reset=1`). Sound, Bluetooth and Wi-Fi run together in one image (2026-11-14, the
-merged `asteroids-resync`); Wi-Fi scans (36 networks seen) but was not joined to a network in those boots. The CPU
-stays busy (the big cores at 85–90% over a boot); what keeps them busy is not yet known.
+**iOS 27.0.1 (24A446, the iPhone17,4 images)** is the profile in daily use. On a 12 GB / 256 GB phone it is started from memory with
+`fastboot boot` and runs with GPU drawing, touch, buttons, brightness, sound with volume, Wi-Fi and the right date; what was measured
+is in `porting.toml`. These measurements are all from the 12 GB phone.
 
+What does not work or was not tried:
+
+- There is no system sleep and no battery or charging status. How long the phone runs on its battery has not been measured.
+- A hung GPU is not restarted. A freeze that Maps could cause is repaired (2026-12-23, `porting.toml`, area `gpu`).
+- Opening an app takes about a second until its own picture is there (Weather 1.0 s, Maps 0.7 s for a fresh start).
+- It is not yet as smooth as an iPhone: most system animations run at 60 to 90 frames per second instead of 120, and Maps still
+  drops frames while zooming.
+- Protected video, the camera and pairing a Bluetooth device are untested.
+
+Notes on iOS 27:
+
+- Kernel (2026-11-14): the iPhone kernelcache leaves less room, so `patches/xnu-12377-ios27` moves DTrace's probe records out of
+  `__DATA_CONST`.
+- Data seed: a seed without `Offline Dictation Status` (`com.apple.assistant.support`) makes typing slow, because each dictation
+  availability query announces a change and the iPhone keyboard's dock rebuilds itself in a loop. UniXNU 1f3f2a8 seeds it empty
+  (2026-12-02; `scripts/seed-data-prefs.py` adds it to an existing seed, which then needs one boot with `data-reset=1`).
 - Sound (2026-11-14): no 27 profile had ever enabled it (`audio=1` and the audio server plug-in were missing). With both,
-  the plug-in posing as the built-in Codec device, a ringtone preview plays through the speakers; the lock and keyboard
-  clicks are still silent; capture runs, but what the microphone records is unchecked. Since the add-on's `audio/` mount, the Bluetooth HAL plug-in's
+  the plug-in posing as the built-in Codec device, a ringtone preview plays through the speakers; the volume buttons and the
+  slider work (2026-12-23); the lock and keyboard clicks were silent when last checked;
+  capture runs, but what the microphone records is unchecked. Since the add-on's `audio/` mount, the Bluetooth HAL plug-in's
   XPC listeners fail in a loop in the audio server. Tested on iOS 27 only.
 - Bluetooth (2026-11-14): the WCN6750 through sheng's QcaBluetooth (`drivers/QcaBluetooth`), firmware read from the
   `bluetooth_a/b` partition, iOS 27 only: the controller starts and scanning works. Pairing, Bluetooth audio and sleep/wake
@@ -92,9 +104,11 @@ git clone --recursive -b asteroids https://github.com/rootstockos/NativeMetal
 git clone --recursive -b asteroids https://github.com/rootstockos/uefi-asteroids
 ```
 
+The last one takes the longest (more than 1 GB, with OpenSSL's own submodules). The kernel step does not need it, the payload does.
+
 ### Requirements
 
-- Xcode with the iOS 27 SDK (27.3 is used) and Python 3.11 or newer as `python3` (3.12 is used).
+- Xcode with the iOS 27 SDK (27.2 and 27.3 are used) and Python 3.11 or newer as `python3` (3.12 is used).
 - `dtc`, `ipsw`, `ninja`, `llvm-objcopy`, `glslangValidator` and `glslc`, and bison 3.7 or newer (3.8.2 is used; Xcode's 2.3
   fails `ir3_parser`).
 - The Rust toolchain 1.98.0 with its `rust-src` component (`build_ios_bundle.py` builds the standard library for arm64e).
@@ -110,13 +124,15 @@ git clone --recursive -b asteroids https://github.com/rootstockos/uefi-asteroids
 
 ### Setup
 
-From the UniXNU checkout, in one shell (bash or zsh):
+From the UniXNU checkout, in one shell (bash or zsh). For the 12 GB / 256 GB phone add `--variant 12gb-256gb` to `A` here (see
+below), and `OUT` begins with `$PWD/out/asteroids-12gb-256gb/`:
 
 ```sh
 OUT=$PWD/out/asteroids/ios-27.0.1-24A446/asteroids_ios27
 NM=$PWD/out/native-metal
 A=(--os ios-27.0.1-24A446 -D ../UniXNU-asteroids --uefi ../uefi-asteroids --edk2 ../uefi-asteroids/Mu_Basecore)
 export UNIXNU_GPU_BACKEND=m2v
+./unixnu defconfig asteroids_ios27_defconfig "${A[@]}"   # once per checkout and variant; without it every build stops
 ```
 
 `m2v` is deliberate: it makes the runtime step build Mesa and the plug-in bundle. The driver inside the bundle is then replaced
@@ -138,7 +154,8 @@ links against. Keep the seed: every later build for the same installation must u
 ```sh
 A+=(--data-ramdisk ../seed/data-ios27.dbr)
 
-# 1. The kernel
+# 1. The kernel. Its first pass ("bootstrap") only collects compile records: "linker command failed" there is no error
+#    of the build, which goes on and ends with the kernel's path and SHA-256.
 ./unixnu build kernel "${A[@]}"
 
 # 2. The Mesa libraries, then the NativeMetal driver for the Adreno 810
@@ -174,9 +191,9 @@ under `out/asteroids-12gb-256gb/`.
 
 ### The state tested on the phone
 
-The branch `dev` of UniXNU, UniXNU-asteroids, NativeMetal and uefi-asteroids holds what runs on a 12 GB / 256 GB phone (iOS 27.0.1,
-December 2026), with the GPU driver of NativeMetal `2bfd7b9`. Clone all four with `-b dev`. Most of it is in `board.toml` and needs
-nothing. These are given to the payload command:
+The branches named under "Sources" hold what runs on a 12 GB / 256 GB phone (iOS 27.0.1, 2026-12-23), with the GPU driver of
+NativeMetal `14e8d32`. The images on that phone were lab images (below). Most of the state is in `board.toml` and needs nothing.
+These are given to the payload command:
 
 ```sh
 ./unixnu build payload "${A[@]}" --kernel-arg ui-points=390 --kernel-arg picture-time=2000 --kernel-arg msgbuf=1048576
