@@ -13,6 +13,7 @@
 #include <pexpert/pexpert.h>
 #include "BenchProbe.h"
 #include "TouchLog.h"
+#include "AudioPlays.h"
 #include "BootResetLab.h"
 
 struct bench_kernel *native_bench;
@@ -628,6 +629,19 @@ static int ui_size_sysctl SYSCTL_HANDLER_ARGS {
 	return n ? SYSCTL_OUT(req, row, (size_t)n + 1) : ENOTSUP;
 }
 
+/* The last sounds, times and loudness (AudioPlays.h). Read only; needs the audio service. */
+extern const ShengAudioDiag *sheng_audio_diag(void) __attribute__((weak_import));
+static int audio_plays_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	const ShengAudioDiag *d = &sheng_audio_diag ? sheng_audio_diag() : NULL;
+	if (!d) {
+		return ENOTSUP;
+	}
+	char text[900];
+	const int n = audio_plays_text((const ShengAudioVolume *)((const uint8_t *)d - SHENG_AUDIO_DIAG_OFFSET + SHENG_AUDIO_VOLUME_OFFSET), text, sizeof text);
+	return req->newptr ? EPERM : SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
 /* The GPU's SMMU faults (Adreno740 NativeAdrenoFaultLog.h), as text that starts with their count. At the end, whether the rings and fences are
  * closed to GPU programs, and the mark: the last word of the power-up page, 0 unless a program could write there (nm-gpubench private_pages). */
 extern volatile uint32_t native_adreno_faults[12], native_adreno_private_pages;
@@ -754,6 +768,7 @@ void bench_start(void) {
 	add("panel_early", CTLFLAG_RW, panel_early_sysctl);
 	add("panel_early_counts", CTLFLAG_RD, panel_early_counts_sysctl);
 	add("ddr_perf", CTLFLAG_RW, ddr_perf_sysctl);
+	add("audio_plays", CTLFLAG_RD, audio_plays_sysctl);
 	add("gpu_faults", CTLFLAG_LOCKED | CTLFLAG_RD, gpu_faults_sysctl);
-	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.bench_counters, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.panel_early, kern.ddr_perf, kern.ui_size, kern.gpu_faults (lab image)\n");
+	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.bench_counters, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.panel_early, kern.ddr_perf, kern.ui_size, kern.audio_plays, kern.gpu_faults (lab image)\n");
 }
