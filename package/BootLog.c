@@ -2288,7 +2288,8 @@ static uint32_t copy_msgbuf(uint8_t *out) {
   int size = m->msg_size, x = m->msg_bufx;
   if (x < 0 || x >= size) x = 0;
   uint32_t n = 0;
-  for (int i = 0; i < size && n < LogMsgBlocks * LogBlock; ++i) {
+  // A buffer larger than the window (msgbuf=): its newest part.
+  for (int i = size > LogMsgBlocks * LogBlock ? size - LogMsgBlocks * LogBlock : 0; i < size && n < LogMsgBlocks * LogBlock; ++i) {
     char c = m->msg_bufc[(x + i) % size];
     if (c) out[n++] = (uint8_t)c;
   }

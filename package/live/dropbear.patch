@@ -1,0 +1,308 @@
+diff --git a/src/common-session.c b/src/common-session.c
+index b4ad3a4..fb1d777 100644
+--- a/src/common-session.c
++++ b/src/common-session.c
+@@ -660,36 +660,17 @@ void fill_passwd(const char* username) {
+ 	if (ses.authstate.pw_passwd)
+ 		m_free(ses.authstate.pw_passwd);
+ 
+-	pw = getpwnam(username);
+-	if (!pw) {
++	/* Live access: root is the only account, with the shell the image carries (iOS has none). */
++	(void)pw;
++	if (strcmp(username, "root") != 0) {
+ 		return;
+ 	}
+-	ses.authstate.pw_uid = pw->pw_uid;
+-	ses.authstate.pw_gid = pw->pw_gid;
+-	ses.authstate.pw_name = m_strdup(pw->pw_name);
+-	ses.authstate.pw_dir = m_strdup(pw->pw_dir);
+-	ses.authstate.pw_shell = m_strdup(pw->pw_shell);
+-	{
+-		char *passwd_crypt = pw->pw_passwd;
+-#ifdef HAVE_SHADOW_H
+-		/* "x" for the passwd crypt indicates shadow should be used */
+-		if (pw->pw_passwd && strcmp(pw->pw_passwd, "x") == 0) {
+-			/* get the shadow password */
+-			struct spwd *spasswd = getspnam(ses.authstate.pw_name);
+-			if (spasswd && spasswd->sp_pwdp) {
+-				passwd_crypt = spasswd->sp_pwdp;
+-			} else {
+-				/* Fail if missing in /etc/shadow */
+-				passwd_crypt = "!!";
+-			}
+-		}
+-#endif
+-		if (!passwd_crypt) {
+-			/* android supposedly returns NULL */
+-			passwd_crypt = "!!";
+-		}
+-		ses.authstate.pw_passwd = m_strdup(passwd_crypt);
+-	}
++	ses.authstate.pw_uid = LIVE_UID;
++	ses.authstate.pw_gid = 0;
++	ses.authstate.pw_name = m_strdup("root");
++	ses.authstate.pw_dir = m_strdup("/private/var/root");
++	ses.authstate.pw_shell = m_strdup(LIVE_SHELL);
++	ses.authstate.pw_passwd = m_strdup("!!");
+ }
+ 
+ /* Called when channels are modified */
+diff --git a/src/sshpty.c b/src/sshpty.c
+index 9f12d67..b4c1436 100644
+--- a/src/sshpty.c
++++ b/src/sshpty.c
+@@ -314,6 +314,11 @@ pty_make_controlling_tty(int *ttyfd, const char *tty_name)
+ 	vhangup();
+ 	mysignal(SIGHUP, old);
+ #endif /* USE_VHANGUP */
++#ifdef __APPLE__
++	/* TIOCSCTTY above is enough, and opening the terminal again waits for ever when the client has closed its side already. */
++	(void)tty_name;
++	return;
++#endif
+ 	fd = open(tty_name, O_RDWR);
+ 	if (fd < 0) {
+ 		dropbear_log(LOG_ERR,
+diff --git a/src/svr-auth.c b/src/svr-auth.c
+index ca19382..8341dd0 100644
+--- a/src/svr-auth.c
++++ b/src/svr-auth.c
+@@ -312,27 +312,8 @@ static int checkusername(const char *username, unsigned int userlen) {
+ 		usershell = "/bin/sh";
+ 	}
+ 
+-	/* check the shell is valid. If /etc/shells doesn't exist, getusershell()
+-	 * should return some standard shells like "/bin/sh" and "/bin/csh" (this
+-	 * is platform-specific) */
+-	setusershell();
+-	while ((listshell = getusershell()) != NULL) {
+-		TRACE(("test shell is '%s'", listshell))
+-		if (strcmp(listshell, usershell) == 0) {
+-			/* have a match */
+-			goto goodshell;
+-		}
+-	}
+-	/* no matching shell */
+-	endusershell();
+-	TRACE(("no matching shell"))
+-	ses.authstate.checkusername_failed = 1;
+-	dropbear_log(LOG_WARNING, "User '%s' has invalid shell, rejected",
+-				ses.authstate.pw_name);
+-	return DROPBEAR_FAILURE;
+-	
+-goodshell:
+-	endusershell();
++	/* The shell is a constant of this build (fill_passwd), so /etc/shells is not asked. */
++	(void)listshell;
+ 	TRACE(("matching shell"))
+ 
+ 	TRACE(("uid = %d", ses.authstate.pw_uid))
+@@ -505,8 +486,7 @@ void svr_switch_user(void) {
+ 	if (getuid() == 0) {
+ 
+ 		if ((setgid(ses.authstate.pw_gid) < 0) ||
+-			(initgroups(ses.authstate.pw_name, 
+-						ses.authstate.pw_gid) < 0)) {
++			(setgroups(1, &ses.authstate.pw_gid) < 0)) {	/* root alone: no directory service lookup */
+ 			dropbear_exit("Error changing user group");
+ 		}
+ 
+diff --git a/src/svr-authpubkey.c b/src/svr-authpubkey.c
+index 4abcdc4..81ec376 100644
+--- a/src/svr-authpubkey.c
++++ b/src/svr-authpubkey.c
+@@ -75,14 +75,11 @@
+  * An addition limit DROPBEAR_MAX_LINE_LENGTH (10000) will stop file parsing entirely */
+ #define MAX_AUTHKEYS_LINE 3000
+ 
+-static char * authorized_keys_filepath(void);
+ static int checkpubkey(const char* keyalgo, unsigned int keyalgolen,
+ 		const unsigned char* keyblob, unsigned int keybloblen,
+ 		struct PubKeyOptions **ret_options);
+-static int checkpubkeyperms(void);
+ static void send_msg_userauth_pk_ok(const char* sigalgo, unsigned int sigalgolen,
+ 		const unsigned char* keyblob, unsigned int keybloblen);
+-static int checkfileperm(char * filename);
+ 
+ /* process a pubkey auth request, sending success or failure message as
+  * appropriate */
+@@ -419,25 +416,6 @@ out:
+ 	return ret;
+ }
+ 
+-/* Returns the full path to the user's authorized_keys file in an
+- * allocated string which caller must free. */
+-static char *authorized_keys_filepath() {
+-	size_t len = 0;
+-	char *pathname = NULL, *dir = NULL;
+-	const char *filename = "authorized_keys";
+-
+-	dir = expand_homedir_path_home(svr_opts.authorized_keys_dir,
+-				       ses.authstate.pw_dir);
+-
+-	/* allocate max required pathname storage,
+-	 * = dir + "/" + "authorized_keys" + '\0' */;
+-	len = strlen(dir) + strlen(filename) + 2;
+-	pathname = m_malloc(len);
+-	snprintf(pathname, len, "%s/%s", dir, filename);
+-	m_free(dir);
+-	return pathname;
+-}
+-
+ /* Checks whether a specified publickey (and associated algorithm) is an
+  * acceptable key for authentication */
+ /* Returns DROPBEAR_SUCCESS if key is ok for auth, DROPBEAR_FAILURE otherwise */
+@@ -450,46 +428,13 @@ static int checkpubkey(const char* keyalgo, unsigned int keyalgolen,
+ 	int ret = DROPBEAR_FAILURE;
+ 	buffer * line = NULL;
+ 	int line_num;
+-	uid_t origuid;
+-	gid_t origgid;
+ 
+ 	TRACE(("enter checkpubkey"))
+ 
+-#if DROPBEAR_SVR_MULTIUSER
+-	/* access the file as the authenticating user. */
+-	origuid = getuid();
+-	origgid = getgid();
+-	if ((setegid(ses.authstate.pw_gid)) < 0 ||
+-		(seteuid(ses.authstate.pw_uid)) < 0) {
+-		dropbear_exit("Failed to set euid");
+-	}
+-#endif
+-	/* check file permissions, also whether file exists */
+-	if (checkpubkeyperms() == DROPBEAR_FAILURE) {
+-		TRACE(("bad authorized_keys permissions, or file doesn't exist"))
+-	} else {
+-		int fd;
+-		/* we don't need to check pw and pw_dir for validity, since
+-		 * its been done in checkpubkeyperms. */
+-		filename = authorized_keys_filepath();
+-		fd = open(filename, O_RDONLY | O_NONBLOCK);
+-		if (fd >= 0) {
+-			authfile = fdopen(fd, "r");
+-			if (!authfile) {
+-				/* fdopen could fail with ENOMEM */
+-				m_close(fd);
+-			}
+-		}
+-		if (!authfile) {
+-			TRACE(("checkpubkey: failed opening %s: %s", filename, strerror(errno)))
+-		}
+-	}
+-#if DROPBEAR_SVR_MULTIUSER
+-	if ((seteuid(origuid)) < 0 ||
+-		(setegid(origgid)) < 0) {
+-		dropbear_exit("Failed to revert euid");
+-	}
+-#endif
++	/* Live access: the accepted key is part of the signed program; no file on Data can add one. */
++	static const char live_key[] = LIVE_AUTHORIZED_KEY "\n";
++	filename = m_strdup("built-in key");
++	authfile = fmemopen((void *)live_key, sizeof(live_key) - 1, "r");
+ 
+ 	if (authfile == NULL) {
+ 		goto out;
+@@ -529,101 +474,4 @@ out:
+ 	return ret;
+ }
+ 
+-
+-/* Returns DROPBEAR_SUCCESS if file permissions for pubkeys are ok,
+- * DROPBEAR_FAILURE otherwise.
+- * Checks that the authorized_keys path permissions are all owned by either
+- * root or the user, and are g-w, o-w.
+- * When this path is inside the user's home dir it checks up to and including
+- * the home dir, otherwise it checks every path component. */
+-static int checkpubkeyperms() {
+-	char *path = authorized_keys_filepath(), *sep = NULL;
+-	int ret = DROPBEAR_FAILURE;
+-
+-	TRACE(("enter checkpubkeyperms"))
+-
+-	/* Walk back up path checking permissions, stopping at either homedir,
+-	 * or root if the path is outside of the homedir. */
+-	while (1) {
+-		if (strlen(path) == 0) {
+-			/* top */
+-			ret = DROPBEAR_SUCCESS;
+-			break;
+-		}
+-		if (checkfileperm(path) != DROPBEAR_SUCCESS) {
+-			TRACE(("checkpubkeyperms: bad perm on %s", path))
+-			break;
+-		}
+-
+-		if (strcmp(path, ses.authstate.pw_dir) == 0) {
+-			/* homedir */
+-			TRACE(("homedir '%s'", path));
+-			ret = DROPBEAR_SUCCESS;
+-			break;
+-		}
+-
+-		sep = strrchr(path, '/');
+-		if (sep == NULL) {
+-			/* top directory has been checked */
+-			TRACE(("top"));
+-			ret = DROPBEAR_SUCCESS;
+-			break;
+-		}
+-		/* Drop the end path segment */
+-		*sep = '\0';
+-	}
+-
+-	m_free(path);
+-
+-	TRACE(("leave checkpubkeyperms"))
+-	return ret;
+-}
+-
+-/* Checks that a file is owned by the user or root, and isn't writable by
+- * group or other */
+-/* returns DROPBEAR_SUCCESS or DROPBEAR_FAILURE */
+-static int checkfileperm(char * filename) {
+-	struct stat filestat;
+-	int badperm = 0;
+-
+-	TRACE(("enter checkfileperm(%s)", filename))
+-
+-	if (stat(filename, &filestat) != 0) {
+-		TRACE(("leave checkfileperm: stat() != 0"))
+-		return DROPBEAR_FAILURE;
+-	}
+-	/* check ownership - user or root only*/
+-	if (filestat.st_uid != ses.authstate.pw_uid
+-			&& filestat.st_uid != 0) {
+-		badperm = 1;
+-		TRACE(("wrong ownership"))
+-	}
+-	/* check permissions - don't want group or others +w */
+-	if (filestat.st_mode & (S_IWGRP | S_IWOTH)) {
+-		badperm = 1;
+-		TRACE(("wrong perms"))
+-	}
+-	if (badperm) {
+-		if (!ses.authstate.perm_warn) {
+-			ses.authstate.perm_warn = 1;
+-			dropbear_log(LOG_INFO, "%s must be owned by user or root, and not writable by group or others", filename);
+-		}
+-		TRACE(("leave checkfileperm: failure perms/owner"))
+-		return DROPBEAR_FAILURE;
+-	}
+-
+-	TRACE(("leave checkfileperm: success"))
+-	return DROPBEAR_SUCCESS;
+-}
+-
+-#if DROPBEAR_FUZZ
+-void fuzz_checkpubkey_line(buffer* line, int line_num, char* filename,
+-		const char* algo, unsigned int algolen,
+-		const unsigned char* keyblob, unsigned int keybloblen) {
+-	struct PubKeyOptions *options = NULL;
+-	checkpubkey_line(line, line_num, filename, algo, algolen, keyblob, keybloblen, &options);
+-	svr_pubkey_options_cleanup(options);
+-}
+-#endif
+-
+ #endif
