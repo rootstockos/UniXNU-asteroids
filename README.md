@@ -186,6 +186,7 @@ nothing. These are given to the payload command:
 | `ui-points=390` | 360 points | iOS draws 1170 x 2592 pixels at scale 3 and the display fits them to the panel: smaller text, more on the screen, about a tenth fewer frames per second when apps open and close |
 | `picture-time=2000` | off | iOS starts each frame 2 ms after a picture change |
 | `msgbuf=1048576` | 128 KiB | a longer kernel log |
+| `gpu-private-pages=0` | closed | leaves the kernel's own GPU buffers (rings, fences, saved contexts) open to GPU programs, for a comparison |
 | `ubwc-scanout=1` | off | the display reads compressed pictures itself; not in daily use |
 | `panic-restart=1`, `mark-bootloader=1` | off | after a panic the hypervisor should restart the phone into the bootloader; the restart itself has not been seen on a phone yet |
 

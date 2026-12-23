@@ -583,6 +583,26 @@ static int ui_size_sysctl SYSCTL_HANDLER_ARGS {
 	return n ? SYSCTL_OUT(req, row, (size_t)n + 1) : ENOTSUP;
 }
 
+/* The GPU's SMMU faults (Adreno740 NativeAdrenoFaultLog.h), as text that starts with their count. At the end, whether the rings and fences are
+ * closed to GPU programs, and the mark: the last word of the power-up page, 0 unless a program could write there (nm-gpubench private_pages). */
+extern volatile uint32_t native_adreno_faults[12], native_adreno_private_pages;
+extern uint32_t asteroids_gpu_page_mark(void);
+static int gpu_faults_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (req->newptr) {
+		return EINVAL;
+	}
+	const volatile uint32_t *f = native_adreno_faults;
+	char text[240];
+	const int n = scnprintf(text, sizeof text, "%u faults: writes %u refused %u by-the-CP %u more-than-one %u; last fsr=%x far=%x:%08x fsynr=%x pid=%d; "
+	    "pages %s mark %x", f[0], f[1], f[2], f[3], f[4], f[5], f[7], f[6], f[8], (int)f[9], native_adreno_private_pages ? "private" : "open",
+	    asteroids_gpu_page_mark());
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
 static void add(const char *name, int access, int (*handler) SYSCTL_HANDLER_ARGS) {
 	struct sysctl_oid *oid = kalloc_type(struct sysctl_oid, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	oid->oid_parent = &sysctl__kern_children;
@@ -616,5 +636,6 @@ void bench_start(void) {
 	add("ubwc_scan_check", CTLFLAG_RW, ubwc_scan_check_sysctl);
 	add("picture_time", CTLFLAG_RW, picture_time_sysctl);
 	add("ddr_perf", CTLFLAG_RW, ddr_perf_sysctl);
-	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.ddr_perf, kern.ui_size (lab image)\n");
+	add("gpu_faults", CTLFLAG_LOCKED | CTLFLAG_RD, gpu_faults_sysctl);
+	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.ddr_perf, kern.ui_size, kern.gpu_faults (lab image)\n");
 }

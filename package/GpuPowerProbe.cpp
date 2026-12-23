@@ -576,6 +576,11 @@ void gpuSurvey() {
     gGpuReady = !bad;
     native_gpu_power_stage = gGpuReady ? 0xbb : 0xbf;
 }
+// The last word of the power-up page, which nothing uses (the list is 1,480 bytes): a GPU program that could write into the private pages leaves
+// its value here (kern.gpu_faults), and harms nothing if the protection should be off.
+extern "C" uint32_t asteroids_gpu_page_mark() {
+    return gGpuCpu[3] ? *reinterpret_cast<volatile uint32_t *>(gGpuCpu[3] + GpuPageBytes - 4) : 0;
+}
 // Mode 13: gpb_hw_init over the same adapter, now allowed to write the GPU block. Nothing starts the CP.
 void gpuHwInit() {
     native_gpu_power_stage = 0xc0;
@@ -591,6 +596,16 @@ void gpuHwInit() {
     IOLog("ASTEROIDS GPU: hw_init check %08x %08x %08x %08x %08x %08x %08x %08x\n", h.check[0], h.check[1], h.check[2],
           h.check[3], h.check[4], h.check[5], h.check[6], h.check[7]);
     IOLog("ASTEROIDS GPU: hw_init rbbm=%08x int=%08x cp_int=%08x xoclk0=%08x\n", h.rbbm, h.int_status, h.cp_global, h.xoclk0);
+    // The privileges the private pages rely on (GpuPowerBoard.h step 7): 6f on BR, f on BV, as the registers hold them.
+    uint32_t apriv[2] = {};
+    if (!h.failed) {
+        for (unsigned i = 0; i < 2; ++i) {
+            gxWrite(nullptr, GPB_WIN_GPU, GPB_GPU_REG(A810_CP_APERTURE_CNTL_HOST), (i ? A810_PIPE_BV : A810_PIPE_BR) << A810_CP_APERTURE_CNTL_HOST_PIPEID_SHIFT);
+            gxRead(nullptr, GPB_WIN_GPU, GPB_GPU_REG(A810_CP_APRIV_CNTL_PIPE), &apriv[i]);
+        }
+        gxWrite(nullptr, GPB_WIN_GPU, GPB_GPU_REG(A810_CP_APERTURE_CNTL_HOST), 0);
+    }
+    IOLog("ASTEROIDS GPU: hw_init apriv br=%x bv=%x, kernel pages %s\n", apriv[0], apriv[1], native_adreno_private_pages ? "private" : "open");
     native_gpu_power_stage = h.failed ? 0xcf : 0xc9;
 }
 // Mode 14: the rest of a8xx hw_init through cp_init, then one command. The secure-mode exit (zap shader or
