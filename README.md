@@ -186,7 +186,8 @@ under `out/asteroids-12gb-256gb/`.
 
 Add `--variant cellular` to `A` and `--kernel-arg modem=3` to the payload command. iOS then sees one of Apple's basebands
 (`package/ModemBaseband.cpp`), and its messages go to the phone's modem, but for those `package/ModemGuard.c` holds back: texts,
-calls, changes to the SIM and to the choice of networks. There is no data path yet. `docs/cellular.md` lists what is missing.
+calls, changes to the SIM and to the choice of networks. Mobile data (`modem-data`) and texts (`modem-sms`) are written but were not
+tried on the phone; both are off without their arguments. `docs/cellular.md` has these arguments and what is missing.
 
 The runtime step needs `Mav24.Release.bbfw`, which iOS offers to its baseband at the start. The bridge drops it: the phone's modem keeps
 its own firmware. The file is Apple's and part of iOS. Copy it from `/usr/standalone/update/` of the root image to

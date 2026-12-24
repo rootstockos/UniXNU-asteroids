@@ -10,26 +10,43 @@ Wi-Fi.
 
 ## Mobile data
 
-Nothing of it works yet.
+Written, tested on the Mac against pretended hardware (`package/tests/modem_ipa.sh`), **not yet run on the phone**.
 
-- The IPA, the block that moves packets between the modem and memory, has no driver here. The stock device tree gives
-  `qcom,ipa-hw-ver = <0x17>`, by Qualcomm's numbering probably IPA 5.2 (to be checked), with registers at 0x3e00000 and firmware
-  `ipa_fws` (PAS 15). `ipa/` in QcomSdx70Baseband is for IPA 5.5 of the SM8550: a start, not a drop-in.
-- The bridge's data functions in `package/ModemBaseband.cpp` (`coachz_modem_data_*`, `xigua_baseband_tx_*`) refuse, and its switch for
-  network sessions (`native_xigua_wds[0]`) keeps iOS from starting one.
-- The carrier's attach settings (WDS 0xC8): `package/ModemGuard.c` tells iOS they were taken and drops them, since CommCenter resets the
-  baseband on a refusal. They must reach the modem, or be answered truthfully, once there is data.
-- The test SIM roams, so data can cost money. Test with roaming off by default and a small, known amount.
+- `package/ModemIpa.cpp` drives the IPA (5.2), the block that moves packets between the modem and memory: clock, firmware
+  (`ipa_fws` of the modem partition), SMMU, rings, tables, the talk with the modem, packets both ways. Off without `modem-data`:
+
+  | Boot argument | |
+  | --- | --- |
+  | `modem-data=1` | everything up to open packet channels; iOS cannot start a network session, so nothing goes over the SIM |
+  | `modem-data=2` | iOS starts sessions itself, by its own switches (Cellular Data, Data Roaming). **This can cost money** |
+  | `modem-data-mb=N` | at most N megabytes for each start of the phone, both ways together; 20 without it, 0 for no limit |
+
+- At the limit nothing is sent, passed on or started any more. The network's count can be a little higher: what it had sent already.
+  A restart begins a new count.
+- The log's rows `[modem] data` have the stage reached (`st`, negative for the step that failed; the list is in `ModemIpa.cpp`), and the
+  row `iOS may` the sessions started and why the last one was not.
+- iOS keeps data off while the SIM roams, unless Data Roaming is on: in the logs of 2026-12-24 it never asked for a session. IMS and a
+  few connections of its own may follow other rules, so the limit matters with roaming off too.
+- With `modem-data=2` the carrier's attach settings (WDS 0xC8) go to the modem. When it refuses them iOS is still told yes, since
+  CommCenter resets the baseband otherwise; the log has the error. Without data they are dropped as before.
+- Open: whether the modem writes the rules for outgoing packets itself on this phone, or asks for them (both are handled). The driver
+  polls: about 1 ms while packets move, 10 ms otherwise. iOS counts ten interfaces, the bridge has four (`pdp_ip0` to `pdp_ip3`).
 
 ## Texts
 
-- `ModemGuard.c` refuses every message that sends, and every one it does not know. Taking that away is a decision of its own.
-- Receiving was not tried.
+Not yet tried on the phone.
+
+- `modem-sms=1` turns on iOS's text service, to receive: `ModemGuard.c` refused iOS's question whether the service is ready (WMS 0x5C),
+  and iOS then keeps texts off in both directions. A text that arrives is acknowledged and is then only on this phone.
+- `modem-sms-send=N`, with `modem-sms=1`, lets at most N texts out for each start of the phone. iOS sends some by itself, to register the
+  number for iMessage and FaceTime, and those count too. Without it none goes out.
+- Texts on the SIM are not deleted, and other ways to send (from the modem's own memory) stay refused.
 
 ## Calls
 
 - Dialling, supplementary services and USSD are refused by `ModemGuard.c`. Incoming calls were not tried.
-- Calls over LTE need IMS, which needs the data path. The bridge's switches for IMS and voice are off.
+- Calls over LTE need IMS. iOS has its own (the SIP part of CommCenter), over a network session of its own, so the data path comes first.
+  The bridge's switches for IMS and voice, for boards where the bridge keeps that session, are off.
 - The sound between the modem and the audio DSP is not set up.
 - Emergency calls need all of this, and must be checked without calling an emergency number.
 
