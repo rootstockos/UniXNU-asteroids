@@ -139,6 +139,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     uint64_t capacity;
     IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
     void *host;
+    bool hostClosed;      // clientClose has run: no more calls (under `lock`)
     static bool sendToGuest(void *transport, const uint8_t *bytes, uint32_t size);
 
     IOReturn buffers(uint64_t size, uint64_t *out);
@@ -171,8 +172,14 @@ bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
 
 IOReturn AppleVideoToolboxParavirtualizationUserClient::clientClose() {
     vt_paravirt_closes = vt_paravirt_closes + 1;
+    // When the opening task ends while another thread or process still calls, XNU closes from the ending task without its own lock
+    // (iokit_task_terminate). A call that is running has the host's client until it leaves `lock`, and none may start afterwards:
+    // `owner` is not held.
+    IOLockLock(lock);
     void *closing = host;
     host = nullptr;
+    hostClosed = true;
+    IOLockUnlock(lock);
     vt_host_client_close(closing);
     if (!isInactive()) terminate();
     return kIOReturnSuccess;
@@ -272,6 +279,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
     if (selector < 8) vt_paravirt_selectors[selector] = vt_paravirt_selectors[selector] + 1;
     IOReturn result = kIOReturnUnsupported;
     IOLockLock(lock);
+    if (hostClosed) { IOLockUnlock(lock); return kIOReturnNotOpen; }
     switch (selector) {
     case 0:
         if (a->scalarInputCount != 1 || a->scalarOutputCount < 3) { result = kIOReturnBadArgument; break; }
@@ -305,7 +313,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
     if (type != 0) { vt_paravirt_notify_result = kIOReturnBadArgument; return kIOReturnBadArgument; }
     IOLockLock(lock);
     IOReturn result = kIOReturnNotReady;
-    if (!queue) {
+    if (!queue && !hostClosed) {
         uint64_t out[3];
         result = buffers(FirstSendBytes, out);
     }
