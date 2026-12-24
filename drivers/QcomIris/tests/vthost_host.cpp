@@ -1402,7 +1402,40 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
     destroyAllSurfaces();
 }
 
+/* A binary property list of `n` bytes in a block of exactly that size, so that ASan sees each byte read past it. The trailer's
+ * offsetSize, objects, top and table are the last arguments; `string` goes in after the magic. */
+static bool readPlist(uint32_t n, const std::vector<uint8_t> &string, uint8_t offsetSize, uint64_t objects, uint64_t top, uint64_t table) {
+    uint8_t *p = static_cast<uint8_t *>(calloc(1, n));
+    CHECK(p);
+    memcpy(p, "bplist00", 8);
+    memcpy(p + 8, string.data(), string.size());
+    if (table < n - 32) p[table] = 8;   /* the one object's offset */
+    uint8_t *trailer = p + n - 32;
+    trailer[6] = offsetSize;
+    trailer[7] = 1;
+    put64(trailer + 8, objects);
+    put64(trailer + 16, top);
+    put64(trailer + 24, table);
+    char out[64] = "";
+    const bool read = plistString(p, n, out, sizeof out);
+    free(p);
+    return read;
+}
+
+/* The guest's property lists: a well-formed one is read, a trailer or a length that leads out of it is refused. */
+static void testPlistBounds() {
+    CHECK(readPlist(48, {0x53, 'a', 'b', 'c'}, 1, 1, 0, 12));
+    CHECK(readPlist(64, {0x5f, 0x10, 16, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p'}, 1, 1, 0, 28));
+    /* table + objects * offsetSize wraps to 8 in 64 bits, and object 2^40 lies far outside */
+    CHECK(!readPlist(48, {}, 8, uint64_t(1) << 61, uint64_t(1) << 40, 8));
+    /* a long string's length, said to be 2^15 bytes itself, runs past the end */
+    CHECK(!readPlist(48, {0x5f, 0x1f}, 1, 1, 0, 12));
+    printf("vthost: property lists that lead out of the message are refused: ok\n");
+}
+
 int main(void) {
+    testPlistBounds();
+
     /* 1. Direct IrisMedia iris-encoder verification */
     testDirectIrisEncoder();
 

@@ -109,7 +109,8 @@ inline bool plistString(const uint8_t *p, uint32_t n, char *out, uint32_t outSiz
     const uint32_t offsetSize = trailer[6], refSize = trailer[7];
     const uint64_t objects = be64(trailer + 8), top = be64(trailer + 16), table = be64(trailer + 24);
     (void)refSize;
-    if (!offsetSize || offsetSize > 8 || top >= objects || table + objects * offsetSize > n - 32) return false;
+    const uint64_t body = n - 32;
+    if (!offsetSize || offsetSize > 8 || top >= objects || table > body || objects > (body - table) / offsetSize) return false;
     uint64_t offset = 0;
     for (uint32_t i = 0; i < offsetSize; ++i) offset = offset << 8 | p[table + top * offsetSize + i];
     if (offset >= n - 32) return false;
@@ -117,8 +118,9 @@ inline bool plistString(const uint8_t *p, uint32_t n, char *out, uint32_t outSiz
     if ((marker & 0xf0) != 0x50) return false;
     uint64_t length = marker & 0x0f, at = offset + 1;
     if (length == 0x0f) {
-        if (at >= n || (p[at] & 0xf0) != 0x10) return false;
+        if (at >= body || (p[at] & 0xf0) != 0x10) return false;
         const uint32_t bytes = 1u << (p[at] & 0x0f);
+        if (bytes > 8 || bytes > body - at - 1) return false;
         length = 0;
         for (uint32_t i = 0; i < bytes; ++i) length = length << 8 | p[at + 1 + i];
         at += 1 + bytes;
