@@ -22,6 +22,7 @@ UniXNU's:
 | `drivers/Adreno740` | [rootstockos/NativeAdreno](https://github.com/rootstockos/NativeAdreno) (branch `asteroids`) | Adreno 810 (gen8): GMU, ring, submits and the user client |
 | `drivers/ArmDTPlatform` | [rootstockos/ArmDTPlatform](https://github.com/rootstockos/ArmDTPlatform) (branch `asteroids`) | Platform expert; forwards the wall clock to the PMIC RTC (counter + offset on Data) |
 | `drivers/ShengHidInput` | [UniXNU/ShengHidInput](https://github.com/UniXNU/ShengHidInput) | HID touch and buttons |
+| `drivers/QcomSdx70Baseband` | [UniXNU/QcomSdx70Baseband](https://github.com/UniXNU/QcomSdx70Baseband), with `patches/QcomSdx70Baseband` | the bridge between iOS's CommCenter and the modem; built by `scripts/build-native-legacy-display-27.py`, not as a component |
 | `drivers/GopFramebuffer` | [rootstockos/GopFramebuffer](https://github.com/rootstockos/GopFramebuffer) (branch `asteroids`: UniXNU's current driver with this board's scanout pipes; `archive/2026-12-22/ipados-17` holds the iPadOS 17 fork) | GOP framebuffer, zero-copy scanout and the GPU copy presenter |
 | `kits/AdrenoFirmware` | [rootstockos/AdrenoFirmware](https://github.com/rootstockos/AdrenoFirmware) (branch `asteroids`) | GMU/HFI kit with the A8xx performance table and votes |
 
@@ -45,9 +46,10 @@ stays busy (the big cores at 85–90% over a boot); what keeps them busy is not 
 - Video (2026-12-23): `video=5` lets VideoToolbox decode H.264 and HEVC on the VPU (`drivers/QcomIris`), checked picture by
   picture up to 1080p. Off by default: VP9, 10-bit, sleep and recovery after errors are untested. The firmware `vpu20_2v.mbn` is
   in `proprietary-files.txt`.
-- Modem (2026-12-23): `modem=3` starts the phone's own modem and switches its radio on: with a SIM it registers with the
-  carrier over LTE. `modem=2` leaves the radio off. iOS does not know of the modem yet: no signal bars, calls, messages or
-  mobile data. Its storage is served from copies in memory; nothing is written to flash. It runs beside Wi-Fi. Off by default.
+- Modem (2026-12-24): `modem=3` starts the phone's own modem and switches its radio on: with a SIM it registers with the
+  carrier over LTE. `modem=2` leaves the radio off. With `--variant cellular` iOS uses it (see below): the home screen shows
+  the signal bars. **Calls, emergency calls among them, texts and mobile data do not work.** Its storage is served from copies in
+  memory; nothing is written to flash. It runs beside Wi-Fi. Off by default.
 - Bluetooth (2026-11-14): the WCN6750 through sheng's QcaBluetooth (`drivers/QcaBluetooth`), firmware read from the
   `bluetooth_a/b` partition, iOS 27 only: the controller starts and scanning works. Pairing, Bluetooth audio and sleep/wake
   are untested.
@@ -179,6 +181,18 @@ A first boot, or one after the Data seed or the data protection settings change,
 The board as written is the 8 GB / 128 GB phone. For the other one add `--variant 12gb-256gb` to `A`, so that
 every command has it; it also gives the loader that phone's memory map. It needs its own Data seed (200 GiB); the outputs are
 under `out/asteroids-12gb-256gb/`.
+
+### iOS's telephony on the phone's modem
+
+Add `--variant cellular` to `A` and `--kernel-arg modem=3` to the payload command. iOS then sees one of Apple's basebands
+(`package/ModemBaseband.cpp`), and its messages go to the phone's modem, but for those `package/ModemGuard.c` holds back: texts,
+calls, changes to the SIM and to the choice of networks. There is no data path yet. `docs/cellular.md` lists what is missing.
+
+The runtime step needs `Mav24.Release.bbfw`, which iOS offers to its baseband at the start. The bridge drops it: the phone's modem keeps
+its own firmware. The file is Apple's and part of iOS. Copy it from `/usr/standalone/update/` of the root image to
+`.cache/apple-baseband/`, or name it with `UNIXNU_BASEBAND_FIRMWARE`. Never commit it, and do not give away an image made with it.
+
+The unique device ID differs between an image with this variant and one without it, so an app may take the phone for another one.
 
 ### The state tested on the phone
 
