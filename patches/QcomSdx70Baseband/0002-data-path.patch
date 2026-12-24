@@ -1,0 +1,53 @@
+asteroids: the data path of this phone (package/ModemIpa.cpp).
+- Packets from the modem come out of the IPA's pipe 18, not 23.
+- The data port is set up once the IPA and the modem agree (native_xigua_data[0]), not with iOS's first WDS client.
+- The handling of a baseband reset does not depend on who starts the network sessions: with modem-data=2 iOS does (native_xigua_wds[0] is 0).
+diff -ru a/commcenter/CommCenterAbpReset.inc b/commcenter/CommCenterAbpReset.inc
+--- a/commcenter/CommCenterAbpReset.inc	2026-12-24 18:42:03
++++ b/commcenter/CommCenterAbpReset.inc	2026-12-24 18:42:03
+@@ -51,7 +51,7 @@
+     if (r.service != 2 || r.channel >= CBQ_CHANNELS || r.len != 11 ||
+         sdu[0] != 0 || cbd_rd16(sdu + 3) != 0x2e || cbd_rd16(sdu + 5) != 4 ||
+         sdu[7] != 1 || cbd_rd16(sdu + 8) != 1 || sdu[10] != 4) return false;
+-    if (!bb_baseband_service || !bb_pci_control || !bb_embedded_selected() ||
++    if (!bb_baseband_service || !bb_pci_control ||
+         (!bb_abp_reset.pending && bb_sahara.state != CBS_FINISHED)) return false;
+     for (unsigned slot = 0; slot < bb_qmux.modem_slots; ++slot) {
+         const auto &pdp = bb_pdp_clients[slot];
+diff -ru a/commcenter/MarbleAbpOwner.inc b/commcenter/MarbleAbpOwner.inc
+--- a/commcenter/MarbleAbpOwner.inc	2026-12-24 18:42:03
++++ b/commcenter/MarbleAbpOwner.inc	2026-12-24 18:42:03
+@@ -47,7 +47,7 @@
+     maCount(5);
+ }
+ static bool maEnabled() {
+-    return native_xigua_abp[0] && bb_embedded_selected() && bb_baseband_service && bb_pci_control &&
++    return native_xigua_abp[0] && bb_baseband_service && bb_pci_control &&
+         xigua_baseband_control_context_ready(bb_native_control,bb_now_ms());
+ }
+ static void maReset() {
+diff -ru a/commcenter/MarbleDataPort.h b/commcenter/MarbleDataPort.h
+--- a/commcenter/MarbleDataPort.h	2026-12-24 18:42:03
++++ b/commcenter/MarbleDataPort.h	2026-12-24 18:42:03
+@@ -4,6 +4,6 @@
+ // SM7475 APPS_WAN_CONS is pipe 23. Pipe 24 belongs to a different client.
+ // Embedded endpoint, interface, QMAP framing and MTU are the xigua profile.
+ #undef QCOM_BASEBAND_MODEM_TX_ENDPOINT
+-#define QCOM_BASEBAND_MODEM_TX_ENDPOINT 23u
++#define QCOM_BASEBAND_MODEM_TX_ENDPOINT 18u /* asteroids: IPA 5.2 of the SM7635 */
+ #define QCOM_BASEBAND_WDA_READBACK 1
+ #include "coachz_bb_data.h"
+diff -ru a/commcenter/coachz_baseband.cpp b/commcenter/coachz_baseband.cpp
+--- a/commcenter/coachz_baseband.cpp	2026-12-24 18:42:03
++++ b/commcenter/coachz_baseband.cpp	2026-12-24 18:42:03
+@@ -353,8 +353,10 @@
+   }
+ }
+ 
++extern "C" { extern volatile uint32_t native_xigua_data[22]; }
+ static void bb_data_start(void)
+ {
++  if (!native_xigua_data[0]) return;   // asteroids: the owner has no data path (yet); marble_data_poll starts it
+   if (bb_data.step != CBD_IDLE) return;
+   bb_data.has_dpm = cbq_server_find(&bb_qmux, CBD_SVC_DPM) != nullptr;
+   bb_data.has_wda = cbq_server_find(&bb_qmux, CBD_SVC_WDA) != nullptr;

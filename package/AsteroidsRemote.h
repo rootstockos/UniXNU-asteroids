@@ -42,6 +42,8 @@ void pasShutdown(uint32_t pas);
 uint8_t *shareWithModem(uint64_t pa, uint32_t bytes, uint64_t table_pa, int32_t *answer);
 // A VRM regulator (cmd-db name) on at mv millivolts (an active vote); 0 or a negative error.
 int voteVrm(const char *name, uint32_t mv);
+// The IPA's core clock (cmd-db IP0) on, near 120 MHz; 0 or a negative error, -60 when nothing confirmed it.
+int voteIpaClock();
 // From any thread: makes the thread call asteroids_wpss_service() soon.
 void wakeWpss();
 }  // namespace asteroids_remote

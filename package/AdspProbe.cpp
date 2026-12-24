@@ -788,6 +788,21 @@ int voteVrm(const char *name, uint32_t mv) {
     e.address = r.address + 4;
     return voteResources(r, e, mv, 1, nullptr);
 }
+// A clock with a BCM's vote, as Linux's clk-rpmh.c writes it (commit, valid, state): the state is the rate in the BCM's unit (kHz, the first word of
+// its auxiliary data, which qcom_cmd_db_find gives as halves), 1 the lowest that is on.
+int voteIpaClock() {
+    QcomRpmhResource r;
+    if (!gDb || !gDbRead) return -19;
+    if (qcom_cmd_db_find(gDb, kCmdDbSize, "IP0", &r)) return -2;
+    const uint32_t unit = r.level_count ? r.levels[0] | (r.level_count > 1 ? (uint32_t)r.levels[1] << 16 : 0) : 0;
+    uint32_t state = unit ? 120000 / unit : 1;
+    if (!state || state > 0x3fff) state = 1;
+    bool seen = false;
+    int rc = 0;
+    for (unsigned tries = 0; !rc && !seen && tries < 3; ++tries) rc = voteResources(r, r, 3u << 29 | state, 3u << 29 | state, &seen);
+    IOLog("modem data: clock state %u (unit %u) %d/%d\n", state, unit, rc, seen);
+    return rc ? rc : seen ? 0 : -60;
+}
 uint8_t *shareWithModem(uint64_t pa, uint32_t bytes, uint64_t table_pa, int32_t *answer) {
     Window table = {}, shared = {};
     if (!mapWindow(table, table_pa, 0x4000, kIOMapWriteCombineCache)) return nullptr;

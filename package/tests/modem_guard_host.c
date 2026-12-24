@@ -22,6 +22,41 @@ static int ask(uint32_t service, uint16_t message, const uint8_t *fields, uint32
     CHECK(a[5] == 7 && !a[6] && a[7] == 2 && a[8] == 4 && !a[9] && a[10] == (a[12] != 0) && !a[11] && !a[13]);
     return a[12];
 }
+// The modem's answer to a request, with a reason: what the client gets, as above.
+static int told(uint16_t message, uint8_t error, uint32_t service) {
+    const uint8_t r[21] = {2, 0x34, 0x12, (uint8_t)message, 0, 14, 0, 2, 4, 0, error != 0, 0, error, 0, 0x11, 4, 0, 6, 0, 33, 0};
+    memset(a, 0xee, sizeof a);
+    const uint32_t n = modem_guard_reply(&g, service, r, sizeof r, a);
+    if (n) CHECK(n == 14 && a[0] == 2 && a[1] == 0x34 && a[2] == 0x12 && a[3] == (uint8_t)message && !a[4] && a[5] == 7 && a[7] == 2 && a[8] == 4);
+    return n ? a[12] : -1;
+}
+static void sessions(void) {
+    memset(&g, 0, sizeof g);
+    CHECK(ask(WDS, 0x20, 0, 0) == 14 && ask(WDS, 0xc8, 0, 0) == 0 && g.sessions == 1 && g.network == 1 && !g.started);
+    CHECK(ask(WDS, 0x21, 0, 0) == -1 && ask(WDS, 0x2d, 0, 0) == -1);
+    g.allow = MODEM_GUARD_ATTACH;
+    CHECK(ask(WDS, 0x20, 0, 0) == 14 && ask(WDS, 0xc8, 0, 0) == -1);
+    g.allow |= MODEM_GUARD_SESSIONS;
+    CHECK(ask(WDS, 0x20, 0, 0) == -1 && g.started == 1 && g.sessions == 2);
+    g.allow = 0;   // the limit is reached
+    CHECK(ask(WDS, 0x20, 0, 0) == 14 && g.started == 1);
+    CHECK(told(0x20, 14, WDS) == -1 && g.start_error == 14 && g.start_reason == (6u << 16 | 33));
+    CHECK(told(0x20, 0, WDS) == -1 && !g.start_error && !g.start_reason);
+    CHECK(told(0xc8, 0, WDS) == -1 && !g.attach_error && told(0xc8, 48, WDS) == 0 && g.attach_error == 48);
+    CHECK(told(0xc8, 48, NAS) == -1 && told(0x2d, 14, WDS) == -1 && modem_guard_reply(&g, WDS, a, 6, a) == 0);
+    const uint8_t cut[10] = {2, 1, 0, 0x20, 0, 3, 0, 2, 9, 0};
+    CHECK(!modem_guard_reply(&g, WDS, cut, sizeof cut, a) && g.start_error == 0xffff);
+}
+static void sending(void) {   // modem-sms, modem-sms-send
+    memset(&g, 0, sizeof g);
+    g.sends = 2;
+    CHECK(ask(WMS, 0x5c, 0, 0) == 94 && ask(WMS, 0x5a, 0, 0) == 94 && ask(WMS, 0x20, 0, 0) == 94 && g.sends == 2);   // not allowed at all
+    g.allow = MODEM_GUARD_TEXTS;
+    CHECK(ask(WMS, 0x5c, 0, 0) == -1 && ask(WMS, 0x5a, 0, 0) == -1 && ask(WMS, 0x37, 0, 0) == -1 && ask(WMS, 0x5b, 0, 0) == 94);
+    CHECK(ask(WMS, 0x42, 0, 0) == 94 && ask(WMS, 0x24, 0, 0) == 94 && ask(WMS, 0x100, 0, 0) == 94 && g.sends == 2);
+    CHECK(ask(WMS, 0x20, 0, 0) == -1 && ask(WMS, 0x59, 0, 0) == -1 && ask(WMS, 0x20, 0, 0) == 94 && ask(WMS, 0x59, 0, 0) == 94 && g.sent == 2 && !g.sends);
+    CHECK(ask(VOICE, 0x20, 0, 0) == 94);
+}
 static void texts(void) {
     static const uint16_t held[] = {0x20, 0x21, 0x24, 0x35, 0x42, 0x4f, 0x51, 0x59, 0x100}, pass[] = {0, 1, 0x1e, 0x22, 0x31, 0x32, 0x37, 0x47, 0x4c};
     for (unsigned i = 0; i < sizeof held / sizeof *held; ++i) CHECK(ask(WMS, held[i], 0, 0) == 94);
@@ -78,7 +113,7 @@ static int session(int by_place) {
 }
 int main(void) {
     g.asked_mode = -1;
-    texts(); calls_and_card(); network(); mode(); not_requests();
+    texts(); sessions(); sending(); memset(&g, 0, sizeof g); g.asked_mode = -1; calls_and_card(); network(); mode(); not_requests();
     CHECK(session(0) == 0); CHECK(session(1) == 2);
     if (!failed) puts("modem guard: ok");
     return failed != 0;

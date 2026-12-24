@@ -2,7 +2,7 @@
 // asteroids: the modem (MPSS) of the Nothing Phone (3a) (SM7635), started to see which services it offers. modem=1 surveys (reads only),
 // modem=2 starts it and lists what it announces on the IPC router, the radio as it starts (off), modem=3 also switches the radio on: the phone
 // may then register with the SIM's network, and with the board variant "cellular" iOS's own telephony uses it (ModemBaseband.cpp). Without
-// modem=N nothing here runs. No data path (IPA). It gets its settings files from the phone's firmware partition (ModemFiles.c). Its EFS
+// modem=N nothing here runs. The data path is in ModemIpa.cpp, off without modem-data=N. It gets its settings files from the phone's firmware partition (ModemFiles.c). Its EFS
 // partitions (IMEI, calibration) are read once into memory and served from there (ModemStorage.c): what the modem writes
 // is lost at the restart, and nothing here can write to flash.
 //
@@ -26,6 +26,7 @@ extern "C" {
 #include "AsteroidsRemote.h"
 #include "ModemBaseband.h"
 #include "ModemFiles.h"
+#include "ModemIpa.h"
 #include "ModemRadio.h"
 #include "ModemServices.h"
 #include "ModemStorage.h"
@@ -71,6 +72,7 @@ struct Modem {
     ModemFiles *files;   // its own allocation: together they are more than one may take
     ModemRadio radio;
     int32_t share, locator;
+    int32_t ipa_out;   // the entry that tells the modem whether the IPA has its clock
     uint8_t *block;          // a packet with a block of a file, waiting for room; block_length: 0 when none does
     uint32_t block_length;
     uint8_t *intents;   // kIntentSize * kIntents bytes of receive buffers
@@ -172,8 +174,13 @@ void otherReceive(const uint8_t *packet, uint32_t length) {
     if (length < QCOM_QRTR_HEADER) return;
     memcpy(&type, packet + 4, 4); memcpy(&node, packet + 8, 4); memcpy(&from, packet + 12, 4); memcpy(&size, packet + 20, 4); memcpy(&port, packet + 28, 4);
     if (type != QCOM_QRTR_DATA || size > length - QCOM_QRTR_HEADER) return;
-    if (port == kPortRadio) modem_radio_answer(&gModem->radio, (uint32_t)sinceStart(), packet + QCOM_QRTR_HEADER, size);
+    if (port == kModemIpaClient) modem_ipa_client(node, from, packet + QCOM_QRTR_HEADER, size);
+    else if (port == kPortRadio) modem_radio_answer(&gModem->radio, (uint32_t)sinceStart(), packet + QCOM_QRTR_HEADER, size);
     else if (port >= MODEM_FILES_PORT) modem_files_packet(gModem->files, port, node, from, packet + QCOM_QRTR_HEADER, size);
+}
+void ipaReceive(void *, QcomQrtr *, uint32_t, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length) {modem_ipa_host(node, from, data, length);}
+void ipaSend(uint32_t from, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length) {
+    qcom_qrtr_send_data(&gModem->qrtr, from, node, port, data, length);
 }
 void channelReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
     modem_services_packet(&gModem->services, data, length);
@@ -202,6 +209,13 @@ void serviceSmp2p() {
     if ((value & kHandover) && !m.handed_over) {
         m.handed_over = true;
     }
+    // The modem asks (bit 0) whether the IPA has its clock: yes (bit 1), and that the answer counts (bit 0), one after the other.
+    const int asked = modem_ipa_level() ? qcom_smp2p_find_in(&m.p2p, "ipa") : -1;
+    if (asked >= 0) {
+        const bool on = qcom_smp2p_in_value(&m.p2p, asked) & 1;
+        const uint32_t bits[2] = {on ? 2u : 1u, on ? 1u : 2u};
+        for (uint32_t bit : bits) if (qcom_smp2p_update(&m.p2p, m.ipa_out, bit, on ? bit : 0)) kickSmp2p();
+    }
 }
 void serviceGlink() {
     Modem &m = *gModem;
@@ -216,6 +230,7 @@ void serviceGlink() {
     if (m.count < kQueue / 2)
         if (const uint32_t n = modem_radio_next(&m.radio, &m.services, (uint32_t)sinceStart(), ask, &to))
             qcom_qrtr_send_data(&m.qrtr, kPortRadio, m.qrtr.remote_node, to, ask, n);
+    if (m.count < kQueue / 2) modem_ipa_poll(&m.services, m.qrtr.remote_node);
     while (m.count && m.channel->up && qcom_glink_send(&m.glink, m.channel, m.queue[m.head].data, m.queue[m.head].length) == QcomGlinkOk) {
         m.head = (m.head + 1) % kQueue;
         m.count--;
@@ -290,6 +305,7 @@ void start() {
     if (!out) {fail(StSmp2p, rc ? rc : -2); return;}
     qcom_smp2p_init_out(&m.p2p, reinterpret_cast<volatile uint32_t *>(out), 0, kRemotePid);
     qcom_smp2p_add_entry(&m.p2p, "master-kernel");
+    m.ipa_out = qcom_smp2p_add_entry(&m.p2p, "ipa");
     R::enableDoorbell(kIpcc, kSignalSmp2p);
     R::enableDoorbell(kIpcc, kSignalGlink);
     m.running = true;
@@ -317,6 +333,8 @@ void start() {
         return;
     }
     reached(StLoadState);
+    modem_ipa_start(m.part, ipaSend);   // before the modem, which finds its tables there; without it the modem starts all the same
+    if (modem_ipa_level()) qcom_qrtr_add_service(&m.qrtr, kModemIpaService, kModemIpaHostInstance, kModemIpaHost, ipaReceive, nullptr);
     IOLog("modem: loading\n");
     m.began = mach_absolute_time();
     rc = R::pasBoot("modem:modem", kPas, kBase, kSize, &m.kib, &m.scm, kMetadata);
@@ -386,7 +404,7 @@ extern "C" void asteroids_modem_service(void) {
 // iOS's messages wait for the next look.
 extern "C" uint32_t asteroids_modem_wait(void) {
     if (!gModem || !gModem->running || !gModem->glink_started) return 0;
-    return gModem->bridge ? modem_baseband_wait() : 1000;
+    return modem_ipa_busy() ? 1 : gModem->bridge ? modem_baseband_wait() : modem_ipa_level() ? 10 : 1000;
 }
 
 // The log's rows (BootLog.c): row index into out, 0 past the last one.
@@ -411,9 +429,13 @@ extern "C" int asteroids_modem_row(unsigned index, char *out, size_t cap) {
     if (index == 4) return snprintf(out, cap, "[modem] locator %d", m->locator);
     if (index < 8) return m->files ? modem_files_row(m->files, index - 5, out, cap) : 0;
     if (index < 11) return modem_radio_row(&m->radio, index - 8, out, cap);
-    if (m->bridge) {
-        if (index < 13) return modem_baseband_row(index - 11, out, cap);
+    if (modem_ipa_row(0, out, cap)) {
+        if (index < 13) return modem_ipa_row(index - 11, out, cap);
         index -= 2;
+    }
+    if (m->bridge) {
+        if (index < 14) return modem_baseband_row(index - 11, out, cap);
+        index -= 3;
     }
     return modem_services_row(&m->services, index - 11, out, cap);
 }

@@ -707,10 +707,11 @@ if not os.environ.get('QCOM_SDX70_DIR'):
         run(['patch', '-p1', '-s', '-F0', '-d', SDX70, '-i', change])
 sdx70_flags = tuple(flag for name in ('commcenter', 'include', 'transport', 'ims', 'ipa') for flag in ('-isystem', str(SDX70 / name)))   # its own warnings are not ours
 compile_cpp(KITS / 'ModemBaseband.cpp', board_dir / 'ModemBaseband.o', ('-I', str(KITS), *sdx70_flags, '-Wno-unused-function', '-Wno-unused-const-variable', '-Os'))
+compile_cpp(KITS / 'ModemIpa.cpp', board_dir / 'ModemIpa.o', ('-I', str(KITS), '-I', str(smmu4k), *sdx70_flags, '-Oz'))
 compile_cpp(SDX70 / 'commcenter/coachz_baseband.cpp', board_dir / 'coachz_baseband.o', (*sdx70_flags, '-DCBS_CHIP_ID=0x002AF0E1u', '-Wno-everything', '-Oz'))
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_coachz_baseband.cpp',
      board_dir / 'coachz_baseband.o', board_dir / 'coachz_baseband.late.o'])
-board_objects += [board_dir / 'ModemBaseband.o', board_dir / 'coachz_baseband.late.o']
+board_objects += [board_dir / 'ModemBaseband.o', board_dir / 'ModemIpa.o', board_dir / 'coachz_baseband.late.o']
 # The audio DSP firmware reader (sheng_fw_*, which AdspProbe uses): a VFS reader, so with kern_exec's BSD flags, as iPadOS 17's
 # boot progress kit builds it (build-boot-progress.py).
 compile_c(KITS / 'AdspFirmware.c', board_dir / 'AdspFirmware.bsd.o', recipe='bsd/DEVELOPMENT/kern_exec.o.json',
@@ -730,7 +731,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h', source, ABI_PATH, HID_ABI_PATH, keystore_source,
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp', hid_source, hid_probe, *gmu_sources, *smmu_sources, *vote_sources,
            KITS / 'AsteroidsWifi.cpp', KITS / 'AsteroidsWifiFiles.c',
-           KITS / 'ModemBaseband.cpp', KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.c', KITS / 'BluetoothFirmware.h', KITS / 'WcnPower.h',
+           KITS / 'ModemBaseband.cpp', KITS / 'ModemIpa.cpp', KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.c', KITS / 'BluetoothFirmware.h', KITS / 'WcnPower.h',
            KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', KITS / 'Sm7635VideoCc.c', KITS / 'Sm8550AppsSmmu.c', KITS / 'ShengScm.h',
            KITS / 'AppsSmmuLock.h', KITS / 'AsteroidsGeniUart.c', KITS / 'AsteroidsGeniUart.h',
            *kit_sources, *[KITS / (stem + '.cpp') for stem in ('CpuFreqProbe', 'CpuTopProbe', 'PanelProbe', 'AdspProbe', 'WpssProbe', 'ModemProbe', 'BatteryProbe', 'ButtonProbe',

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The owner of the CommCenter bridge (drivers/QcomSdx70Baseband/commcenter) on this board: what transport/QcomSdx70Mpss.cpp is on the SM8550.
 // Its own work: the queue of packets for the modem, the questions about the SIM that tell the bridge which subscription is ready
-// (MarbleSimSlots.inc, MarbleReinsert.inc, run here), and the guard (ModemGuard.h) every message of iOS passes. No data path: the hooks for
-// packets of the network interfaces refuse, and the bridge's switches for data, calls and IMS stay off.
+// (MarbleSimSlots.inc, MarbleReinsert.inc, run here), and the guard (ModemGuard.h) every message of iOS passes. The packets of the network
+// interfaces are ModemIpa.cpp's, and so is the switch for the data port; the bridge's switches for calls and IMS stay off.
+//
+// Boot arguments: modem-sms=1 turns on iOS's text service, to receive; modem-sms-send=N also lets it send N texts for each start of the phone,
+// the ones iOS sends by itself (to register the number for iMessage) included.
 //
 // Threads: everything runs on the modem's thread (ModemProbe.cpp), but for the publication of the bridge's IOKit services, once, on a thread
 // of its own (registering classes waits for kext locks). Until that is done nothing else calls the bridge.
@@ -11,10 +14,12 @@
 #include <kern/thread.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <mach/kmod.h>
+#include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include "BoardClasses.h"
 #include "ModemBaseband.h"
 #include "ModemGuard.h"
+#include "ModemIpa.h"
 #include "QcomQrtr.h"
 #include "QcomBaseband.h"
 #include "QcomModem.h"
@@ -28,7 +33,7 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 void coachz_baseband_static_init(void);
 // The state the bridge shares with its owner. The first word of most is a switch: on are the subscriptions by SIM place (nas2), the
-// owner's handling of the modem's reset (abp) and the network session's (wds: with it iOS cannot start data by itself).
+// owner's handling of the modem's reset (abp) and the network session's (wds: with it iOS cannot start data by itself; off with modem-data=2).
 volatile uint32_t native_xigua_abp[24] = {1};
 volatile int32_t native_xigua_auto[8];
 volatile uint32_t native_xigua_data[24];
@@ -72,7 +77,8 @@ uint32_t gHead, gLocalNode, gLost, gMostQueued, gBusyUntil, gDue[2], gDeadline[2
 uint32_t gToModem, gFromModem;
 int gReady, gStatus = 1;   // 1: not asked for
 bool gFed, gAdmitted;
-ModemGuard gGuard = {0, 0, 0, 0, 0, 0, 0, -1};
+ModemGuard gGuard = {.asked_mode = -1};
+unsigned gTexts;
 const ModemServices *gServices;
 
 uint64_t now64() {
@@ -111,6 +117,7 @@ uint32_t serviceAt(uint32_t port) {
 }
 void bridgeSend(uint32_t local, uint32_t node, uint32_t port, const void *message, uint32_t length) {
     uint8_t answer[MODEM_GUARD_ANSWER];
+    gGuard.allow = (modem_ipa_sessions() ? MODEM_GUARD_SESSIONS : 0) | (modem_ipa_level() >= 2 ? MODEM_GUARD_ATTACH : 0) | (gTexts ? MODEM_GUARD_TEXTS : 0);
     if (const uint32_t n = modem_guard(&gGuard, serviceAt(port), static_cast<const uint8_t *>(message), length, answer)) {
         coachz_baseband_qrtr(local, node, port, answer, n);
         return;
@@ -177,12 +184,7 @@ void server(uint32_t service, uint32_t instance, uint32_t node, uint32_t port, b
 }
 }  // namespace
 
-// ---- what the bridge calls and this board does not have yet: the data path, calls ----
-extern "C" void coachz_modem_data_receiver(void (*)(uint32_t, const uint8_t *, uint32_t, uint32_t)) {}
-extern "C" int coachz_modem_data_send(uint32_t, const uint8_t *, uint32_t) {return ENETDOWN;}
-extern "C" void xigua_baseband_tx_kick(void) {}
-extern "C" unsigned xigua_baseband_tx_capacity(void) {return 0;}
-extern "C" int xigua_baseband_tx_batch(uint32_t, const XiguaBasebandTxPacket *, unsigned) {return ENETDOWN;}
+// ---- what the bridge calls and this board does not have yet: calls, and network sessions of the bridge's own (packets: ModemIpa.cpp) ----
 extern "C" void marble_cell_config_set(const MarbleCellConfig *) {}
 extern "C" void marble_voice_demand(uint64_t) {}
 extern "C" void marble_voice_occupied(bool) {}
@@ -192,6 +194,9 @@ extern "C" void marble_wan_publication(unsigned) {}
 bool modem_baseband_wanted() {return coachz_baseband_enabled() != 0;}
 void modem_baseband_start(uint32_t local_node) {
     gLocalNode = local_node;
+    if (modem_ipa_level() >= 2) native_xigua_wds[0] = 0;   // iOS may start network sessions
+    PE_parse_boot_argn("modem-sms", &gTexts, sizeof gTexts);
+    if (gTexts) PE_parse_boot_argn("modem-sms-send", &gGuard.sends, sizeof gGuard.sends);
     gStatus = 2;
     thread_t thread = nullptr;
     if (kernel_thread_start(publish, nullptr, &thread) != KERN_SUCCESS) {gStatus = -1; return;}
@@ -214,7 +219,11 @@ void modem_baseband_packet(const uint8_t *packet, uint32_t length) {
     if (port == kRadioPort || port == kRadioPort + 1) answered(port - kRadioPort, node, from, data, size);
     else if (port == kSimPort) {msReply(node, from, data, size); mrPhysical();}
     else if (port == kReinsertPort) mrReply(node, from, data, size);
-    else if (coachz_baseband_qrtr(port, node, from, data, size)) gFromModem++;
+    else {
+        uint8_t answer[MODEM_GUARD_ANSWER];
+        const uint32_t n = modem_guard_reply(&gGuard, serviceAt(from), data, size, answer);
+        if (coachz_baseband_qrtr(port, node, from, n ? answer : data, n ? n : size)) gFromModem++;
+    }
 }
 void modem_baseband_poll(const ModemServices *services, uint32_t node) {
     if (!__atomic_load_n(&gReady, __ATOMIC_ACQUIRE) || node == QCOM_QRTR_NODE_BROADCAST) return;
@@ -268,5 +277,8 @@ int modem_baseband_row(unsigned index, char *out, size_t cap) {
         return snprintf(out, cap, "[modem] iOS sim: asked %d answers %d timeouts %d error %d ready %x | place 1: %d/%d/%d state %d, place 2: %d/%d/%d state %d | routes %x %x | "
                         "network 1: %d %d %d, 2: %d %d %d", s[1], s[2], s[4], s[3], s[9], s[12], s[13], s[14], s[16], s[22], s[23], s[24], s[26], r0[0], r1[0],
                         native_xigua_nas[3], native_xigua_nas[7], native_xigua_nas[10], native_xigua_nas2[3], native_xigua_nas2[7], native_xigua_nas2[10]);
+    if (index == 2)
+        return snprintf(out, cap, "[modem] iOS may %x | sessions: started %u, held back %u, last error %u (%x) | attach settings: error %u | texts: %u sent, %u more",
+                        gGuard.allow, gGuard.started, gGuard.sessions, gGuard.start_error, gGuard.start_reason, gGuard.attach_error, gGuard.sent, gGuard.sends);
     return 0;
 }
