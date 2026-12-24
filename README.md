@@ -50,6 +50,8 @@ stays busy (the big cores at 85–90% over a boot); what keeps them busy is not 
   carrier over LTE. `modem=2` leaves the radio off. With `--variant cellular` iOS uses it (see below): the home screen shows
   the signal bars. **Calls, emergency calls among them, texts and mobile data do not work.** Its storage is served from copies in
   memory; nothing is written to flash. It runs beside Wi-Fi. Off by default.
+- Cameras (2026-12-25): a first driver for the ultrawide camera's raw pictures (`camera=1` to `5`), tested only on the Mac against a
+  pretended phone and **not yet run on the phone**. iOS cannot use it. Off by default; `docs/camera.md`.
 - Bluetooth (2026-11-14): the WCN6750 through sheng's QcaBluetooth (`drivers/QcaBluetooth`), firmware read from the
   `bluetooth_a/b` partition, iOS 27 only: the controller starts and scanning works. Pairing, Bluetooth audio and sleep/wake
   are untested.

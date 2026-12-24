@@ -286,6 +286,24 @@ command = "fastboot boot of an image with modem=2 wifi=0 bluetooth=0"
 revision = "4db674043dff9ef5f1ef3c7fc81d8e76f826a063"
 
 [[area]]
+id = "camera"
+status = "implemented"
+components = []
+paths = ["package/Camera*", "package/QcomCamCci.*", "package/tests/camera*", "scripts/camera-picture.py", "docs/camera.md"]
+inputs = ["The stock devicetree (cameras, regulator chips, CSIPHY 2.2.1, CSID and TFE 665, SMMU streams 0x880 and 0x8a0); register numbers and values from Linux's camcc-milos.c, gcc-milos.c, csid-340.c, vfe-340.c and imx355.c and from Nothing's camera and WL28681 drivers.", "UniXNU QcomCamera e84684d for the cameras' I2C (QcomCamCci.c, BSD-2-Clause-Patent)."]
+configuration = ["Off by default. camera=1 looks and changes nothing, 2 wakes the regulator chips, 3 reads the ultrawide and the tele camera's IDs, 4 takes the ultrawide camera's test picture, 5 a real one, of which a small copy goes to the log. camera-delay=N: seconds after the GPU, 60 without it."]
+procedure = ["Run package/tests/camera.sh after a change.", "On the phone go up one level at a time and read the [camera] rows; docs/camera.md says what they should be."]
+findings = ["2026-12-25: the driver runs against a pretended phone on the Mac (package/tests/camera.sh: 23 cases, among them missing chips, wrong voltages, clocks that do not start, no frames and a frame past its buffer). It was not run on the phone. The test found one mistake: a clock of the chip that never started stayed requested."]
+completion = ["Pictures of all cameras in iOS's Camera app."]
+limits = ["Never run on the phone. Raw pictures of the ultrawide camera only, no use for iOS. The PHY's analog side, the cameras' I2C addresses and access from this side of the secure world are unknown."]
+next_action = ["Run camera=1 on the phone, then 2 to 5 one at a time."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/CameraHw.c"
+result = "The pretended phone's 23 cases pass on the Mac."
+
+[[area]]
 id = "power"
 status = "implemented"
 components = ["AppleKeyStoreState"]
