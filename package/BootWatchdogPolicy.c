@@ -16,6 +16,7 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <sys/kauth.h>
+extern int coachz_baseband_enabled(void) __attribute__((weak_import));   // not in the iPadOS 17 kernel
 
 static const char policy_head[] =
  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -236,7 +237,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(!PE_parse_boot_argn("lite-keep",lite_keep,sizeof(lite_keep)))lite_keep[0]=0;lite_keep[sizeof(lite_keep)-1]=0;
  if(lite)for(const char *c=lite_jobs;*c;) {
   const char *e=c;while(*e && *e!=',')++e;
-  int kept=0;
+  static const char telephony[]="com.apple.CommCenter";   // the board variant "cellular": iOS uses the modem (ModemBaseband.cpp)
+  int kept=coachz_baseband_enabled && coachz_baseband_enabled() && (size_t)(e-c)==sizeof(telephony)-1 && !memcmp(telephony,c,sizeof(telephony)-1);
   for(const char *k=lite_keep;*k && !kept;) {
    const char *ke=k;while(*ke && *ke!=',')++ke;
    kept=(ke-k)==(e-c) && !memcmp(k,c,(size_t)(e-c));

@@ -1812,7 +1812,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // asteroids: the modem (ModemProbe.cpp, modem=N): stage and error, crash reason, the services it announces and looks for.
   if (&asteroids_modem_row) {
     char row[400];
-    for (unsigned i = 0; i < 20 && asteroids_modem_row(i, row, sizeof row) > 0; ++i) at = put(out, at, cap, row, sizeof row);
+    for (unsigned i = 0; i < 22 && asteroids_modem_row(i, row, sizeof row) > 0; ++i) at = put(out, at, cap, row, sizeof row);
   }
   // asteroids: the WiFi module on the WPSS (AsteroidsWifi.cpp, wifi=5): stage and error, interrupts and vectors seen, QRTR packets in/out,
   // DMA KiB used/peak, firmware files served|refused<<16, SMMU result, dropped packets, scans asked, networks, rounds/1024, start result,

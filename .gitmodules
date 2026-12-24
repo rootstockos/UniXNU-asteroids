@@ -21,3 +21,6 @@
 	path = drivers/GopFramebuffer
 	url = https://github.com/rootstockos/GopFramebuffer.git
 	branch = asteroids
+[submodule "drivers/QcomSdx70Baseband"]
+	path = drivers/QcomSdx70Baseband
+	url = https://github.com/UniXNU/QcomSdx70Baseband.git

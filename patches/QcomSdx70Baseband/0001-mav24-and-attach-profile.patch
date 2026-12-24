@@ -1,0 +1,30 @@
+asteroids: two changes to UniXNU QcomSdx70Baseband (899fb78) for iOS 27 on this phone. scripts/build-native-legacy-display-27.py applies them to
+a copy of the submodule.
+- The updater of Mav24 (chip 0x2AF0E1) wants the same default key hash as Mav16's.
+- The message with the carrier's attach settings (WDS 0xC8) goes to the board's owner instead of being refused, after which CommCenter
+  resets the baseband. package/ModemGuard.c answers it.
+diff --git a/commcenter/MarbleEmbedded.inc b/commcenter/MarbleEmbedded.inc
+index 5c6705d..26b08b8 100644
+--- a/commcenter/MarbleEmbedded.inc
++++ b/commcenter/MarbleEmbedded.inc
+@@ -27,6 +27,7 @@ bool bb_embedded_host_allowed(uint32_t service,const uint8_t *sdu,unsigned bytes
+     case 0x01: case 0x03: case 0x22: case 0x2a: case 0x2b: case QmWdsSettings:
+     case 0x30: case 0x37: case QmWdsFamily: case 0x85: case 0x91:
+     case QmWdsBindMux: case QmWdsBindSubscription: case QmWdsGetSubscription: case 0xcd:
++    case 0xc8: // Set Attach Profile Info 3GPP: refused, CommCenter resets the baseband ("Failure to Push"). The board's owner decides.
+     case 0x555b: case 0x5564:
+         return true;
+     default:
+diff --git a/commcenter/coachz_bb_sahara.h b/commcenter/coachz_bb_sahara.h
+index 9d9e924..7ee5479 100644
+--- a/commcenter/coachz_bb_sahara.h
++++ b/commcenter/coachz_bb_sahara.h
+@@ -96,7 +96,7 @@ static inline void cbs_hello(struct cbs_out *o, uint32_t mode)
+  * hardware id with the chip id at offset 4, 4 the PK hash. Any other hash means fused, and BBUpdater then refuses to load images without a personalized
+  * manifest (kBBUReturnUnPersonalizedImageError), so this answers the loader's default (BBULoader::create), which reads as unfused. Nothing here checks
+  * an image: this modem runs its own firmware. Other registers read as zero. `out` holds `size` bytes. */
+-#if CBS_CHIP_ID == 0x001FE0E1u
++#if CBS_CHIP_ID == 0x001FE0E1u || CBS_CHIP_ID == 0x002AF0E1u   /* Mav16 to Mav24: the default of iOS 27's libBBUpdaterDynamic */
+ static const uint8_t cbs_default_pk_hash[48] = {
+     0xd4, 0x0e, 0xee, 0x56, 0xf3, 0x19, 0x46, 0x65, 0x57, 0x41, 0x09, 0xa3, 0x92, 0x67, 0x72, 0x4a,
+     0xe7, 0x94, 0x41, 0x34, 0xcd, 0x53, 0xcb, 0x76, 0x7e, 0x29, 0x3d, 0x3c, 0x40, 0x49, 0x79, 0x55,

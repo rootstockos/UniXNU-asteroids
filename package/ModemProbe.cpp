@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // asteroids: the modem (MPSS) of the Nothing Phone (3a) (SM7635), started to see which services it offers. modem=1 surveys (reads only),
 // modem=2 starts it and lists what it announces on the IPC router, the radio as it starts (off), modem=3 also switches the radio on: the phone
-// may then register with the SIM's network. Without modem=N nothing here runs. No data path (IPA). It gets its settings files from the phone's
-// firmware partition (ModemFiles.c). Its EFS partitions (IMEI, calibration) are read once into memory and served
-// from there (ModemStorage.c): what the modem writes is lost at the restart, and nothing here can write to flash.
+// may then register with the SIM's network, and with the board variant "cellular" iOS's own telephony uses it (ModemBaseband.cpp). Without
+// modem=N nothing here runs. No data path (IPA). It gets its settings files from the phone's firmware partition (ModemFiles.c). Its EFS
+// partitions (IMEI, calibration) are read once into memory and served from there (ModemStorage.c): what the modem writes
+// is lost at the restart, and nothing here can write to flash.
 //
 // Facts: the stock 3a devicetree (remoteproc-mss@04080000 "qcom,volcano-modem-pas", qcom,smp2p-modem) and Nothing's kernel
 // (android_kernel_msm-6.1_nothing_sm7635, qcom_q6v5_pas.c volcano_mpss_resource): PAS id 4, modem.mdt into mpss_mem 0x8ac00000 + 0xe600000,
@@ -23,6 +24,7 @@ extern "C" {
 #include "QcomSmp2p.h"
 }
 #include "AsteroidsRemote.h"
+#include "ModemBaseband.h"
 #include "ModemFiles.h"
 #include "ModemRadio.h"
 #include "ModemServices.h"
@@ -55,7 +57,7 @@ struct Modem {
     int32_t stage, error, items, kib, scm, ready_ms, fatal_ms, refused;
     uint32_t slave, events, rails;
     uint64_t began;
-    bool have_part, running, handed_over, glink_started;
+    bool have_part, running, handed_over, glink_started, bridge;   // bridge: iOS uses the modem (ModemBaseband.cpp)
     QcomSmemPartition part;
     QcomSmp2p p2p;
     QcomGlink glink;
@@ -171,11 +173,12 @@ void otherReceive(const uint8_t *packet, uint32_t length) {
     memcpy(&type, packet + 4, 4); memcpy(&node, packet + 8, 4); memcpy(&from, packet + 12, 4); memcpy(&size, packet + 20, 4); memcpy(&port, packet + 28, 4);
     if (type != QCOM_QRTR_DATA || size > length - QCOM_QRTR_HEADER) return;
     if (port == kPortRadio) modem_radio_answer(&gModem->radio, (uint32_t)sinceStart(), packet + QCOM_QRTR_HEADER, size);
-    else modem_files_packet(gModem->files, port, node, from, packet + QCOM_QRTR_HEADER, size);
+    else if (port >= MODEM_FILES_PORT) modem_files_packet(gModem->files, port, node, from, packet + QCOM_QRTR_HEADER, size);
 }
 void channelReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
     modem_services_packet(&gModem->services, data, length);
     qcom_qrtr_receive(&gModem->qrtr, data, length);
+    if (gModem->bridge) modem_baseband_packet(data, length);
     otherReceive(data, length);
     if (gModem->qrtr.hello_received) reached(StHello);
     if (gModem->services.count) reached(StServices);
@@ -216,6 +219,14 @@ void serviceGlink() {
     while (m.count && m.channel->up && qcom_glink_send(&m.glink, m.channel, m.queue[m.head].data, m.queue[m.head].length) == QcomGlinkOk) {
         m.head = (m.head + 1) % kQueue;
         m.count--;
+    }
+    if (m.bridge) {
+        modem_baseband_poll(&m.services, m.qrtr.remote_node);
+        if (modem_baseband_mode_taken()) modem_radio_leave_mode(&m.radio);
+        uint32_t length = 0;
+        while (m.channel->up)
+            if (const uint8_t *packet = modem_baseband_next(&length); packet && qcom_glink_send(&m.glink, m.channel, packet, length) == QcomGlinkOk) modem_baseband_sent();
+            else break;
     }
     // The blocks of files, too large for the queue: one at a time, each when the last has gone.
     while (!m.count && m.channel->up) {
@@ -351,8 +362,10 @@ extern "C" void asteroids_modem_run(void) {
     m->files->load = filesLoad;
     m->files->send = filesSend;
     modem_radio_start(&m->radio, mode >= 3);
+    m->bridge = m->radio.by_place = mode >= 3 && modem_baseband_wanted();
     qcom_qrtr_init(&m->qrtr, 1, routerSend, nullptr);
     start();
+    if (m->bridge && m->running) modem_baseband_start(m->qrtr.local_node);
 }
 // On the ADSP thread, for each doorbell of the modem.
 extern "C" void asteroids_modem_service(void) {
@@ -369,8 +382,12 @@ extern "C" void asteroids_modem_service(void) {
     }
     serviceGlink();
 }
-// Always, while it runs: the questions to the modem go by the clock (one a few seconds).
-extern "C" int asteroids_modem_pending(void) {return gModem && gModem->running && gModem->glink_started;}
+// How long the thread may sleep, ms; 0: the modem does not care. While it runs the questions to it go by the clock (one a few seconds), and
+// iOS's messages wait for the next look.
+extern "C" uint32_t asteroids_modem_wait(void) {
+    if (!gModem || !gModem->running || !gModem->glink_started) return 0;
+    return gModem->bridge ? modem_baseband_wait() : 1000;
+}
 
 // The log's rows (BootLog.c): row index into out, 0 past the last one.
 extern "C" int asteroids_modem_row(unsigned index, char *out, size_t cap) {
@@ -394,5 +411,9 @@ extern "C" int asteroids_modem_row(unsigned index, char *out, size_t cap) {
     if (index == 4) return snprintf(out, cap, "[modem] locator %d", m->locator);
     if (index < 8) return m->files ? modem_files_row(m->files, index - 5, out, cap) : 0;
     if (index < 11) return modem_radio_row(&m->radio, index - 8, out, cap);
+    if (m->bridge) {
+        if (index < 13) return modem_baseband_row(index - 11, out, cap);
+        index -= 2;
+    }
     return modem_services_row(&m->services, index - 11, out, cap);
 }

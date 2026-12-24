@@ -1,0 +1,41 @@
+asteroids: with the modem in use (board variant "cellular") the telephony daemons are told they run on hardware: MobileGestalt's IsVirtualDevice
+comes from kern.hv_vmm_present, which vmm-present=1 (for AMFI) sets, and CommCenter takes a virtual device for one without a radio.
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -30,6 +30,9 @@
+ #include <libkern/libkern.h>
+ #include <kern/hvg_hypercall.h>
+ #include <stdbool.h>
++#include <sys/param.h>
++#include <sys/proc.h>
++#include <pexpert/device_tree.h>
+ 
+ /* Translate hypercall error code to syscall error code */
+ static int
+@@ -147,6 +150,26 @@
+ #endif
+ 
+ 	vmm_present = !!vmm_present;
++#if defined(__arm64__)
++	/*
++	 * vmm-present stands for "no Apple PMGR and SEP" on this board. MobileGestalt makes it "a virtual device", and a virtual device has no
++	 * telephony: with the modem in use (/chosen/coachz-baseband) the telephony daemons get the hardware's answer.
++	 */
++	DTEntry chosen = NULL;
++	const void *value = NULL;
++	unsigned int value_size = 0;
++	if (vmm_present && SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++	    SecureDTGetProperty(chosen, "coachz-baseband", &value, &value_size) == kSuccess) {
++		static const char *const telephony[] = { "CommCenter", "abm", "WirelessRadioMan" };
++		char name[MAXCOMLEN + 1];
++		proc_selfname(name, sizeof(name));
++		for (size_t i = 0; i < sizeof(telephony) / sizeof(telephony[0]); i++) {
++			if (strncmp(name, telephony[i], strlen(telephony[i])) == 0) {
++				vmm_present = 0;
++			}
++		}
++	}
++#endif
+ 	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
+ }
+ 

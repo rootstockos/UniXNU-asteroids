@@ -1,0 +1,80 @@
+asteroids: without the kernel's largest self tests (the parameters of the memory calls, Skywalk's memory and hash table): 210 KB of code of the
+DEVELOPMENT kernel. The kernel has to end before the collection's __DATA, and with the CommCenter bridge it was 176 KB too long. Each is only
+started by hand through a sysctl of its own.
+--- a/bsd/skywalk/lib/cuckoo_hashtable_test.c
++++ b/bsd/skywalk/lib/cuckoo_hashtable_test.c
+@@ -26,7 +26,20 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++#include <skywalk/os_skywalk_private.h>
++#include <skywalk/lib/cuckoo_hashtable.h>
++/* Board kernel: the tests need more code room than Apple's collection has, and nothing on the phone starts them. */
+ #if (DEVELOPMENT || DEBUG)
++void
++cht_test_init(void)
++{
++}
++void
++cht_test_fini(void)
++{
++}
++#endif
++#if 0
+ 
+ #pragma clang optimize off
+ 
+--- a/bsd/skywalk/mem/skmem_test.c
++++ b/bsd/skywalk/mem/skmem_test.c
+@@ -26,7 +26,24 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
+-#if (DEVELOPMENT || DEBUG) /* XXX make this whole file a config option? */
++#include <skywalk/os_skywalk_private.h>
++/* Board kernel: the tests need more code room than Apple's collection has, and nothing on the phone starts them. */
++#if (DEVELOPMENT || DEBUG)
++void
++skmem_test_init(void)
++{
++}
++void
++skmem_test_fini(void)
++{
++}
++bool
++skmem_test_enabled(void)
++{
++	return false;
++}
++#endif
++#if 0
+ 
+ #include <skywalk/os_skywalk_private.h>
+ 
+--- a/bsd/tests/vm_parameter_validation_kern_bsd.c
++++ b/bsd/tests/vm_parameter_validation_kern_bsd.c
+@@ -1,3 +1,5 @@
++/* Board kernel: the tests need more code room than Apple's collection has, and nothing on the phone starts them. */
++#if 0
+ #include <sys/cdefs.h>
+ #include <sys/proc_internal.h>
+ #include <sys/vnode_internal.h>
+@@ -95,3 +97,4 @@
+ 		(void)vnode_put(info.vp);
+ 	}
+ }
++#endif
+--- a/osfmk/tests/vm_parameter_validation_kern.c
++++ b/osfmk/tests/vm_parameter_validation_kern.c
+@@ -1,3 +1,5 @@
++/* Board kernel: the tests need more code room than Apple's collection has, and nothing on the phone starts them. */
++#if 0
+ #include <kern/zalloc.h>
+ #include <kern/thread_test_context.h>
+ 
+@@ -2174,3 +2176,4 @@
+ // The "_v2" suffix is here because sysctl "vm_parameter_validation_kern" was an
+ // older version of this test that used incompatibly different sysctl parameters.
+ SYSCTL_TEST_REGISTER(vm_parameter_validation_kern_v2, vm_parameter_validation_kern_test);
++#endif

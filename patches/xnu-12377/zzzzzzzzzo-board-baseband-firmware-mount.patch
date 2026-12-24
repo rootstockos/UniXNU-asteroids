@@ -1,0 +1,101 @@
+asteroids: Apple's baseband firmware files from the add-on, where CommCenter's updater looks for them (board variant "cellular", with
+/chosen/coachz-baseband; without it nothing mounts). After UniXNU QcomBaseband's platform/coachz/patches/coachz-prelink-baseband.patch.
+The files themselves are the user's own copy (scripts/stage-baseband-firmware.py) and are in no repository.
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8566,6 +8566,87 @@
+ 	}
+ 	native_cryptex_os_status = error;
+ }
++/* The files of Apple's baseband firmware, for the software that offers them to the baseband (/chosen/coachz-baseband, the board variant
++ * "cellular"): the add-on's firmware/baseband/Mav24 is shown as /private/preboot/<boot manifest hash>/usr/local/standalone/firmware/Baseband/Mav24,
++ * where MSUDataAccessor looks for personalized data. CommCenter's sandbox allows that path and not the add-on's, so this is a mount and not
++ * a link. Its directories are made in the tree native_cryptex_os_view has put there, so it comes after that.
++ * The updater also reads the device's boot ticket, System/Library/Caches/apticket.der, before it sends anything. This machine has none:
++ * Mav24/Caches has a placeholder that says so. */
++#include <pexpert/device_tree.h>
++extern bool IOGetBootManifestHash(char *, size_t *);
++static void
++native_baseband_firmware_prepare(proc_t p, user_addr_t scratch)
++{
++	static const char *const mounts[][3] = {
++		{ "/private/var/ngpu/firmware/baseband/Mav24", "/usr/local/standalone/firmware/Baseband/Mav24", "/Info.plist" },
++		{ "/private/var/ngpu/firmware/baseband/Mav24/Caches", "/System/Library/Caches", "/apticket.der" },
++	};
++	DTEntry chosen = NULL;
++	const void *value = NULL;
++	unsigned int value_size = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "coachz-baseband", &value, &value_size) != kSuccess) {
++		return;
++	}
++	uint8_t digest[48];
++	size_t digest_size = sizeof(digest);
++	if (!IOGetBootManifestHash((char *)digest, &digest_size) || !digest_size || digest_size > sizeof(digest)) {
++		printf("[baseband-firmware] no boot manifest hash\n");
++		return;
++	}
++	char hash[2 * sizeof(digest) + 1], path[192];
++	for (size_t i = 0; i < digest_size; i++) {
++		snprintf(hash + 2 * i, 3, "%02X", digest[i]);
++	}
++	for (size_t i = 0; i < sizeof(mounts) / sizeof(mounts[0]); i++) {
++		int stage = 1;
++		snprintf(path, sizeof(path), "/private/var/ngpu/preboot/%s%s/", hash, mounts[i][1]);
++		int error = native_gpu_addon_parents(p, scratch, path);
++		if (!error) {
++			stage = 2;
++			snprintf(path, sizeof(path), "/private/preboot/%s%s", hash, mounts[i][1]);
++			error = native_cryptex_os_bind(p, scratch, mounts[i][0], path, 0);
++		}
++		if (!error) {
++			stage = 3;
++			vnode_t probe = NULLVP;
++			strlcat(path, mounts[i][2], sizeof(path));
++			if (!(error = vnode_lookup(path, 0, &probe, vfs_context_current()))) {
++				vnode_put(probe);
++				stage = 4;
++			}
++		}
++		printf("[baseband-firmware] %s: stage %d of 4, error %d\n", mounts[i][2] + 1, stage, error);
++	}
++	/* Three files of factory calibration for Apple's modem. The updater takes its own copies in bbfs before it searches Apple's factory
++	 * data, which this machine does not have and where the search ends at the placeholder ticket. These say what they are; the baseband
++	 * bridge never asks for them. The directory is CommCenter's (_wireless, 25), which keeps files of its own there. */
++	static const char *const factory[] = { "cal.der", "prov.der", "bbpac.der" };
++	static const char text[] = "UniXNU: this machine has no Apple factory calibration\n";
++	static const char bbfs[] = "/private/var/wireless/baseband_data/bbfs";
++	vfs_context_t ctx = vfs_context_current();
++	struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
++	int32_t result = 0;
++	int error = copyout(bbfs, request.path, sizeof(bbfs));
++	if (!error && !(error = mkdir(p, &request, &result))) {
++		vnode_t vp = NULLVP;
++		if (!(error = vnode_lookup(bbfs, 0, &vp, ctx))) {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_uid, 25);
++			VATTR_SET(&va, va_gid, 25);
++			error = vnode_setattr(vp, &va, ctx);
++			vnode_put(vp);
++		}
++	}
++	printf("[baseband-firmware] bbfs: error %d\n", error);
++	for (size_t i = 0; i < sizeof(factory) / sizeof(factory[0]); i++) {
++		snprintf(path, sizeof(path), "%s/%s", bbfs, factory[i]);
++		/* -1: already there */
++		printf("[baseband-firmware] %s: error %d\n", factory[i],
++		    native_gpu_addon_write(path, (const uint8_t *)text, sizeof(text) - 1, 0644, ctx));
++	}
++}
+ /* The device answers MobileGestalt cached while the display gamut was P3: removed so they are worked out again from the device tree
+  * (now sRGB). 0 removed, ENOENT none there (already regenerated or never made). */
+ volatile int native_gestalt_cache_status = -1;
+@@ -8887,6 +8968,7 @@
+ 		printf("[bluetooth-runtime] library=%d/%d executables=%d/%d\n", bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status);
+ 	}
+ 	native_cryptex_os_view(p, scratch);
++	native_baseband_firmware_prepare(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
+ }

@@ -55,5 +55,5 @@ extern "C" int asteroids_wpss_pending(void);
 // ModemProbe.cpp, linked the same way.
 extern "C" void asteroids_modem_run(void);
 extern "C" void asteroids_modem_service(void);
-extern "C" int asteroids_modem_pending(void);
+extern "C" uint32_t asteroids_modem_wait(void);
 #endif

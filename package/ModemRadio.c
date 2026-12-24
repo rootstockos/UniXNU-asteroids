@@ -42,6 +42,10 @@ static int wanted(const ModemRadio *r, unsigned step, uint32_t now)
     }
 }
 
+void modem_radio_leave_mode(ModemRadio *r) {if (r->on_tries < TRIES) r->on_tries = TRIES;}
+/* 2: the second subscription's (primary would be 0) */
+static uint8_t session_of(const ModemRadio *r, uint32_t card) {return r->by_place && card == 1u ? 2 : 0;}
+
 uint32_t modem_radio_next(ModemRadio *r, const ModemServices *s, uint32_t now, uint8_t *out, uint32_t *port)
 {
     if (r->waiting) {
@@ -57,7 +61,7 @@ uint32_t modem_radio_next(ModemRadio *r, const ModemServices *s, uint32_t now, u
         if (i == s->count) continue;
         uint8_t *p = out + QCOM_QMI_HEADER;
         if (r->step == SESSION) {
-            *p++ = 1; *p++ = 2; *p++ = 0; *p++ = 0; *p++ = 1;   /* the first subscription's session, on */
+            *p++ = 1; *p++ = 2; *p++ = 0; *p++ = session_of(r, r->card); *p++ = 1;   /* that subscription's session, on */
             *p++ = 0x10; *p++ = (uint8_t)(r->aid_length + 2u); *p++ = 0; *p++ = (uint8_t)(r->card + 1u); *p++ = r->aid_length;
             memcpy(p, r->aid, r->aid_length);
             p += r->aid_length;
@@ -110,7 +114,7 @@ static int read_card(ModemRadio *r, const uint8_t *v, uint32_t n)
             at += 14u + v[at + 6];
         }
     }
-    r->provisioned = le16(v);
+    r->provisioned = le16(v + 2u * session_of(r, card));   /* two bytes for each kind of session */
     r->cards = v[8]; r->card = card; r->card_state = state; r->card_error = error;
     r->app_type = type; r->app_state = app; r->pin_state = pin;
     memcpy(r->aid, aid, sizeof aid);
@@ -188,7 +192,7 @@ int modem_radio_row(const ModemRadio *r, unsigned index, char *out, size_t cap)
         n = snprintf(out, cap, "[modem] radio mode %x (first %x) reason %x restricted %x, on: asked %u answer %d | asked %u answers %u silent %u errors %d %d %d %d %d %d %d "
                      "| imei digits %u", r->mode, r->first_mode, r->reason, r->restricted, r->on_tries, r->error[SWITCH_ON], r->asked, r->answers, r->silent, r->error[0],
                      r->error[1], r->error[2], r->error[3], r->error[4], r->error[5], r->error[6], r->imei == MODEM_RADIO_NONE ? 0 : r->imei);
-        for (uint32_t i = 0; i < r->on_tries && i < TRIES && n > 0 && (size_t)n < cap; ++i) n += snprintf(out + n, cap - (size_t)n, "%s%d", i ? " " : " | on answers ", r->on_error[i]);
+        for (uint32_t i = 0; i < r->on_tries && i < TRIES && r->on_error[i] != -2 && n > 0 && (size_t)n < cap; ++i) n += snprintf(out + n, cap - (size_t)n, "%s%d", i ? " " : " | on answers ", r->on_error[i]);
     } else if (index == 1)
         n = snprintf(out, cap, "[modem] sim places %u (state/error/applications %u/%u/%u %u/%u/%u) in %x state %x error %x app %x state %x pin %x session %x (asked %u, answer %d)", r->cards, r->place[0][0], r->place[0][1], r->place[0][2], r->place[1][0],
                      r->place[1][1], r->place[1][2], r->card, r->card_state,

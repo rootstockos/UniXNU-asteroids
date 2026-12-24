@@ -16,6 +16,7 @@ extern "C" {
 #define MODEM_RADIO_QUESTIONS 7u
 typedef struct {
     uint8_t online;                 /* set by the owner: switch the radio on */
+    uint8_t by_place;               /* set by the owner: the SIM in the second place gets the second subscription (iOS), not the first */
     uint8_t step, waiting;          /* the question next or asked (MODEM_RADIO_NONE: none) */
     uint16_t transaction;
     uint32_t sent, due;             /* ms */
@@ -33,6 +34,8 @@ typedef struct {
 void modem_radio_start(ModemRadio *r, int online);
 /* The request to send now, into out (MODEM_RADIO_REQUEST bytes): its length and the modem's port for it; 0 when there is none. */
 uint32_t modem_radio_next(ModemRadio *r, const ModemServices *s, uint32_t now, uint8_t *out, uint32_t *port);
+/* Another client decides about the radio's mode from here on. */
+void modem_radio_leave_mode(ModemRadio *r);
 void modem_radio_answer(ModemRadio *r, uint32_t now, const uint8_t *data, uint32_t length);
 int modem_radio_row(const ModemRadio *r, unsigned index, char *out, size_t cap);
 #ifdef __cplusplus

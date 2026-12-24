@@ -17,7 +17,7 @@ extern "C" {
 #define MODEM_FILES_BLOCK 7680u           /* the largest block; a larger one asked for is answered with this */
 #define MODEM_FILES_NAME 160u
 #define MODEM_FILES_NAMES 6u
-#define MODEM_FILES_PORT 0x4100u          /* the transfers' ports: this and the 255 after it, in turn */
+#define MODEM_FILES_PORT 0x4600u          /* the transfers' ports: this and the 255 after it, in turn; 0x4100 and on are the CommCenter bridge's */
 #define MODEM_FILES_ANSWER 160u
 
 typedef struct {

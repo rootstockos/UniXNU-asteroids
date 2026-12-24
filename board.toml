@@ -808,3 +808,34 @@ dram_size = "0x23FE00000"              # the whole bank, 0x8C0000000-0xAFFE00000
 # The Data store ends below the 1 GiB log reserve; beside the 15.14 GiB root image of iOS 27 the partition has room for 208.7 GiB.
 [variants."12gb-256gb".os_overrides."ios-27.0.1-24A446".payload.runtime]
 data_gib = 200
+
+# ---- iOS's telephony on the phone's own modem: ./unixnu ... --variant cellular, with the kernel argument modem=3 ---------------------
+# CommCenter looks for one of Apple's PCIe basebands; package/ModemBaseband.cpp and drivers/QcomSdx70Baseband show it one and pass its
+# messages to the modem. launchd starts CommCenter instead of its stand-in for devices without telephony when the root has a node 'baseband'.
+# The node's values are those of the iPhone17,4 (DeviceTree.d48ap), without its wires (function-*) and its identity.
+# Needs Apple's Mav24 firmware file, which no repository has: scripts/stage-baseband-firmware.py. Texts, calls and data are off (ModemGuard.c).
+[variants."cellular".os_overrides."ios-27.0.1-24A446".adt.chosen.u32]
+coachz-baseband = 1   # the bridge's own switch, by the name of the board it was written for
+
+[variants."cellular".os_overrides."ios-27.0.1-24A446".adt.product.string]
+baseband-chipset = "mav24"
+
+# The unique device ID from chip-id and unique-chip-id, as on the iPhone17,4. Without it MobileGestalt uses the first iPhones' recipe, which
+# has the IMEI in it: it asks CommCenter, CommCenter needs the ID to answer, and SpringBoard waits on the boot logo for both.
+[variants."cellular".os_overrides."ios-27.0.1-24A446".adt.product.u32]
+udid-version = 2
+
+[variants."cellular".os_overrides."ios-27.0.1-24A446".adt.baseband.string]
+compatible = "baseband,n41"
+device_type = "baseband"
+
+[variants."cellular".os_overrides."ios-27.0.1-24A446".adt.baseband.u32]
+class = 3
+default-options = 4
+imeisv = 17
+ppm-max-budget = 0x2710
+ppm-idle-budget = 10
+ppm-low-budget = 1
+
+[variants."cellular".os_overrides."ios-27.0.1-24A446".payload.runtime]
+firmware_tools = ["scripts/stage-video-firmware.py", "scripts/stage-baseband-firmware.py"]

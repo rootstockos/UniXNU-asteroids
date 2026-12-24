@@ -51,3 +51,9 @@ zzzzzzzzzk-board-libexec-listing.patch
 zzzzzzzzzl-board-defaults-match.patch
 # Per-process memory limits up to 32 MB are doubled (kern.memlimit_small_factor, memlimit-small=1: off).
 zzzzzzzzzn-board-small-memlimits.patch
+# Apple's baseband firmware files for CommCenter's updater (board variant "cellular" only).
+zzzzzzzzzo-board-baseband-firmware-mount.patch
+# Room for the drivers' code: the kernel's largest self tests are left out.
+zzzzzzzzzp-board-drop-kernel-tests.patch
+# CommCenter and its helpers see hardware, not a virtual device (board variant "cellular" only).
+zzzzzzzzzq-board-telephony-not-virtual.patch

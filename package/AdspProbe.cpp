@@ -727,8 +727,9 @@ void adspThread(void *, wait_result_t) {
         voteVideo();
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-        pending |= asteroids_wpss_pending() != 0 || asteroids_modem_pending() != 0;
-        service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
+        const uint32_t modem = asteroids_modem_wait();
+        pending |= asteroids_wpss_pending() != 0 || modem;
+        service(waitEvents(modem ? modem : pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
     }
 }
 }  // namespace

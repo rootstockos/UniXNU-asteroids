@@ -629,7 +629,7 @@ smmu_sources = sorted(smmu4k.glob('ArmSmmu4K*.c')) + [pm4 / 'AdrenoPM4.c']
 vote_sources = [KITS / 'ShengGmuVotes.c', soc_kit / 'ShengGmuCommandDb.c', hfi_kit / 'AdrenoHfiVotes.c', hfi_kit / 'AdrenoHfiStartup.c',
                 hfi_kit / 'AdrenoHfi.c', soc_kit / 'ShengGmu.c', hfi_kit / 'AdrenoFirmware.c']
 kit_sources = [geni / 'GeniSpi.c', KITS / 'QcomRpmh.c'] + \
-    [KITS / (n + '.c') for n in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ModemServices', 'ModemStorage', 'ModemFiles', 'ModemRadio', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp',
+    [KITS / (n + '.c') for n in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ModemServices', 'ModemStorage', 'ModemFiles', 'ModemRadio', 'ModemGuard', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp',
                                  'ShengBattmgr', 'ShengGpr', 'ShengAudioReach', 'GeniI2c', 'AsteroidsTfa9873', 'SafeRead')]
 for sources_, extra, tag in ((smmu_sources, ('-I', str(smmu4k), '-I', str(pm4)), 'kit'), (vote_sources, vote_flags, 'kit'),
                              (kit_sources, ('-I', str(geni), '-I', str(KITS), '-I', str(tfa_gen)), 'board')):
@@ -694,6 +694,23 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 board_objects.append(board_dir / 'VtParavirt.late.o')
 board_objects += iris_objects
 print(f'VPU (QcomIris): {len(iris_objects)} objects')
+# iOS's telephony over the modem (board variant "cellular"): the CommCenter bridge of QcomSdx70Baseband, whose owner is ModemBaseband.cpp here,
+# built from a copy with patches/QcomSdx70Baseband. QCOM_SDX70_DIR names another checkout, taken as it is. The chip is the one of the Apple
+# firmware iOS offers it (Mav24's Info.plist: ChipId).
+SDX70 = Path(os.environ.get('QCOM_SDX70_DIR') or KITS.resolve().parent / 'drivers/QcomSdx70Baseband')
+require((SDX70 / 'commcenter/coachz_baseband.cpp').is_file(), f'{SDX70}: the QcomSdx70Baseband module is missing')
+if not os.environ.get('QCOM_SDX70_DIR'):
+    module, SDX70 = SDX70, board_dir / 'QcomSdx70Baseband'
+    shutil.rmtree(SDX70, ignore_errors=True)
+    shutil.copytree(module, SDX70, ignore=shutil.ignore_patterns('.git'))
+    for change in sorted((KITS.resolve().parent / 'patches/QcomSdx70Baseband').glob('*.patch')):
+        run(['patch', '-p1', '-s', '-F0', '-d', SDX70, '-i', change])
+sdx70_flags = tuple(flag for name in ('commcenter', 'include', 'transport', 'ims', 'ipa') for flag in ('-isystem', str(SDX70 / name)))   # its own warnings are not ours
+compile_cpp(KITS / 'ModemBaseband.cpp', board_dir / 'ModemBaseband.o', ('-I', str(KITS), *sdx70_flags, '-Wno-unused-function', '-Wno-unused-const-variable', '-Os'))
+compile_cpp(SDX70 / 'commcenter/coachz_baseband.cpp', board_dir / 'coachz_baseband.o', (*sdx70_flags, '-DCBS_CHIP_ID=0x002AF0E1u', '-Wno-everything', '-Oz'))
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_coachz_baseband.cpp',
+     board_dir / 'coachz_baseband.o', board_dir / 'coachz_baseband.late.o'])
+board_objects += [board_dir / 'ModemBaseband.o', board_dir / 'coachz_baseband.late.o']
 # The audio DSP firmware reader (sheng_fw_*, which AdspProbe uses): a VFS reader, so with kern_exec's BSD flags, as iPadOS 17's
 # boot progress kit builds it (build-boot-progress.py).
 compile_c(KITS / 'AdspFirmware.c', board_dir / 'AdspFirmware.bsd.o', recipe='bsd/DEVELOPMENT/kern_exec.o.json',
@@ -713,7 +730,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h', source, ABI_PATH, HID_ABI_PATH, keystore_source,
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp', hid_source, hid_probe, *gmu_sources, *smmu_sources, *vote_sources,
            KITS / 'AsteroidsWifi.cpp', KITS / 'AsteroidsWifiFiles.c',
-           KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.c', KITS / 'BluetoothFirmware.h', KITS / 'WcnPower.h',
+           KITS / 'ModemBaseband.cpp', KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.c', KITS / 'BluetoothFirmware.h', KITS / 'WcnPower.h',
            KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', KITS / 'Sm7635VideoCc.c', KITS / 'Sm8550AppsSmmu.c', KITS / 'ShengScm.h',
            KITS / 'AppsSmmuLock.h', KITS / 'AsteroidsGeniUart.c', KITS / 'AsteroidsGeniUart.h',
            *kit_sources, *[KITS / (stem + '.cpp') for stem in ('CpuFreqProbe', 'CpuTopProbe', 'PanelProbe', 'AdspProbe', 'WpssProbe', 'ModemProbe', 'BatteryProbe', 'ButtonProbe',
