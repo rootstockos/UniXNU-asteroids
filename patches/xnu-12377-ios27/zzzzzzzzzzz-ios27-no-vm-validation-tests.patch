@@ -1,0 +1,22 @@
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -256,7 +256,7 @@
+ osfmk/tests/bitmap_test.c		optional config_xnupost
+ osfmk/tests/test_thread_call.c          optional config_xnupost
+ osfmk/tests/vfp_state_test.c		optional config_xnupost
+-osfmk/tests/vm_parameter_validation_kern.c	optional development
++# osfmk/tests/vm_parameter_validation_kern.c	optional development
+ osfmk/tests/bcopy_test.c	    optional development
+ ./mach/telemetry_notification_user.c optional config_telemetry
+ osfmk/bank/bank.c			standard
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -545,7 +545,7 @@
+ bsd/tests/readonly_proc_tests_sysctl.c      optional config_xnupost
+ bsd/tests/tree_tests_sysctl.c      optional config_xnupost bound-checks
+ bsd/tests/sau_tests_sysctl.c      optional config_xnupost bound-checks
+-bsd/tests/vm_parameter_validation_kern_bsd.c	optional development
++# bsd/tests/vm_parameter_validation_kern_bsd.c	optional development
+ 
+ 
+ bsd/net/skywalk_stubs.c				standard bound-checks

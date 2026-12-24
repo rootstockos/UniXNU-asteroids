@@ -3,3 +3,6 @@
 # +0x123578; iPad +0x188aa8) and __DATA up to 0x1d4000. The DTrace probe names (0x6d81) move to __TEXT and the probe records
 # (0xd968) to __DATA, and the pageout statistics history (0x24068 of __DATA) takes its RELEASE length. Assertions are unchanged.
 zzzzzzzzzz-ios27-dataconst-room.patch
+# XNU's test of the VM calls' parameters (146 KiB of code) stays out of the kernel. Native code has to end below the collection's __DATA,
+# and only a write to sysctl debug.test.vm_parameter_validation_kern_v2 ran it. Take out this line for a kernel with the test.
+zzzzzzzzzzz-ios27-no-vm-validation-tests.patch
