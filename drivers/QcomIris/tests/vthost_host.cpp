@@ -24,6 +24,7 @@
 #include <map>
 #include <mutex>
 #include <condition_variable>
+#include <functional>
 #include <vector>
 #include <stdio.h>
 #include <stdlib.h>

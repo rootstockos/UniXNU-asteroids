@@ -46,7 +46,7 @@ clang $flags -DQCOM_IRIS_ENABLE_ENCODER=1 -I"$root/src" "$root/src/IrisSession.c
     "$iris/iris_vpu_buffer.c" "$root/tests/session_host.c" -o "$out/session_host_enc"
 "$out/session_host_enc"
 vt_cflags="$flags -DQCOM_IRIS_ENABLE_ENCODER=1 -DQCOM_IRIS_HEAP_TABLES=1 -I$root/src"
-vt_cxxflags="-std=gnu++20 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -fsanitize=address,undefined -DQCOM_IRIS_ENABLE_ENCODER=1 -DQCOM_IRIS_HEAP_TABLES=1 -I$root/tests/vt-stub -I$root/include -I$root/kernel -I$root/shim -I$iris"
+vt_cxxflags="-std=gnu++20 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unused-function -fsanitize=address,undefined -DQCOM_IRIS_ENABLE_ENCODER=1 -DQCOM_IRIS_HEAP_TABLES=1 -I$root/tests/vt-stub -I$root/include -I$root/kernel -I$root/shim -I$iris"
 clang $vt_cflags -c "$iris/iris_vpu_buffer.c" -o "$out/vt_vpu_buf.o"
 clang $vt_cflags -c "$root/src/IrisBuffers.c" -o "$out/vt_buffers.o"
 clang $vt_cflags -c "$root/src/IrisHfi.c" -o "$out/vt_hfi.o"
