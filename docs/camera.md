@@ -48,11 +48,11 @@ Voltages, pins and order come from the phone's stock devicetree; a voltage is re
 calibration memories (EEPROM) and the stabiliser. The flash LED is not touched.
 
 The ultrawide camera's settings are in `package/CameraHw.c`. Those of the other three sensors are the phone maker's and not in this repository.
-Copy them once from the phone's vendor partition:
+They are listed in `proprietary-files.txt` and come with the board's other firmware files, from the same public mirror:
 
-    python3 scripts/camera_sensors.py --take /path/to/the/mounted/vendor
+    python3 scripts/extract-files.py
 
-The build makes `firmware/camera/sensors.bin` of them for the add-on, and the kernel reads it when one of these cameras is first used. Without the copy
+The build makes `firmware/camera/sensors.bin` of them for the add-on, and the kernel reads it when one of these cameras is first used. Without the files
 only the ultrawide camera works.
 
 The three large sensors need 45 MB of memory in one piece, taken at the start with `camera=6`. When there is none, only the ultrawide camera works.

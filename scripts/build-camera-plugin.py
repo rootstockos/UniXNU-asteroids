@@ -222,7 +222,7 @@ def main():
     if sensors:
         (out / 'camera/sensors.bin').write_bytes(sensors)
     else:
-        print(f'Only the ultrawide camera will work: {camera_sensors.CACHE} is empty (docs/camera.md, camera_sensors.py --take)')
+        print(f'Only the ultrawide camera will work: {camera_sensors.CACHE} lacks the sensor modules (scripts/extract-files.py --section Cameras)')
     cdhash = plug_in(media)
     (out / 'report.json').write_text(json.dumps({'firmware_prefix': 'firmware/camera', 'directory': 'camera', 'cdhash': cdhash, 'sensors': len(sensors or b''),
                                                  'formats': {s['PortType']: len(s['Formats']) for s in streams}}, indent=2) + '\n')
