@@ -53,3 +53,5 @@ zzzzzzzzzl-board-defaults-match.patch
 zzzzzzzzzn-board-small-memlimits.patch
 # An RTC that was read wrongly once does not put the next start ahead of the time.
 zzzzzzzzzs-board-rtc-second-offset.patch
+# SpringBoard's thread group is no longer ahead of all others for good: its score follows Apple's rule, so a waiting thread gets its turn.
+zzzzzzzzzt-board-no-ui-floor.patch
