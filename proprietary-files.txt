@@ -1,6 +1,6 @@
 # Firmware paths and SHA-256 digests for scripts/extract-files.py.
 # Files are written under .cache/firmware/.
-# Format: path|sha256. Prefix a path with - for an optional file.
+# Format: path|sha256. Prefix a path with - for an optional file. @fetch names the directory of the entries below it.
 # The one source: NullDebris's 3a vendor repository on GitLab (https://gitlab.com/NullDebris/proprietary_vendor_nothing_asteroids), lineage-24.0, 2026-10-18.
 @fetch https://gitlab.com/NullDebris/proprietary_vendor_nothing_asteroids/-/raw/7d498e06705f7de4ecbe6fb932ac19ce0995e148/proprietary/vendor/firmware/
 
@@ -14,3 +14,9 @@ tfa98xx.cnt|f25b729d1d361cd70d30f61d571dd3c4afc5709312911eacf89ac40bb06681ef
 
 # Video (Iris2 VPU, two pipes)
 vpu20_2v.mbn|1d1b7cf1120fe292be2688ae38079fabc61cd68da406fc104ee3d72306c13362
+
+# Cameras (the settings of the main, the tele and the front sensor; scripts/camera_sensors.py). Without them only the ultrawide camera works.
+@fetch https://gitlab.com/NullDebris/proprietary_vendor_nothing_asteroids/-/raw/7d498e06705f7de4ecbe6fb932ac19ce0995e148/proprietary/vendor/lib64/camera/
+-com.qti.sensormodule.arcanine_shinetech_s5kgn9_main.bin|a24f22ad462264673964491c1bbde3617fd5e18c48e7a569609fc86e4df5ba0c
+-com.qti.sensormodule.arcanine_shinetech_s5kjn5_tele.bin|d46c00fa5256203bf099eea8df4dec4fefb42e2b7eba1cbe01f438491b36d1f4
+-com.qti.sensormodule.arcanine_shinetech_s5kkd1_front.bin|1e6b981ba24b843135a1f91ecfe8542334ee939abfe4c5d393f05ee46bb719e2

@@ -7,7 +7,7 @@ usage: extract-files.py [SOURCE] [--section NAME] [--check] [--device DIR]
 SOURCE is, in the manner of LineageOS extract-files:
   DIR            a dump, a mounted partition or a checkout holding the listed paths
   HOST:DIR       a running system, read with "ssh HOST cat"; nothing on it is changed
-  (none)         the public mirror named by "@fetch" in proprietary-files.txt
+  (none)         the public mirror: each entry from the directory the last "@fetch" above it names
 --check only verifies what is in .cache/firmware and exits 1 when a required file is missing or wrong.
 Files already present with the right hash are left alone; a file with a wrong hash is never kept.
 """
@@ -42,8 +42,8 @@ def entries(path):
             name, _, digest = text.partition('|')
             if len(digest) != 64:
                 raise SystemExit(f'{path.name}:{number}: expected path|sha256')
-            rows.append((name.lstrip('-'), digest, name.startswith('-'), section))
-    return base, rows
+            rows.append((base, name.lstrip('-'), digest, name.startswith('-'), section))
+    return rows
 
 
 def read_source(source, base, name):
@@ -73,10 +73,10 @@ def main():
     parser.add_argument('--device', help='device repository (default: this one)')
     args = parser.parse_args()
     root = device_root(args.device)
-    base, rows = entries(root / 'proprietary-files.txt')
+    rows = entries(root / 'proprietary-files.txt')
     out = root / '.cache/firmware'
     failed = 0
-    for name, digest, optional, section in rows:
+    for base, name, digest, optional, section in rows:
         if args.section and args.section.lower() not in section.lower():
             continue
         target = out / name

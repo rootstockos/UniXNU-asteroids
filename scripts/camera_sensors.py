@@ -2,20 +2,19 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """The settings of the main, the tele and the front camera's sensors, for the kernel (package/CameraHw.c).
 
-  camera_sensors.py --take VENDOR   once: copy the phone's sensor modules (VENDOR/lib64/camera/) into .cache/camera-sensors/
-  camera_sensors.py OUTPUT          make sensors.bin of them; scripts/build-camera-plugin.py does that for the add-on
+  camera_sensors.py OUTPUT   make sensors.bin; scripts/build-camera-plugin.py does that for the add-on
 
-The modules belong to the phone's maker: they and what is made of them stay on the computer that builds and are in no repository.
+It is made of the sensor modules under "Cameras" in proprietary-files.txt, which scripts/extract-files.py puts into .cache/firmware/. They belong
+to the phone's maker: they and what is made of them stay on the computer that builds and are in no repository.
 
 A module is a container of numbered pieces. What is used of it: the sensor's ID, the registers to set after power-up, the modes (the size, the
 timing and more registers) and the registers that start the pictures. sensors.bin is 16-bit words: for each sensor its ID, the number of words
 that follow (low, high), and the words: kind << 12 | n, as `enum camera_setting` in package/CameraHw.h."""
-import shutil
 import struct
 import sys
 from pathlib import Path
 
-CACHE = Path(__file__).resolve().parents[1] / '.cache/camera-sensors'
+CACHE = Path(__file__).resolve().parents[1] / '.cache/firmware'
 # As in modules[] of package/CameraHw.c: the ID, then the mode: width, height, pixel clocks a line, lines a frame, three-wire lanes, lanes, settle.
 SENSORS = {
     's5kjn5_tele': (0x38e5, 4096, 3072, 6320, 4844, True, 3, 23),
@@ -71,12 +70,13 @@ class Module:
         return words
 
     def sensor(self, identity, *wanted):
+        # The places are those of the pinned release; the one on the phone (2026-12) has five more pieces before them.
         top = struct.unpack_from('<174I', self.data, self.base)
         assert top[17] == identity, f'sensor {top[17]:04x} and not {identity:04x}'
-        lists = self.words(top[133])
-        assert top[132] == 1 and len(lists) == 3, 'more than one list after power-up'
+        lists = self.words(top[123])
+        assert top[122] == 1 and len(lists) == 3, 'more than one list after power-up'
         for number, (_, size, kind) in self.pieces.items():
-            if kind != 0x20:
+            if kind != 0x1b:
                 continue
             for at in range(0, size, MODE):
                 mode = struct.unpack('<75I', self.piece(number)[at:at + MODE])
@@ -84,7 +84,7 @@ class Module:
                 size_of = [streams[19 * i + 5:19 * i + 7] for i in range(mode[7]) if streams[19 * i + 2] == 0x2b]
                 if (*(size_of or [(0, 0)])[0], mode[11], mode[12], bool(mode[26]), mode[22], mode[25]) == wanted:
                     set_up = self.settings(lists[1], lists[2]) + self.settings(mode[29], mode[30])
-                    start = self.settings(top[116], top[117])
+                    start = self.settings(top[106], top[107])
                     return set_up + [WORDS << 12 | 1, PAGE, 0x4000, START << 12] + start
         raise AssertionError(f'no mode {wanted}')
 
@@ -101,16 +101,11 @@ def build(source=CACHE):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == '--take':
-        CACHE.mkdir(parents=True, exist_ok=True)
-        for name in SENSORS:
-            shutil.copyfile(Path(sys.argv[2]) / 'lib64/camera' / (NAME % name), CACHE / (NAME % name))
-        return print(f'{len(SENSORS)} files in {CACHE}')
     if len(sys.argv) != 2 or sys.argv[1].startswith('-'):
         sys.exit(__doc__)
     data = build()
     if data is None:
-        sys.exit(f'{CACHE} is empty: camera_sensors.py --take VENDOR')
+        sys.exit(f'{CACHE} lacks the sensor modules: scripts/extract-files.py --section Cameras')
     Path(sys.argv[1]).write_bytes(data)
     print(f'{len(data)} bytes')
 
