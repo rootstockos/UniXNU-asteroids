@@ -198,8 +198,10 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
     }
     __asm__ volatile("" ::: "memory");
 }
+extern "C" void native_gpu_touched(void) __attribute__((weak_import));   // GpuPowerProbe.cpp: a resting GPU clock rises at once
 void native_hid_input_observed(unsigned event,int result) {
     if(event<8){native_hid_input_events[event]=native_hid_input_events[event]+1;native_hid_input_results[event]=result;}
+    if(event==6 && native_gpu_touched)native_gpu_touched();
 }
 __attribute__((noinline)) void native_hid_checkpoint(void) { __asm__ volatile("" ::: "memory"); }
 void native_hid_input_probe(void) {

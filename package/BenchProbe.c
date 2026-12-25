@@ -621,6 +621,33 @@ static int ddr_perf_sysctl SYSCTL_HANDLER_ARGS {
 	return n > 0 ? SYSCTL_OUT(req, row, (size_t)n + 1) : ENOTSUP;
 }
 
+/* The GPU clock's rest between small jobs (GpuDcvs.h): 1 on, 0 off, both until the next boot. Reads as a line of text with its counts. */
+extern volatile uint32_t native_gpu_rest __attribute__((weak_import));
+extern int native_gpu_rest_text(char *text, size_t size) __attribute__((weak_import));
+static int gpu_rest_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	if (!&native_gpu_rest || !&native_gpu_rest_text) {
+		return ENOTSUP;
+	}
+	if (req->newptr) {
+		uint32_t value = 0;
+		if (!kauth_cred_issuser(kauth_cred_get())) {
+			return EPERM;
+		}
+		if (req->newlen != sizeof value) {
+			return EINVAL;
+		}
+		const int error = SYSCTL_IN(req, &value, sizeof value);
+		if (error || value > 1) {
+			return error ? error : EINVAL;
+		}
+		native_gpu_rest = value;
+	}
+	char text[160];
+	const int n = native_gpu_rest_text(text, sizeof text);
+	return n > 0 && n < (int)sizeof text ? SYSCTL_OUT(req, text, (size_t)n + 1) : ENOTSUP;
+}
+
 /* ui-points: the [UI SIZE] row of the boot log (BootLog.c), live: display clock, underruns, frames, registers that differ. Read only. */
 extern int boot_log_ui_size(char *row, size_t size) __attribute__((weak_import));
 static int ui_size_sysctl SYSCTL_HANDLER_ARGS {
@@ -831,6 +858,7 @@ void bench_start(void) {
 	add("ddr_perf", CTLFLAG_RW, ddr_perf_sysctl);
 	add("audio_plays", CTLFLAG_RD, audio_plays_sysctl);
 	add("wakeups", CTLFLAG_RD, wakeups_sysctl);
+	add("gpu_rest", CTLFLAG_RW, gpu_rest_sysctl);
 	add("gpu_faults", CTLFLAG_LOCKED | CTLFLAG_RD, gpu_faults_sysctl);
-	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.bench_counters, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.panel_early, kern.ddr_perf, kern.ui_size, kern.audio_plays, kern.wakeups, kern.gpu_faults (lab image)\n");
+	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.bench_counters, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.panel_early, kern.ddr_perf, kern.ui_size, kern.audio_plays, kern.wakeups, kern.gpu_rest, kern.gpu_faults (lab image)\n");
 }

@@ -399,6 +399,7 @@ static const struct { const char *name; int least, most, step; } kSettable[] = {
     {"kern.ubwc_scanout", 0, 0xfffff1, 1},               // the display fetches compressed frames: 0 or 1 (GopFramebuffer NativeScanUbwc.h)
     {"kern.picture_time", 0, 8000, 1},                   // iOS starts a frame this many us after a picture; 0 off (NativePictureTime.h)
     {"kern.panel_early", 0, 1, 1},                       // the panel's sleep out at iOS's power request, before the brightness (PanelSwitch.h)
+    {"kern.gpu_rest", 0, 1, 1},                          // the GPU clock rests between the small jobs of a still screen (GpuDcvs.h)
     {"kern.ddr_perf", 0, 1, 1},                          // the DDR's performance mode while the CPUs vote high (MemVotes.h)
     {"kern.memlimit_small_factor", 1, 4, 1},             // times this for programs' limits up to 32 MB, for programs started from then on; 1 off
     {"kern.ubwc_scan_check", 1, 1, 1},                  // shows the frame on the screen both ways and signs it; read it for the result

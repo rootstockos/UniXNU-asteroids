@@ -1895,6 +1895,19 @@ extern "C" uint32_t native_gpu_dcvs_mhz(unsigned slot) {
     const unsigned top = unsigned(gStartup.gpu_count) - 1, level = (top > 8 ? top - 7 : 1) + slot;
     return level <= top ? uint32_t(gpuMHz(level)) : 0;
 }
+// gpu-rest=1, or kern.gpu_rest in lab images: the clock rests between the small jobs of a still screen (GpuDcvs.h gpuDcvsRest). While it
+// rests, a touch wakes the governor at once instead of at its next look. native_gpu_rest_stats: [0] resting now, [1] rests begun,
+// [2] ended by a touch, [3] by work, [4] windows at rest.
+extern "C" {volatile uint32_t native_gpu_rest, native_gpu_rest_stats[5];}
+constexpr uint64_t kGpuRestNs = 2000000000ull;
+extern "C" void native_gpu_touched(void) {
+    if (native_gpu_rest_stats[0]) thread_wakeup((event_t)&native_gpu_rest_stats);
+}
+extern "C" int native_gpu_rest_text(char *text, size_t size) {
+    const volatile uint32_t *r = native_gpu_rest_stats;
+    return snprintf(text, size, "%s, %s; %u rests, ended by a touch %u, by work %u; %u windows at rest", native_gpu_rest ? "on" : "off",
+                    r[0] ? "resting" : "not resting", r[1], r[2], r[3], r[4]);
+}
 void gpuDcvsThread(void *, wait_result_t) {
     if (gStartup.gpu_count < 2 || gStartup.gpu_count > 16) return;
     const unsigned top = unsigned(gStartup.gpu_count) - 1;
@@ -1921,7 +1934,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time();
     uint64_t winBusy = 0, winNs = 0, atLevel[16] = {};
     GpuDcvsState state = {};
-    state.cur = cur; state.idleSince = lastT;
+    state.cur = cur; state.idleSince = state.restFrom = lastT;
     uint32_t lastSubmits = &native_adreno_submit_ibs ? native_adreno_submit_ibs[0] : 0;
     GpuDcvsTimes times = {};
     nanoseconds_to_absolutetime(80000000ull, &times.idleAbs);
@@ -1941,8 +1954,17 @@ void gpuDcvsThread(void *, wait_result_t) {
             else {IOLog("ASTEROIDS GPU: thermal windows did not map (%d)\n", therm[0]); native_gpu_thermal = therm; therm = nullptr;}
         }
     }
+    uint64_t restAbs = 0;
+    nanoseconds_to_absolutetime(kGpuRestNs, &restAbs);
+    native_gpu_rest = bootArg("gpu-rest", 0) != 0;
     for (;;) {
-        IOSleep(16);
+        if (state.rest) {
+            assert_wait_timeout((event_t)&native_gpu_rest_stats, THREAD_UNINT, 16, NSEC_PER_MSEC);
+            if (&native_hid_input_events && native_hid_input_events[6] != touches) clear_wait(current_thread(), THREAD_AWAKENED);
+            else thread_block(THREAD_CONTINUE_NULL);
+        } else {
+            IOSleep(16);
+        }
 #if ASTEROIDS_BENCH
         // Settings held for a test (kern.bench_governor); without one, or when its time is over, those of the boot arguments.
         if (native_bench && !native_bench->boot_governor.version)
@@ -2008,8 +2030,14 @@ void gpuDcvsThread(void *, wait_result_t) {
         touches = reports;
         GpuDcvsEvents events = {};
         state.cur = cur;
+        tune.restAbs = native_gpu_rest ? restAbs : 0;
         unsigned want = gpuDcvsStep(tune, state, window, times, gpuMHz, lim, idleLevel < tune.floor ? idleLevel : tune.floor, events);
         if (state.runNs / 1000000 > native_gpu_windows[6]) native_gpu_windows[6] = (uint32_t)(state.runNs / 1000000);
+        native_gpu_rest_stats[0] = state.rest;
+        if (events.restBegan) native_gpu_rest_stats[1] = native_gpu_rest_stats[1] + 1;
+        if (events.restTouch) native_gpu_rest_stats[2] = native_gpu_rest_stats[2] + 1;
+        if (events.restWork) native_gpu_rest_stats[3] = native_gpu_rest_stats[3] + 1;
+        if (state.rest) native_gpu_rest_stats[4] = native_gpu_rest_stats[4] + 1;
         if (events.touchBoost) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
         if (events.wakeBoost) native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
 #if ASTEROIDS_BENCH

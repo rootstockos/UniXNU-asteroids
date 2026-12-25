@@ -217,6 +217,7 @@ Set in `board.toml`, with the measurements beside them:
 |---|---|---|
 | `gpu-dcvs-min`, `-max`, `-idle` | 6, 7, 3 (763, 895, 510 MHz) | `gpu-dcvs-max=9` allows 1050 MHz |
 | `gpu-dcvs-boost-level`, `-boost-ms`, `-target` | 6, 250, 75 | the level a touch holds, for how long, and how busy the GPU should be in percent |
+| `gpu-rest` | 0 | 1: the GPU clock stays at the `-idle` level between the small jobs of a still screen, such as the second hand of the Clock icon |
 | `gpu-start-ms` | 0 | 10000 is the package default |
 | `gpu-pool-mib` | 256 | memory that only the GPU gets |
 | `memlimit-small` | (not set) factor 2 | `memlimit-small=1`: iOS's own limits for its small services |
