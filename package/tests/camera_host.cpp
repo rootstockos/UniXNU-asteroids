@@ -29,7 +29,7 @@ static const char *current = "";
 static struct {
     unsigned level = 5;
     unsigned quietAfter = 0;      // the camera stops after so many frames
-    bool noChip, noMove, stuckClock, noRails, gccStuck, noLock, noWide, noTele, otherId, silent, tall, smmuBusy, swapped, badVoltage, overload, noMain, quietLarge, noLens, noLensPower, noSettings, badSettings, littleMemory;
+    bool noChip, noMove, stuckClock, noRails, gccStuck, noLock, noWide, noTele, otherId, silent, tall, smmuBusy, swapped, badVoltage, overload, noMain, quietLarge, noLens, noLensPower, noSettings, badSettings, littleMemory, longSettings, fromStart;
     unsigned lensDies = 0;        // after so many words from us
     unsigned link;         // the set of values the link of three wires works with
     double light = 1;      // of the scene
@@ -214,7 +214,7 @@ static void busEdge() {
 }
 
 // ---- the cameras ----
-struct Sensor {uint8_t address; std::map<unsigned, uint8_t> reg; uint64_t since; bool alive;};
+struct Sensor {uint8_t address; std::map<unsigned, uint8_t> reg; uint64_t since; bool alive; unsigned written; uint64_t set; bool mute; unsigned lit;};
 static Sensor sensor[Cameras];
 static const struct {
     uint8_t address, engine, bus, clockPin, clock, resetPin; uint16_t id;
@@ -236,12 +236,20 @@ static bool powered(unsigned which) {
         for (auto &r : k.rail) if (r.mv && r.chip == c && r.output == o) want = r.mv;
         if (want && volts(c, o) != want) power = false;
         if (k.motor.mv && k.motor.chip == c && k.motor.output == o) {CHECK(!volts(c, o) || volts(c, o) == k.motor.mv); continue;}
-        if (!want && volts(c, o)) only = false;
+        // More only when it belongs to another camera that is on.
+        if (!want && volts(c, o)) {
+            bool others = false;
+            for (auto &other : kind) if (&other != &k) {
+                for (auto &r : other.rail) if (r.mv && r.chip == c && r.output == o && volts(c, o) == r.mv) others = true;
+                if (other.motor.mv && other.motor.chip == c && other.motor.output == o && volts(c, o) == other.motor.mv) others = true;
+            }
+            if (!others || is.level != 6) only = false;
+        }
     }
     const uint32_t c = get(Tlmm, k.resetPin * 0x1000u);
     const bool released = c >> 9 & 1 && get(Tlmm, k.resetPin * 0x1000u + 4) & 2;
     CHECK(!released || power);
-    CHECK(!released || only);                                     // one camera at a time
+    CHECK(!released || only);
     const bool clock = (get(Tlmm, k.clockPin * 0x1000u) >> 2 & 15) == 1 && runs(0x1801c + k.clock * 0x20, 0x18004 + k.clock * 0x20, 19.2);
     return power && released && clock;
 }
@@ -278,12 +286,13 @@ static void watchCameras() {
     for (unsigned i = 0; i < Cameras; ++i) {
         const bool on = controllerOn() && powered(i);
         if (on && !sensor[i].alive) {
-            sensor[i] = {kind[i].address, {}, now_us, true};
+            sensor[i] = {kind[i].address, {}, now_us, true, 0, 0, false, 0};
             if (i) sensor[i].reg = {{0, (uint8_t)(kind[i].id >> 8)}, {1, (uint8_t)kind[i].id}}; else sensor[i].reg = {{0x16, (uint8_t)(is.otherId ? 0x05 : 0x03)}, {0x17, 0x55}};
         }
         sensor[i].alive = on;
     }
 }
+static void pass(uint64_t us);
 struct Engine {std::vector<uint32_t> queue[2][2], answer[2]; unsigned at[2];};
 static Engine engine[2];
 static void cciStart(unsigned e, uint32_t v) {
@@ -320,9 +329,17 @@ static void cciStart(unsigned e, uint32_t v) {
             if (to == 0x0c) {put(Cci, 0xc0c, toLens(which, &b[1], n) ? 1u << (12 * m + 4) : 1u << (27 + 2 * m)); continue;}
             at[m] = b[1] << 8 | b[2];
             static uint64_t before;                              // the pause of the pretended settings
+            if (n > 2) ++s.written;
             if (which && n > 2 && at[m] == 0x5000) before = now_us;
             if (which && n > 2 && at[m] == 0x5002) CHECK(now_us - before >= 8000);
             for (unsigned i = 3; i <= n; ++i) s.reg[at[m] + i - 3] = b[i];
+            pass((n + 1) * 23 + 20);                              // nine bits a byte at 400 kHz, and the asking
+            if (which && at[m] >= 0x5000) s.set = now_us;
+            if (at[m] == 0x100 && b[3]) s.lit = word(s, 0x202);
+            if (which && at[m] == 0x100 && b[3]) {
+                if (is.longSettings) for (unsigned i = 0; i < 3001; ++i) CHECK(word(s, 0x6000 + 2 * i) == (uint16_t)(i * 7 + which));
+                s.mute = is.fromStart && now_us - s.set > 100000;
+            }
             if (which && at[m] == 0x100 && b[3]) for (unsigned i = 0; i < 19; ++i) CHECK(word(s, 0x5000 + 2 * i) == 0x1230u + i);  // all of them, before the start
             put(Cci, 0xc0c, 1u << (12 * m + 4));
         }
@@ -348,7 +365,7 @@ static bool store(uint64_t to, const uint8_t *from, size_t bytes) {
 static void takeLarge(unsigned which) {
     Sensor &s = sensor[which];
     const auto &k = kind[which];
-    if (is.quietLarge) return;
+    if (is.quietLarge || s.mute) return;
     CHECK(word(s, 0x202) + 12 <= k.lines && word(s, 0x202) >= 4 && word(s, 0x204) >= 32 && word(s, 0x204) <= 512);
     const uint32_t phy = which == CameraTele ? 0x4000 : which == CameraMain ? 0 : 0x2000;
     if (!reach(Phy, phy)) {CHECK(!"no PHY"); return;}
@@ -373,6 +390,7 @@ static void takeLarge(unsigned which) {
 static void takeFrame() {
     unsigned which = 0;
     while (which < Cameras && !(sensor[which].alive && sensor[which].reg[0x100])) ++which;
+    for (unsigned i = which + 1; i < Cameras; ++i) CHECK(!(sensor[i].alive && sensor[i].reg[0x100]));      // one sends, the others wait
     if (which == Cameras) return;
     if (which) {takeLarge(which); return;}
     Sensor &s = sensor[0];
@@ -525,6 +543,10 @@ extern "C" int sheng_fw_open(const char *path, void **handle, uint64_t *size) {
         // Numbers from 0x5000 on: one, a pause, and 18 more; then the start.
         std::vector<uint16_t> w = {0x1002, 0x0106, 7, 8, 0x0001, 0x5000, 0x1230, 0x2000 | 80, 18, 0x5002};
         for (unsigned n = 1; n < 19; ++n) w.push_back((uint16_t)(0x1230 + n));
+        if (is.longSettings) {
+            w.insert(w.end(), {3001, 0x6000});
+            for (unsigned n = 0; n < 3001; ++n) w.push_back((uint16_t)(n * 7 + i));
+        }
         for (uint16_t v : {0xf000, 0x1001, 0x0100, 1, 0x2000 | 10}) w.push_back(v);
         if (is.badSettings) w[0] = 0x1fff;
         file.insert(file.end(), {kind[i].id, (uint16_t)w.size(), 0});
@@ -566,6 +588,15 @@ static void check_off() {
     for (unsigned g : {32u, 33u}) CHECK(get(Tlmm, g * 0x1000) == 0x203 && get(Tlmm, g * 0x1000 + 4) == 2);
     for (unsigned at : {0u, 0x2000u, 0x4000u}) CHECK(!(get(Cc, at) & 1));
     CHECK(get(Cc, 0x25004) & 1);
+}
+// The end of the pictures at once, and of the power when nobody came back in three seconds.
+static void leave(const void *owner) {
+    const uint64_t from = now_us;
+    asteroids_camera_stop(owner);
+    others();
+    for (auto &s : sensor) CHECK(!(s.alive && s.reg[0x100]));
+    while (controllerOn() && now_us - from < 5000000) others();
+    CHECK(!controllerOn() && now_us - from >= 3000000);
 }
 static std::vector<std::pair<pid_t, const char *>> running;
 static void finish(size_t most) {
@@ -650,7 +681,7 @@ int main(int argc, char **argv) {
     test("working mode", [] {is.level = 6;}, [&](Result) {
         CHECK(!written_any && asteroids_camera_memory());
         CHECK(asteroids_camera_next(&me, 0, 100, got) == -ENXIO);                       // nobody started it
-        CHECK(!asteroids_camera_start(&me, 0, shape) && !asteroids_camera_start(&me, 0, shape));
+        CHECK(!asteroids_camera_start(&me, 0, 1000 * 16, 512, shape) && !asteroids_camera_start(&me, 0, 1000 * 16, 512, shape));
         uint64_t last = 0, first = 0, held = 9;
         for (unsigned i = 0; i < 60; ++i) {
             int rc;
@@ -663,8 +694,8 @@ int main(int argc, char **argv) {
                 const std::vector<uint8_t> before(raw, raw + CAMERA_FRAME);
                 held = got[0];
                 const unsigned were = frame;
-                for (unsigned t = 0; t < 40; ++t) {others(); clean(raw, CAMERA_FRAME);}
-                CHECK(!memcmp(before.data(), raw, CAMERA_FRAME) && frame >= were + 4);
+                for (const uint64_t from = now_us; now_us - from < 330000;) {others(); clean(raw, CAMERA_FRAME);}
+                CHECK(!memcmp(before.data(), raw, CAMERA_FRAME) && frame >= were + 8);
             }
             last = got[1];
             if (i == 30) CHECK(!asteroids_camera_expose(&me, 500 * 16));
@@ -676,18 +707,16 @@ int main(int argc, char **argv) {
         CHECK(asteroids_camera_next(&me, last, 5, got) == 1);
         asteroids_camera_stop(&other);                                                   // not his
         CHECK(!asteroids_camera_next(&me, last, 100, got));
-        CHECK(!asteroids_camera_start(&other, 0, shape) && asteroids_camera_next(&me, last, 100, got) == -ENXIO && asteroids_camera_expose(&me, 100) == -ENXIO);
+        CHECK(!asteroids_camera_start(&other, 0, 1000 * 16, 512, shape) && asteroids_camera_next(&me, last, 100, got) == -ENXIO && asteroids_camera_expose(&me, 100) == -ENXIO);
         CHECK(!asteroids_camera_next(&other, 0, 100, got));
-        asteroids_camera_stop(&other);
-        others();
+        leave(&other);
         check_off();
         // Again, and to the end of the case.
-        CHECK(!asteroids_camera_start(&me, 0, shape));
+        CHECK(!asteroids_camera_start(&me, 0, 1000 * 16, 512, shape));
         int rc;
         while ((rc = asteroids_camera_next(&me, got[1], 100, got)) == 1) {}
         CHECK(!rc);
-        asteroids_camera_stop(&me);
-        others();
+        leave(&me);
         char row[512];
         for (unsigned i = 0; i < 500; ++i) {char text[32]; asteroids_camera_log(text, (size_t)snprintf(text, sizeof text, "message\n%u", i));}
         unsigned told = 0;
@@ -698,7 +727,7 @@ int main(int argc, char **argv) {
     static const auto pictures = [&](unsigned which, unsigned count) {        // of this camera, whole, one after the other
         const unsigned width[] = {1600, 4096, 4080, 3280}, height[] = {1200, 3072, 3072, 2464}, order[] = {0, 2, 1, 2 + 256};
         const uint64_t before = now_us;
-        CHECK(!asteroids_camera_start(&me, which, shape));
+        CHECK(!asteroids_camera_start(&me, which, 1000 * 16, 512, shape));
         CHECK(shape[0] == width[which] && shape[1] == height[which] && shape[2] == width[which] / 4 * 5 && shape[4] == order[which]);
         uint64_t last = 0;
         for (unsigned i = 0; i < count; ++i) {
@@ -720,9 +749,8 @@ int main(int argc, char **argv) {
     };
     test("every camera, one after the other", [] {is.level = 6;}, [&](Result) {
         for (unsigned which : {2u, 0u, 3u, 1u, 2u, 1u, 3u, 0u}) pictures(which, 14);
-        CHECK(!opened && asteroids_camera_start(&me, 4, shape) == -EINVAL);
-        asteroids_camera_stop(&me);
-        others();
+        CHECK(!opened && asteroids_camera_start(&me, 4, 1000 * 16, 512, shape) == -EINVAL);
+        leave(&me);
         char row[512];
         CHECK(asteroids_camera_row(0, row, sizeof row) > 0 && strstr(row, "wanted 0 camera 0 open 0 starts 8 err 0"));
     });
@@ -735,7 +763,7 @@ int main(int argc, char **argv) {
     };
     test("the lenses", [] {is.level = 6;}, [&](Result) {
         for (unsigned which : {2u, 1u, 2u, 0u, 1u, 3u}) {
-            CHECK(!asteroids_camera_start(&me, which, shape));
+            CHECK(!asteroids_camera_start(&me, which, 1000 * 16, 512, shape));
             const Lens &l = lens[which];
             uint64_t last = next(next(next(0)));
             if (!kind[which].motor.mv) {CHECK(got[4] == ASTEROIDS_CAMERA_NO_LENS && !asteroids_camera_focus(&me, 700)); last = next(last); CHECK(got[4] == ASTEROIDS_CAMERA_NO_LENS); continue;}
@@ -756,11 +784,10 @@ int main(int argc, char **argv) {
             }
             CHECK(l.least == 0 && l.most == 1023 && asteroids_camera_focus(&other, 3) == -ENXIO);
         }
-        CHECK(!asteroids_camera_start(&me, 2, shape));
+        CHECK(!asteroids_camera_start(&me, 2, 1000 * 16, 512, shape));
         CHECK(!asteroids_camera_focus(&me, 900));
         for (uint64_t i = 0, last = 0; i < 6; ++i) last = next(last);
-        asteroids_camera_stop(&me);
-        others();
+        leave(&me);
         CHECK(!lens[1].on && !lens[2].on && lens[2].at == 512 && lens[2].most == 900);
     });
     for (unsigned how = 0; how < 3; ++how) {
@@ -768,7 +795,7 @@ int main(int argc, char **argv) {
         kept = how;
         test(how == 0 ? "no lens" : how == 1 ? "no power for the lens" : "the lens stops", [] {is.level = 6; is.noLens = kept == 0; is.noLensPower = kept == 1; is.lensDies = kept == 2 ? 6 : 0;}, [&](Result) {
             for (unsigned which : {2u, 1u}) {
-                CHECK(!asteroids_camera_start(&me, which, shape));
+                CHECK(!asteroids_camera_start(&me, which, 1000 * 16, 512, shape));
                 uint64_t last = next(0);
                 CHECK((got[4] == ASTEROIDS_CAMERA_NO_LENS) == (kept != 2) && !asteroids_camera_focus(&me, 200));
                 for (unsigned i = 0; i < 8; ++i) last = next(last);
@@ -777,26 +804,91 @@ int main(int argc, char **argv) {
                 CHECK(asteroids_camera_row(3, row, sizeof row) > 0 && strstr(row, "lens ffff (") && !strstr(row, "lens ffff (0)"));
                 pictures(which, 5);
             }
-            asteroids_camera_stop(&me);
-            others();
+            leave(&me);
             CHECK(!lens[1].on && !lens[2].on);
         });
     }
+    // A switch: the other rear cameras get ready beside the one in use, which loses no picture by it, and then it is quick.
+    static const auto quick = [&](unsigned which, uint64_t most) {
+        const uint64_t before = now_us;
+        const unsigned were = sensor[which].written, exposure = 2000 * 16;
+        CHECK(!asteroids_camera_start(&me, which, exposure, 600, shape));
+        const uint64_t last = next(0);
+        if (getenv("CAMERA_LOG")) printf("camera %u after %llu ms\n", which, (unsigned long long)(now_us - before) / 1000);
+        CHECK(now_us - before < most * 1000 && got[3] == exposure && sensor[which].written - were < 12);
+        CHECK(std::abs(sensor[which].lit * kind[which].line_us - 2000 * 6.4) < 7);       // the first picture has it already
+        CHECK(cpu[got[0] * shape[3]] >> 6 == which || !which);
+        return last;
+    };
+    static const auto steady = [&](uint64_t last, unsigned count) {
+        for (uint64_t time = got[2]; count--; time = got[2]) {last = next(last); CHECK(got[2] - time < 50000);}
+        return last;
+    };
+    test("a switch", [] {is.level = 6; is.longSettings = true;}, [&](Result) {
+        CHECK(!asteroids_camera_start(&me, 2, 16000, 512, shape));
+        uint64_t last = steady(next(0), 60);
+        CHECK(sensor[1].alive && sensor[0].alive && !sensor[3].alive && !lens[1].on);
+        char row[512];
+        CHECK(asteroids_camera_row(2, row, sizeof row) > 0 && strstr(row, "ready 4440"));
+        last = steady(quick(1, 150), 20);
+        CHECK(!lens[2].on && lens[2].at == 512 && lens[1].on && lens[1].at == 600);
+        last = quick(2, 150);
+        last = quick(1, 250);                                     // before the lens was back
+        steady(last, 8);
+        asteroids_camera_stop(&me);
+        for (unsigned i = 0; i < 20; ++i) others();
+        CHECK(!lens[1].on && !lens[2].on && sensor[0].alive);
+        steady(quick(0, 150), 5);
+        // The front camera from its start, and the others stay.
+        pictures(3, 14);
+        CHECK(sensor[1].alive);
+        steady(quick(2, 150), 5);
+        leave(&me);
+        CHECK(!opened);
+    });
+    test("a switch before the other one is ready", [] {is.level = 6; is.longSettings = true;}, [&](Result) {
+        for (unsigned after : {1u, 2u, 3u, 4u, 5u, 9u, 20u}) {
+            CHECK(!asteroids_camera_start(&me, 2, 16000, 512, shape));
+            steady(next(0), after);
+            pictures(1, 5);
+            leave(&me);
+            check_off();
+        }
+    });
+    test("ready, but silent", [] {is.level = 6; is.fromStart = true;}, [&](Result) {
+        pictures(2, 14);
+        pictures(1, 14);                                          // at the second try, from its start
+        char row[512];
+        CHECK(asteroids_camera_row(0, row, sizeof row) > 0 && strstr(row, "starts 3 err -60"));
+        const uint64_t before = now_us;
+        pictures(2, 14);
+        pictures(1, 1);
+        CHECK(now_us - before < 1500000 && !sensor[2].alive);      // and never again the short way
+        leave(&me);
+    });
+    test("no tele beside the main camera", [] {is.level = 6; is.noTele = true;}, [&](Result) {
+        CHECK(!asteroids_camera_start(&me, 2, 16000, 512, shape));
+        steady(next(0), 30);
+        CHECK(!volts(1, 1) && sensor[0].alive);
+        char row[512];
+        CHECK(asteroids_camera_row(1, row, sizeof row) > 0 && strstr(row, "st=10 err=0"));
+        leave(&me);
+    });
     static const auto refused = [&](unsigned which) {
         int rc;
-        CHECK(!asteroids_camera_start(&me, which, shape));
+        CHECK(!asteroids_camera_start(&me, which, 1000 * 16, 512, shape));
         while ((rc = asteroids_camera_next(&me, 0, 1000, got)) == 1) {}
         return rc;
     };
-    test("the second set of values", [] {is.level = 6; is.link = 1;}, [&](Result) {pictures(2, 3); pictures(1, 3); pictures(3, 3); pictures(2, 3); asteroids_camera_stop(&me); others();});
-    test("the third set of values", [] {is.level = 6; is.link = 2;}, [&](Result) {pictures(1, 3); pictures(0, 3); pictures(1, 3); asteroids_camera_stop(&me); others();});
-    test("no main camera", [] {is.level = 6; is.noMain = true;}, [&](Result) {CHECK(refused(2) == -6); pictures(3, 3); pictures(0, 3); asteroids_camera_stop(&me); others();});
-    test("the main camera sends nothing", [] {is.level = 6; is.quietLarge = true;}, [&](Result) {pictures(0, 3); CHECK(refused(2) == -60); pictures(0, 3); asteroids_camera_stop(&me); others();});
-    test("no settings", [] {is.level = 6; is.noSettings = true;}, [&](Result) {CHECK(refused(2) == -2); pictures(0, 3); asteroids_camera_stop(&me); others();});
+    test("the second set of values", [] {is.level = 6; is.link = 1;}, [&](Result) {pictures(2, 3); pictures(1, 3); pictures(3, 3); pictures(2, 3); leave(&me);});
+    test("the third set of values", [] {is.level = 6; is.link = 2;}, [&](Result) {pictures(1, 3); pictures(0, 3); pictures(1, 3); leave(&me);});
+    test("no main camera", [] {is.level = 6; is.noMain = true;}, [&](Result) {CHECK(refused(2) == -6); pictures(3, 3); pictures(0, 3); leave(&me);});
+    test("the main camera sends nothing", [] {is.level = 6; is.quietLarge = true;}, [&](Result) {pictures(0, 3); CHECK(refused(2) == -60); pictures(0, 3); leave(&me);});
+    test("no settings", [] {is.level = 6; is.noSettings = true;}, [&](Result) {CHECK(refused(2) == -2); pictures(0, 3); leave(&me);});
     test("broken settings", [] {is.level = 6; is.badSettings = true;}, [&](Result) {CHECK(refused(1) == -22);});
-    test("little memory", [] {is.level = 6; is.littleMemory = true;}, [&](Result) {pictures(0, 3); CHECK(refused(3) == -ENOMEM); pictures(0, 3); asteroids_camera_stop(&me); others();});
+    test("little memory", [] {is.level = 6; is.littleMemory = true;}, [&](Result) {pictures(0, 3); CHECK(refused(3) == -ENOMEM); pictures(0, 3); leave(&me);});
     test("working mode, the camera stops", [] {is.level = 6; is.quietAfter = 8;}, [&](Result) {
-        CHECK(!asteroids_camera_start(&me, 0, shape));
+        CHECK(!asteroids_camera_start(&me, 0, 1000 * 16, 512, shape));
         int rc;
         uint64_t last = 0;
         while (!(rc = asteroids_camera_next(&me, last, 1000, got)) || rc == 1) last = got[1];
@@ -807,7 +899,7 @@ int main(int argc, char **argv) {
         CHECK(asteroids_camera_row(4, row, sizeof row) > 0 && strstr(row, "[camera] 6 st=10 err=-60"));
     });
     test("working mode, no camera", [] {is.level = 6; is.noWide = true;}, [&](Result) {
-        CHECK(!asteroids_camera_start(&me, 0, shape));
+        CHECK(!asteroids_camera_start(&me, 0, 1000 * 16, 512, shape));
         int rc;
         while ((rc = asteroids_camera_next(&me, 0, 1000, got)) == 1) {}
         CHECK(rc == -6);

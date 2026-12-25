@@ -98,7 +98,7 @@ is from the frames (`picture_moved()`, `picture_calm()`, `picture_grain_seen()`)
 place before, the new one less than 8%. On the phone the trail was gone (2026-12-25).
 
 Which camera iOS sees where is in `CAMERAS` of `scripts/build-camera-plugin.py`: 0.5x is the ultrawide camera, 1x the main one, and the front camera the
-front one. **The iPhone17,4 has no tele camera**, so ours sits behind 1x: from a zoom of 2 on the plug-in switches to it, and labels its frames as
+front one. **The iPhone17,4 has no tele camera**, so ours sits behind 1x: from a zoom of 1.95 on the plug-in switches to it, and labels its frames as
 already zoomed twice. The picture stands still while one camera takes over from another. When a camera fails twice or gives no picture for seven
 seconds, the next one takes its place: the middle half of the ultrawide picture for 1x, grey for the front.
 
@@ -109,6 +109,24 @@ The frames of the large sensors are made half as wide and high first, which also
 
 A video is silent: there is no driver for the microphones, and iOS stops the camera when it cannot start one (`unable to make session active`,
 561145203, seen as a video mode that stays at its first picture). `hal/CameraHooks.m` takes the sound out of the session.
+
+### From one camera to another
+
+Only one camera sends pictures. A switch from 1x to 2x used to take 0.82 to 0.85 s on the phone (cap10, 2026-12-25), in which the picture stood
+still: 0.2 s to switch the main camera off, and then the tele camera's power and its 1559 writes of settings, 0.4 s at 400 kHz. After that the first
+pictures were dark, since every start had the same short exposure. Now:
+
+- While a rear camera runs, the kernel switches the other two on and writes their settings, a piece after each picture (`camera_idle()`). They are ready
+  about two seconds after the app opens, and send nothing until they are wanted (`ready` in the second `[camera]` row, 4 each for ultrawide, tele, main, front). A
+  switch before that finishes the rest first.
+- A switch stops the one and starts the other. The lens that is no longer used goes to its rest afterwards.
+- The plug-in starts it at a zoom of 1.95, because the app comes to 2 slowly, and names the exposure the last rear camera had.
+- When the pictures stop, the cameras stay ready for three seconds: iOS stops 1x before it starts 0.5x.
+- A camera that was ready and then sends nothing is started once more from the beginning, and from then on none is kept ready.
+
+On the phone (cap11, 2026-12-25) nine switches between 1x and 2x took 0.14 to 0.16 s, from the start to the first picture; a switch right after the app
+opened, before the tele camera was ready, took 0.64 s. `camera N: first frame after` in the log tells. **Not tried on the phone yet**: 0.5x and the front
+camera beside ready ones, and a ready camera that sends nothing.
 
 ### Focus
 

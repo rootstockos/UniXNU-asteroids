@@ -19,6 +19,7 @@ enum { STEP = 0xf00000 };
 static uint8_t *frames, *scene[4];
 static uint64_t lit_;           /* the frame at the start, or when the exposure was changed last */
 static bool sought_;            /* the lens was sent somewhere since the start */
+static uint64_t rear_;      /* what the rear cameras were last exposed with */
 static _Atomic uint64_t number_, exposure_ = 32000, starts, stops, quiet, exposed;
 static _Atomic bool on;
 static _Atomic int camera_ = -1, dead = -1, silent = -1, used[4], lens_ = 512, aim_ = 512, depth_;    /* the one that runs, one that does not start, one that gives nothing */
@@ -63,14 +64,16 @@ kern_return_t test_scalar(mach_port_t c, uint32_t sel, const uint64_t *in, uint3
     switch (sel) {
     case AppleCameraStart: {
         int which = (int)in[0];
-        CHECK(n == 1 && *m == 5 && which < 4 && which != camera_, "started twice");
+        CHECK(n == 3 && *m == 5 && which < 4 && which != camera_, "started twice");
+        CHECK(in[1] >= PICTURE_EXPOSURE_MIN && in[1] <= PICTURE_EXPOSURE_MAX && in[2] <= 1023, "started with %llu, %llu", in[1], in[2]);
+        if (which != 3) {CHECK(!rear_ || in[1] == rear_, "camera %d starts with the exposure %llu, not %llu", which, in[1], rear_); rear_ = in[1];}
         if (which == dead) return kIOReturnError;
-        starts += !on, on = true, camera_ = which, lens_ = aim_ = 512, used[which]++, exposure_ = 16000, lit_ = number_, sought_ = false;
+        starts += !on, on = true, camera_ = which, lens_ = 512, aim_ = (int)in[2], used[which]++, exposure_ = in[1], lit_ = number_, sought_ = false;
         for (int i = 0; i < 3; i++) memcpy(frames + i * STEP, scene[which], (size_t)shape[which].line * shape[which].height);
         out[0] = shape[which].width, out[1] = shape[which].height, out[2] = shape[which].width / 4 * 5, out[3] = STEP, out[4] = shape[which].colours; return 0;
     }
     case AppleCameraStop: CHECK(on, "stopped twice"); on = false, camera_ = -1, stops++; return 0;
-    case AppleCameraExpose: CHECK(n == 1 && in[0] >= PICTURE_EXPOSURE_MIN && in[0] <= PICTURE_EXPOSURE_MAX, "exposure %llu", in[0]); exposure_ = in[0]; exposed++; lit_ = number_; return 0;
+    case AppleCameraExpose: CHECK(n == 1 && in[0] >= PICTURE_EXPOSURE_MIN && in[0] <= PICTURE_EXPOSURE_MAX, "exposure %llu", in[0]); exposure_ = in[0]; if (camera_ != 3) rear_ = in[0]; exposed++; lit_ = number_; return 0;
     case AppleCameraFocus: CHECK(n == 1 && on && (camera_ == 1 || camera_ == 2) && in[0] >= 208 && in[0] <= 960, "focus %llu of %d", in[0], camera_);
         CHECK(sought_ || number_ >= lit_ + 3, "a search %llu frames after a change of the exposure", number_ - lit_); sought_ = true; aim_ = (int)in[0]; return 0;
     case AppleCameraNext:
@@ -235,8 +238,8 @@ int main(int argc, char **argv) {
         CHECK(corner[2] < centre[2] - 20, "the front camera is upside down: %.0f %.0f", corner[2], centre[2]);
         RUN(a, start); SHOWS(2, "from the front one"); RUN(front, stop);
         /* From 2x on the tele camera, whose frames say that they are near; a little less and it stays, less and it goes. */
-        set(a, @"ZoomFactor", @1.9); SHOWS(2, "1.9x"); set(a, @"ZoomFactor", @2); SHOWS(1, "2x"); CHECK(zoomed[0] == 2, "no label");
-        set(a, @"ZoomFactor", @1.95); SHOWS(1, "1.95x"); set(a, @"ZoomFactor", @1.7); SHOWS(2, "1.7x"); CHECK(!zoomed[0], "still a label");
+        set(a, @"ZoomFactor", @1.9); SHOWS(2, "1.9x"); set(a, @"ZoomFactor", @1.96); SHOWS(1, "nearly 2x"); set(a, @"ZoomFactor", @2); SHOWS(1, "2x"); CHECK(zoomed[0] == 2, "no label");
+        set(a, @"ZoomFactor", @1.92); SHOWS(1, "1.92x"); set(a, @"ZoomFactor", @1.7); SHOWS(2, "1.7x"); CHECK(!zoomed[0], "still a label");
         /* The focus: it finds the place by itself, then for a request, whose number comes with the first frame after it; held, by hand and free again. */
 #define UNTIL(c) do { int left = 2000; while (!(c) && left--) usleep(10000); CHECK(c, "status %d, ended %d, lens %d of %d, place %d", status[0], ended[0], lens_, depth_, place[0]); } while (0)
 #define FRAMES(n) do { const int from = seen[0]; int left = 2000; while (seen[0] < from + (n) && left--) usleep(10000); } while (0)

@@ -53,6 +53,7 @@ constexpr unsigned kNone = CAMERA_SLOTS, kLines = 192;
 // The other cameras' settings (scripts/camera_sensors.py): 16-bit words, for each sensor its ID, the number of words (low, high) and the words.
 constexpr char kSettings[] = "/private/var/ngpu/firmware/camera/sensors.bin";
 constexpr uint64_t kMostSettings = 256 * 1024;
+constexpr uint32_t kReady = 3000;              // ms the cameras stay ready after the last picture
 
 struct Camera {
     volatile uint8_t *window[CameraRegions], *smmu;
@@ -79,7 +80,8 @@ struct Service {
     IOLock *lock;
     const void *owner;                          // null: nobody wants pictures
     unsigned which;                             // the camera they want
-    bool open;                                  // the thread's
+    bool open, resting;                         // the thread's; resting: nobody wants pictures, but the cameras are still ready
+    uint64_t off, idle;                         // until then; and when there may be time for camera_idle() again
     unsigned writing, latest, held;             // slots
     unsigned long long number, time, taken;
     uint32_t exposure, starts, failures;
@@ -277,18 +279,29 @@ unsigned turn() {
     const unsigned which = s.which;
     IOLockUnlock(s.lock);
     if (!wanted) {
-        if (s.open) camera_close(&kCamera, &c.state);
+        // iOS stops one camera before it starts another, as from 1x to 0.5x.
+        if (s.open) {
+            camera_rest(&kCamera, &c.state);
+            clock_interval_to_deadline(kReady, 1000000, &s.off);
+            s.resting = true;
+        }
         s.open = false;
+        if (!s.resting) return 0;
+        if (mach_absolute_time() < s.off) return camera_idle(&kCamera, &c.state) ? 20 : 100;
+        camera_close(&kCamera, &c.state);
+        s.resting = false;
         return 0;
     }
+    s.resting = false;
     int rc;
     if (!s.open || c.state.which != which) {
         ++s.starts;
-        rc = windows() ? camera_open(&kCamera, &c.state, which) : -ENOMEM;
+        rc = windows() ? camera_open(&kCamera, &c.state, which, exposure) : -ENOMEM;
         s.open = !rc;
         s.writing = 0;
         s.stepped = true;                       // not before the first frame
         s.blurred = 0;
+        clock_interval_to_deadline(100, 1000000, &s.idle);
         if (!rc) return 1;
     } else if (!(rc = camera_look(&kCamera, &c.state))) {
         aim(focus);
@@ -317,7 +330,9 @@ unsigned turn() {
         clock_interval_to_deadline(10, 1000000, &s.soon);
         if (exposure && exposure != c.state.exposure) camera_expose(&kCamera, &c.state, exposure);
         aim(focus);
-        return 26;
+        if (mach_absolute_time() < s.idle || !camera_idle(&kCamera, &c.state)) return 26;
+        clock_interval_to_deadline(20, 1000000, &s.idle);
+        return 1;
     } else {
         camera_close(&kCamera, &c.state);
         s.open = false;
@@ -344,7 +359,7 @@ void serve(void *, wait_result_t) {
             const uint32_t lens = gCamera->state.lens;
             uint64_t end = 0;
             clock_interval_to_deadline(ms, 1000000, &end);
-            if (s.stepped || lens == LensNone || lens == s.focus) IOLockSleepDeadline(s.lock, &s.focus, end, THREAD_UNINT);
+            if (s.resting ? !s.owner : s.which == gCamera->state.which && (s.stepped || lens == LensNone || lens == s.focus)) IOLockSleepDeadline(s.lock, &s.focus, end, THREAD_UNINT);
         } else if (!s.owner) IOLockSleep(s.lock, &s.owner, THREAD_UNINT);
         IOLockUnlock(s.lock);
     }
@@ -388,7 +403,9 @@ void describe() {
 }  // namespace
 
 // ---- the callers of the working mode ----
-int asteroids_camera_start(const void *owner, uint64_t which, uint64_t out[5]) {
+static uint32_t exposureOf(uint64_t asked) {return (uint32_t)(asked < 64 ? 64 : asked > 1u << 24 ? 1u << 24 : asked);}
+static uint32_t focusOf(uint64_t asked) {return (uint32_t)(asked > LensMost ? (uint64_t)LensMost : asked);}
+int asteroids_camera_start(const void *owner, uint64_t which, uint64_t exposure, uint64_t focus, uint64_t out[5]) {
     Service *s = gService;
     struct camera_shape shape;
     if (!s) return -ENXIO;
@@ -403,11 +420,12 @@ int asteroids_camera_start(const void *owner, uint64_t which, uint64_t out[5]) {
         s->owner = owner;
         s->latest = s->held = kNone;
         s->which = (unsigned)which;
-        s->exposure = 0;
-        s->focus = LensRest;
+        s->exposure = exposureOf(exposure);
+        s->focus = focusOf(focus);
         s->error = 0;
         s->failures = 0;
         IOLockWakeup(s->lock, &s->owner, false);
+        IOLockWakeup(s->lock, &s->focus, false);
     }
     IOLockUnlock(s->lock);
     return 0;
@@ -450,7 +468,7 @@ int asteroids_camera_expose(const void *owner, uint64_t exposure) {
     if (!s) return -ENXIO;
     IOLockLock(s->lock);
     const bool his = s->owner == owner;
-    if (his) s->exposure = (uint32_t)(exposure < 64 ? 64 : exposure > 1u << 24 ? 1u << 24 : exposure);
+    if (his) s->exposure = exposureOf(exposure);
     IOLockUnlock(s->lock);
     return his ? 0 : -ENXIO;
 }
@@ -460,7 +478,7 @@ int asteroids_camera_focus(const void *owner, uint64_t position) {
     IOLockLock(s->lock);
     const bool his = s->owner == owner;
     if (his) {
-        s->focus = (uint32_t)(position > LensMost ? (uint64_t)LensMost : position);
+        s->focus = focusOf(position);
         IOLockWakeup(s->lock, &s->focus, false);
     }
     IOLockUnlock(s->lock);
