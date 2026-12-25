@@ -483,7 +483,8 @@ static int camera_for(CameraStream *s, int now, const bool broken[Cameras]) {
     os_unfair_lock_lock(&s->lock);
     double zoom = [s->values[@"ZoomFactor"] ?: @1 doubleValue];
     os_unfair_lock_unlock(&s->lock);
-    if (number(s->about[@"Tele"], 0) && !broken[Tele] && zoom >= (now == Tele ? 1.9 : 1.999)) return Tele;
+    /* The app comes to 2 slowly at the end: the last steps are the time the other camera needs to start. */
+    if (number(s->about[@"Tele"], 0) && !broken[Tele] && zoom >= (now == Tele ? 1.9 : 1.95)) return Tele;
     for (id c in cameras_of(s)) if (number(c, NoCamera) >= 0 && number(c, NoCamera) < Cameras && !broken[number(c, 0)]) return number(c, 0);
     return NoCamera;
 }
@@ -737,12 +738,12 @@ static void running_end(Running *r) {
     free(r->calm.room), free(r->half);
     *r = (Running){ .camera = NoCamera };
 }
-static bool running_start(Running *r, int camera, uint64_t exposure) {
-    uint64_t in = (uint64_t)camera, start[5] = { 0 };
+static bool running_start(Running *r, int camera, uint64_t exposure, uint32_t focus) {
+    uint64_t in[3] = { (uint64_t)camera, exposure, focus }, start[5] = { 0 };
     uint32_t count = 5;
     const bool other = r->camera != NoCamera;       /* it runs until the new one takes its place */
     running_end(r);
-    kern_return_t rc = service_port() ? IOConnectCallScalarMethod(service.port, AppleCameraStart, &in, 1, start, &count) : kIOReturnNoDevice;
+    kern_return_t rc = service_port() ? IOConnectCallScalarMethod(service.port, AppleCameraStart, in, 3, start, &count) : kIOReturnNoDevice;
     uint64_t width = start[0], height = start[1], line = start[2], step = start[3];
     bool large = width > PICTURE_MAX_SENSOR;
     bool fits = !rc && count == 5 && width >= 1024 && width <= PICTURE_MAX_LARGE && !(width & 7) && height >= 64 && height <= 4096 && !(height & 3) && line == width / 4 * 5 &&
@@ -753,10 +754,9 @@ static bool running_start(Running *r, int camera, uint64_t exposure) {
         return false;
     }
     *r = (Running){ .camera = camera, .width = (uint32_t)width, .height = (uint32_t)height, .line = (uint32_t)line, .step = (uint32_t)step, .order = start[4] & 255, .turned = start[4] >> 8 & 1,
-        .large = large, .since = mach_absolute_time(), .stride = large ? 0 : (uint32_t)line, .aimed = FOCUS_REST };
+        .large = large, .since = mach_absolute_time(), .stride = large ? 0 : (uint32_t)line, .aimed = focus };
     if (large) r->half = malloc((size_t)picture_half_line(r->width) * (r->height / 2));
     r->calm = large ? calm_new(r->width / 2, r->height / 2) : calm_new(r->width, r->height);
-    IOConnectCallScalarMethod(service.port, AppleCameraExpose, &exposure, 1, NULL, NULL);
     return true;
 }
 static PictureSource running_picture(Running *r, const uint8_t *raw) {
@@ -848,6 +848,7 @@ static void *pump_thread(__unused void *context) {
     static int lost[Cameras];
     static PictureLook looks[Cameras] = { PICTURE_LOOK_FIRST, PICTURE_LOOK_FIRST, PICTURE_LOOK_FIRST, PICTURE_LOOK_FIRST };
     static Focus focus[Cameras] = { [0 ... Cameras - 1] = { .step = FocusWatches, .want = FOCUS_REST } };
+    static int rear = NoCamera;     /* the last one of them */
     uint64_t last = 0, judged = 0;
     __unused uint32_t mean = 0;
     Running run = { .camera = NoCamera };
@@ -879,8 +880,15 @@ static void *pump_thread(__unused void *context) {
             running_end(&run);
             camera_log("camera off: only grey pictures wanted");
         }
-        if (camera != run.camera && camera != NoCamera) focus[camera].step = FocusWatches;
-        if (camera != run.camera && !running_start(&run, camera, looks[camera].exposure)) {
+        if (camera != run.camera && camera != NoCamera) {
+            focus[camera].step = FocusWatches;
+            /* The rear cameras see the same light: the last one's exposure is a better start than this one's own of long ago. */
+            if (camera != Front) {
+                if (rear != NoCamera) looks[camera].exposure = looks[rear].exposure;
+                rear = camera;
+            }
+        }
+        if (camera != run.camera && !running_start(&run, camera, looks[camera].exposure, focus[camera].want)) {
             lost[camera]++;
             continue;
         }

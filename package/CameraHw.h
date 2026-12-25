@@ -2,7 +2,7 @@
 /* The camera hardware of the Phone (3a), step by step: its clocks, the two regulator chips of the camera modules, a module's power and its
  * chip ID over the camera's own I2C, and raw pictures of one of the four cameras through its PHY, the receiver (CSID 0) and the frame writer
  * (TFE 0). Nothing here knows the kernel: the owner (CameraProbe.cpp, or the test on the Mac) gives the access. No interrupts:
- * everything is asked for. Whatever a step switched on is off again when it returns; only camera_open() leaves a camera running, until
+ * everything is asked for. Whatever a step switched on is off again when it returns; only camera_open() leaves cameras on, until
  * camera_close(). */
 #ifndef CAMERA_HW_H
 #define CAMERA_HW_H
@@ -56,6 +56,9 @@ enum camera_setting {SettingWords, SettingBytes, SettingPause /* n: tenths of a 
 #define CAMERA_COLUMNS 40u
 #define CAMERA_ROWS 30u
 
+/* How far a camera is. A ready one has its power and its settings and sends nothing: from there to its first picture it is a tenth of a second
+ * or two, from the start, for the tele camera, more than half a second. */
+enum camera_stage {ModuleOff, ModulePowered, ModuleReleased, ModuleKnown, ModuleReady};
 struct camera_found {uint8_t address; uint16_t id; uint32_t bus;};   /* bus: the last answer of the I2C engine, 0 good */
 struct camera_state {
     int32_t level, step, error;
@@ -75,6 +78,10 @@ struct camera_state {
     uint32_t lines, gain;
     uint32_t lens, lens_error;                        /* where the lens is, LensNone without one; and why there is none */
     uint32_t mean[3];
+    uint8_t stage[Cameras], given_up[Cameras];        /* given up: could not be made ready beside another one */
+    uint32_t from[Cameras], part[Cameras];            /* the place in its settings, and in the list there; of a ready one: what starts it */
+    struct camera_parked {uint32_t which, lens, error; bool up;} parked;     /* the last camera's lens, on its way to its rest */
+    bool warm;                                        /* the camera in use was ready when it was wanted */
     char bars[9];                                     /* what the test picture's eight bars are: WYCGMRBK when all is right */
     bool has_picture, bus_up, module_up, clocks_up, streaming, lens_up;
     uint16_t small[CAMERA_ROWS][CAMERA_COLUMNS][3];
@@ -82,8 +89,13 @@ struct camera_state {
 
 int camera_run(const struct camera_io *io, struct camera_state *s, int level);
 /* A camera, running on: 30 frames a second, one for each camera_ask(). With an error everything is off again. When another one was running,
- * it takes its place; the supplies and clocks they share stay on. */
-int camera_open(const struct camera_io *io, struct camera_state *s, unsigned which);
+ * it takes its place, and the other one stays ready. exposure: as in camera_expose(), for the first picture; 0: a short one. */
+int camera_open(const struct camera_io *io, struct camera_state *s, unsigned which, uint32_t exposure);
+/* For the time between two pictures, at least 20 ms after the last call: a piece of what can wait, 15 ms at most of writing. The last camera's lens
+ * goes to its rest, and beside a rear camera the other rear ones are made ready. False: there was nothing to do. */
+bool camera_idle(const struct camera_io *io, struct camera_state *s);
+/* No more pictures, but what is ready stays ready. */
+void camera_rest(const struct camera_io *io, struct camera_state *s);
 bool camera_shape(unsigned which, struct camera_shape *shape);
 void camera_ask(const struct camera_io *io, struct camera_state *s, unsigned slot);     /* into this one, please */
 int camera_look(const struct camera_io *io, struct camera_state *s);    /* 1: all that was asked for is there; 0: not yet; else an error */
