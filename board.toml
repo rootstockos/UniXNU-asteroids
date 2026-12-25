@@ -487,6 +487,17 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 # - -[SBSwitcherController updateWindowVisibilityForSwitcherContentController:] (0x224b2784c, SpringBoard): the question isWindowVisible gets
 #   the answer 1, so the switcher's window, which carries the open app, is hidden only while the phone is locked and no longer on the home
 #   screen. Showing it again took part of every opening of an app (0-15 ms, 9 on average).
+# Notification Center, pulled down with a finger, switches its status bar once instead of three times, two in dyld_shared_cache_arm64e.36,
+# on SpringBoard's main thread:
+# - -[SBCoverSheetPresentationManager _prepareForPresentationTransitionForUserGesture:] (0x224fd9e94, SpringBoard): it asks for an update of the
+#   sheet's own status bar, and the first step of the movement answers with "on" wherever the sheet is. The second step sees less than 10 % of
+#   the way and switches it off again. Both happen inside the commit that carries the sheet's first movement and held it back by 47-51 ms.
+#   `mov w2, #1` becomes `eor w2, w22, #1` (w22 is forUserGesture): only a finger's pull no longer asks. The "on" at 10 % stays.
+# - -[CSCoverSheetViewController viewDidDisappear:] (0x224768e3c, CoverSheet): "off" also closes a lock (_statusBarInLockdownForTeardown), which
+#   keeps the sheet's colours away from the real status bar. This `strb wzr`, which opened it once the sheet was gone, becomes a NOP. "On" and
+#   viewDidAppear still open it.
+# The two lines belong together: with the first alone the real status bar has the sheet's colours until 10 % of the way. On the phone the status
+# bar looked the same with and without them at ten places where the finger held the sheet.
 # Pictures that Apple ships only for P3 screens, two in CoreUI (dyld_shared_cache_arm64e.15), which every app runs:
 # - -[CUICatalog _private_resolvedRenditionKeyFromThemeRef:...] (0x1bb4c5da0, seven instructions): asked for P3, the lookup tries sRGB when there
 #   is no P3 picture; asked for sRGB, it gives up. The system image of the iPhone17,4 carries 4295 pictures only in P3 (the needle of Maps'
@@ -503,6 +514,8 @@ text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5",
                "dyld_shared_cache_arm64e.17,4b9e194,41000054,43000054",
                "dyld_shared_cache_arm64e.36,47025a8,721cd794,1f2003d5",
                "dyld_shared_cache_arm64e.36,472784c,e1ccd694,20008052",
+               "dyld_shared_cache_arm64e.36,4bd9e94,22008052,c2020052",
+               "dyld_shared_cache_arm64e.36,4368e3c,1f010039,1f2003d5",
                "dyld_shared_cache_arm64e.15,30c5da0,960200b4e00313aafe952e951f0016eb,e00313aaff952e951f0016eb21020054",
                "dyld_shared_cache_arm64e.15,30c5db0,0102005411060094,c20240d2e00313aa"]
 # The line may have 1000 characters. Left out because they change nothing here: gpu-irq=1, offline-hid-home=1, gpu-dcvs-up=85 and
