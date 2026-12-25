@@ -8,7 +8,7 @@ ls ../../.cache/camera-settings/*.plist > /dev/null 2>&1 || { echo "camera plug-
 f="-O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined"
 xcrun clang $f camera_picture.c -o "$out/picture" & one=$!
 UNIXNU_PAGE_SIZE=16384 python3 ../../scripts/build-camera-plugin.py "$out/plug" > /dev/null
-python3 - ../../scripts/build-camera-plugin.py "$out/plug/camera/D48" "$out/names.plist" <<'P'
+PYTHONPATH=../../scripts python3 - ../../scripts/build-camera-plugin.py "$out/plug/camera/D48" "$out/names.plist" <<'P'
 import importlib.util, plistlib, sys
 from pathlib import Path
 spec = importlib.util.spec_from_file_location('b', sys.argv[1]); b = importlib.util.module_from_spec(spec); spec.loader.exec_module(b)
@@ -26,5 +26,6 @@ P
 r="-DIOServiceGetMatchingService=test_get -DIOServiceOpen=test_open -DIOObjectRelease=test_release -DIOServiceClose=test_close -DIOConnectMapMemory64=test_map -DIOConnectCallStructMethod=test_struct -DIOConnectCallScalarMethod=test_scalar"
 xcrun clang $f -fobjc-arc -Wno-unguarded-availability $r -DCAMERA_STREAMS="\"$out/plug/camera/MediaCapture/streams.plist\"" -I../../hal -I.. camera_plugin.m ../../hal/CameraPlugIn.m \
     -framework Foundation -framework CoreMedia -framework CoreVideo -framework IOKit -o "$out/plugin"
-wait $one; "$out/picture"
+wait $one; "$out/picture" & one=$!
 "$out/plugin" "$out/names.plist" x
+wait $one

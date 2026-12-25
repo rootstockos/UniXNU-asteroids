@@ -41,6 +41,9 @@ static inline void IOLockWakeup(IOLock *lock, void *, bool) {if (!lock->held) ab
 int IOLockSleepDeadline(IOLock *lock, void *event, uint64_t deadline, int);
 uint64_t mach_absolute_time();
 static inline void clock_interval_to_deadline(uint32_t n, uint32_t unit, uint64_t *end) {*end = mach_absolute_time() + (uint64_t)n * unit / 1000;}
+#define IOMallocData(size) malloc(size)
+#define IOFreeData(p, size) free(p)
+#define OSSafeReleaseNULL(p) do {if (p) {(p)->release(); (p) = nullptr;}} while (0)
 #define IONewZero(type, count) static_cast<type *>(calloc(count, sizeof(type)))
 
 typedef uint32_t IOOptionBits;
@@ -58,6 +61,7 @@ struct IODeviceMemory {
 struct IOBufferMemoryDescriptor {
     static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *task, IOOptionBits options, size_t size, uint64_t mask);
     IOReturn prepare() {return kIOReturnSuccess;}
+    void release() {}
     void *getBytesNoCopy();
     uint64_t getPhysicalSegment(uint64_t at, IOByteCount *length, IOOptionBits options);
 };

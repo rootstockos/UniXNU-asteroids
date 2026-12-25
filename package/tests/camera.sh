@@ -6,7 +6,7 @@ smmu=${UNIXNU:-../../../UniXNU}/kits/ArmSmmu4K
 [ -f "$smmu/ArmSmmu4K.c" ] || { echo "camera: no $smmu (set UNIXNU)"; exit 1; }
 f="-Wall -Wextra -Werror -fsanitize=undefined,address -g -O2"
 for s in "$smmu/ArmSmmu4K.c" "$smmu/ArmSmmu4KContext.c" "$smmu/ArmSmmu4KProgram.c" ../Sm8550AppsSmmu.c ../CameraHw.c ../QcomCamCci.c; do
-    ${CC:-cc} -std=c11 $f -I.. -c -o "$out/$(basename "$s" .c).o" "$s"
+    ${CC:-cc} -std=c11 $f -include kernel_checks.h -I. -I.. -c -o "$out/$(basename "$s" .c).o" "$s"
 done
 ${CXX:-c++} -std=c++17 $f -I. -I.. -I"$smmu" -o "$out/camera" camera_host.cpp ../CameraProbe.cpp "$out"/*.o
 "$out/camera" "$out/rows"

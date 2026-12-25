@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // asteroids: the cameras' bring-up (camera=N, off by default): the kernel's side of CameraHw.c, which has the steps. 1 looks and changes nothing,
-// 2 wakes the two regulator chips, 3 asks the ultrawide and the tele camera for their IDs, 4 takes the ultrawide camera's test picture, 5 a real one.
+// 2 wakes the two regulator chips, 3 asks the cameras for their IDs, 4 takes the ultrawide camera's test picture, 5 a real one.
 // It runs once, camera-delay=N seconds (60) after the GPU, on a thread of its own, and then everything is off again. A small copy of the last
 // picture goes to the log (scripts/camera-picture.py makes an image of it).
-// 6 is the working mode: nothing runs at the start, and iOS's capture plug-in gets the ultrawide camera's frames through CameraService.cpp.
+// 6 is the working mode: nothing runs at the start, and iOS's capture plug-in gets the frames of the camera it names through
+// CameraService.cpp.
 #ifdef KERNEL
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -36,21 +37,31 @@ extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void asteroids_camera_static_init(void) __asm__("__GLOBAL__sub_I_CameraService.cpp");   // the classes of CameraService.cpp
 #endif
 extern "C" volatile int32_t native_gpu_addon_stage;
+extern "C" int sheng_fw_open(const char *path, void **handle, uint64_t *size);
+extern "C" int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
+extern "C" void sheng_fw_close(void *handle);
 
 namespace {
 constexpr struct {uint64_t base, size;} kWindows[CameraRegions] = {
-    {0x00100000, 0x27000}, {0x0f100000, 0x60000}, {0x0adb0000, 0x40000}, {0x0ac16000, 0x1000}, {0x0acea000, 0x2000}, {0x0ac62000, 0x4000}, {0x0ac19000, 0xb000},
+    {0x00100000, 0x27000}, {0x0f100000, 0x60000}, {0x0adb0000, 0x40000}, {0x0ac15000, 0x1000}, {0x0ac16000, 0x1000}, {0x0ace4000, 0x8000}, {0x0ac62000, 0x4000},
+    {0x0ac19000, 0xb000},
 };
 constexpr uint32_t kLevel = 256;              // of cx and mx: nominal, as the VPU asks for
 constexpr uint16_t kStreams[2] = {0x880, 0x8a0};
-constexpr uint32_t kIova = 0x10000000, kBuffer = (CAMERA_FRAME + 0x3fff) & ~0x3fffu, kAll = kBuffer * CAMERA_SLOTS, kTablePages = 8;
+constexpr uint32_t kIova = 0x10000000, kSmall = (CAMERA_FRAME + 0x3fff) & ~0x3fffu, kTablePages = 28;
 constexpr unsigned kNone = CAMERA_SLOTS, kLines = 192;
+// The other cameras' settings (scripts/camera_sensors.py): 16-bit words, for each sensor its ID, the number of words (low, high) and the words.
+constexpr char kSettings[] = "/private/var/ngpu/firmware/camera/sensors.bin";
+constexpr uint64_t kMostSettings = 256 * 1024;
 
 struct Camera {
     volatile uint8_t *window[CameraRegions], *smmu;
     IOBufferMemoryDescriptor *memory;          // for good: the domain stays, too
     uint8_t *va;
     uint64_t pa;
+    uint32_t buffer, bytes;                    // of a slot; of the frames in it now
+    uint16_t *settings;
+    uint32_t words;
     ArmSmmu4KRange range[CAMERA_SLOTS];
     ArmSmmu4KConfig config;
     ArmSmmu4KResult tables;
@@ -67,6 +78,7 @@ struct Line {uint32_t number; char text[ASTEROIDS_CAMERA_LOG_LINE];};
 struct Service {
     IOLock *lock;
     const void *owner;                          // null: nobody wants pictures
+    unsigned which;                             // the camera they want
     bool open;                                  // the thread's
     unsigned writing, latest, held;             // slots
     unsigned long long number, time, taken;
@@ -147,29 +159,35 @@ const ArmSmmu4KIo kIo = {nullptr, (size_t)SM8550_APPS_SMMU_SIZE,
     [](void *, size_t at, uint32_t value) {barrier(); store32(gCamera->smmu + at, value); barrier(); return 0;},
     [](void *, size_t at, uint64_t value) {barrier(); store64(gCamera->smmu + at, value); barrier(); return 0;},
     [](void *) {barrier(); return 0;}};
-// The buffers. In the working mode they are taken before iOS starts, while there is memory in one piece.
-bool allocate() {
+// The buffers. In the working mode they are taken before iOS starts, while there is memory in one piece; without 45 MB of it there is only the
+// ultrawide camera.
+bool allocate(uint32_t buffer) {
     Camera &c = *gCamera;
     if (c.pa) return true;
-    constexpr size_t bytes = kAll + kTablePages * 4096;
-    if (!c.memory) c.memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+    const size_t bytes = (size_t)buffer * CAMERA_SLOTS + kTablePages * 4096;
+    c.memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
         (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, bytes, 0xffffff000ull);
-    if (!c.memory || c.memory->prepare() != kIOReturnSuccess) return false;
+    if (!c.memory) return false;
+    if (c.memory->prepare() != kIOReturnSuccess) {OSSafeReleaseNULL(c.memory); return false;}
     c.va = static_cast<uint8_t *>(c.memory->getBytesNoCopy());
     bzero(c.va, bytes);
     IOByteCount length = 0;
     const uint64_t pa = c.memory->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
     if (!pa || (pa & 4095) || length < bytes) return false;
     c.pa = pa;
+    c.buffer = buffer;
     return true;
 }
 // A domain in which the writer sees the buffers, with a gap behind each, and nothing else: a write past a frame's end is a fault, not a stray write.
-int memory(void *, uint32_t *iova) {
+int memory(void *, uint32_t bytes, uint32_t *iova) {
     Camera &c = *gCamera;
     static const uint8_t oas[6] = {32, 36, 40, 42, 44, 48};
     *iova = kIova;
+    if (c.buffer && bytes > c.buffer) return -ENOMEM;
+    c.bytes = bytes;
     if (c.routed) return 0;
-    if ((!c.smmu && !(c.smmu = window(SM8550_APPS_SMMU_BASE, SM8550_APPS_SMMU_SIZE))) || !allocate()) return -ENOMEM;
+    if ((!c.smmu && !(c.smmu = window(SM8550_APPS_SMMU_BASE, SM8550_APPS_SMMU_SIZE))) || !allocate(kSmall)) return -ENOMEM;
+    const uint32_t all = c.buffer * CAMERA_SLOTS;
     AppsSmmuLock guard;
     if (!guard.ready()) return -EBUSY;
     const sm8550_apps_smmu_io io = {nullptr, smmuRead, smmuWrite};
@@ -177,10 +195,10 @@ int memory(void *, uint32_t *iova) {
     if (rc) return rc;
     const unsigned code = c.domain.id2 >> 4 & 15;
     if (code > 5) return -ENOTSUP;
-    for (unsigned i = 0; i < CAMERA_SLOTS; ++i) c.range[i] = {kIova + i * CAMERA_STEP, c.pa + i * kBuffer, kBuffer, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2};
-    c.config = {32, oas[code], c.pa + kAll, kAll / 4096};
-    if ((rc = ArmSmmu4KBuild(&c.config, c.range, CAMERA_SLOTS, reinterpret_cast<uint64_t *>(c.va + kAll), kTablePages, &c.tables))) return -1000 - rc;
-    clean(c.va, kAll + kTablePages * 4096);
+    for (unsigned i = 0; i < CAMERA_SLOTS; ++i) c.range[i] = {kIova + i * CAMERA_STEP, c.pa + i * c.buffer, c.buffer, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2};
+    c.config = {32, oas[code], c.pa + all, all / 4096};
+    if ((rc = ArmSmmu4KBuild(&c.config, c.range, CAMERA_SLOTS, reinterpret_cast<uint64_t *>(c.va + all), kTablePages, &c.tables))) return -1000 - rc;
+    clean(c.va, all + kTablePages * 4096);
     c.context.lower = &c.config;
     c.context.lower_tables = &c.tables;
     c.context.id0 = c.domain.id0;
@@ -193,15 +211,39 @@ int memory(void *, uint32_t *iova) {
     return 0;
 }
 const uint8_t *picture(void *, unsigned slot) {
-    uint8_t *at = gCamera->va + slot * kBuffer;
-    clean(at, CAMERA_FRAME);
+    uint8_t *at = gCamera->va + slot * gCamera->buffer;
+    clean(at, gCamera->bytes);
     return at;
+}
+const uint16_t *settings(void *, uint16_t id, uint32_t *count) {
+    Camera &c = *gCamera;
+    if (!c.settings) {
+        void *file = nullptr;
+        uint64_t size = 0;
+        if (sheng_fw_open(kSettings, &file, &size)) return nullptr;
+        uint16_t *words = size && size <= kMostSettings ? static_cast<uint16_t *>(IOMallocData(size)) : nullptr;
+        const bool ok = words && !sheng_fw_read(file, 0, words, size);
+        sheng_fw_close(file);
+        if (!ok) {
+            if (words) IOFreeData(words, size);
+            return nullptr;
+        }
+        c.settings = words;
+        c.words = (uint32_t)(size / 2);
+    }
+    for (uint32_t at = 0; c.words - at > 3;) {
+        const uint32_t n = c.settings[at + 1] | (uint32_t)c.settings[at + 2] << 16;
+        if (n > c.words - at - 3) break;
+        if (c.settings[at] == id) {*count = n; return c.settings + at + 3;}
+        at += 3 + n;
+    }
+    return nullptr;
 }
 uint32_t fault(void *) {
     const Camera &c = *gCamera;
     return c.routed ? load32(c.smmu + (c.domain.pages + c.domain.bank) * 4096 + 0x58) & 0xc00001fe : 0;   // the others tell the tables' format
 }
-const camera_io kCamera = {{nullptr, read, write, delay}, nullptr, sleep, rails, reset, memory, picture, fault, say};
+const camera_io kCamera = {{nullptr, read, write, delay}, nullptr, sleep, rails, reset, memory, picture, settings, fault, say};
 
 bool windows() {
     Camera &c = *gCamera;
@@ -209,14 +251,15 @@ bool windows() {
     return true;
 }
 
-// One round of the working mode's thread; the milliseconds until the next, 0: when somebody asks. The frame before it is long done when a
-// new one is asked for: 1200 of a frame's 5224 lines carry a picture.
+// One round of the working mode's thread; the milliseconds until the next, 0: when somebody asks. A new frame is asked for before the last one
+// is looked at: the tele camera leaves 12 ms between two pictures.
 unsigned turn() {
     Camera &c = *gCamera;
     Service &s = *gService;
     IOLockLock(s.lock);
     const bool wanted = s.owner;
     const uint32_t exposure = s.exposure;
+    const unsigned which = s.which;
     IOLockUnlock(s.lock);
     if (!wanted) {
         if (s.open) camera_close(&kCamera, &c.state);
@@ -224,24 +267,31 @@ unsigned turn() {
         return 0;
     }
     int rc;
-    if (!s.open) {
+    if (!s.open || c.state.which != which) {
         ++s.starts;
-        rc = windows() ? camera_open(&kCamera, &c.state) : -ENOMEM;
+        rc = windows() ? camera_open(&kCamera, &c.state, which) : -ENOMEM;
         s.open = !rc;
         s.writing = 0;
         if (!rc) return 1;
     } else if (!(rc = camera_look(&kCamera, &c.state))) return 1;
     else if (rc > 0) {
-        picture(nullptr, s.writing);
+        const unsigned done = s.writing;
+        const uint64_t time = mach_absolute_time();
         IOLockLock(s.lock);
-        s.latest = s.writing;
-        s.time = mach_absolute_time();
-        ++s.number;
-        s.failures = 0;
-        for (s.writing = 0; s.writing == s.latest || s.writing == s.held;) ++s.writing;
-        IOLockWakeup(s.lock, &s.number, false);
+        s.latest = kNone;                       // its slot may be the only free one
+        for (s.writing = 0; s.writing == done || s.writing == s.held;) ++s.writing;
         IOLockUnlock(s.lock);
         camera_ask(&kCamera, &c.state, s.writing);
+        picture(nullptr, done);
+        IOLockLock(s.lock);
+        if (s.which == which) {                 // else it is of a camera nobody wants any more
+            s.latest = done;
+            s.time = time;
+            ++s.number;
+            s.failures = 0;
+            IOLockWakeup(s.lock, &s.number, false);
+        }
+        IOLockUnlock(s.lock);
         if (exposure && exposure != c.state.exposure) camera_expose(&kCamera, &c.state, exposure);
         return 26;
     } else {
@@ -255,7 +305,7 @@ unsigned turn() {
     if (++s.failures >= 3) {s.owner = nullptr; s.failures = 0;}
     IOLockWakeup(s.lock, &s.number, false);
     IOLockUnlock(s.lock);
-    return 500;
+    return 200;
 }
 #ifdef KERNEL
 void serve(void *, wait_result_t) {
@@ -308,13 +358,22 @@ void describe() {
 }  // namespace
 
 // ---- the callers of the working mode ----
-int asteroids_camera_start(const void *owner) {
+int asteroids_camera_start(const void *owner, uint64_t which, uint64_t out[5]) {
     Service *s = gService;
+    struct camera_shape shape;
     if (!s) return -ENXIO;
+    if (which >= Cameras || !camera_shape((unsigned)which, &shape)) return -EINVAL;
+    out[0] = shape.width;
+    out[1] = shape.height;
+    out[2] = shape.line;
+    out[3] = gCamera->buffer;
+    out[4] = shape.order | (shape.turned ? 256u : 0);
     IOLockLock(s->lock);
-    if (s->owner != owner) {
+    if (s->owner != owner || s->which != which) {
         s->owner = owner;
         s->latest = s->held = kNone;
+        s->which = (unsigned)which;
+        s->exposure = 0;
         s->error = 0;
         s->failures = 0;
         IOLockWakeup(s->lock, &s->owner, false);
@@ -391,7 +450,7 @@ int asteroids_camera_line(char *out, size_t cap) {
 
 static bool beginService() {
     Service *s = IOMallocType(Service);
-    if (!s || !(s->line = IONewZero(Line, kLines)) || !(s->lock = IOLockAlloc()) || !allocate()) return false;
+    if (!s || !(s->line = IONewZero(Line, kLines)) || !(s->lock = IOLockAlloc()) || !(allocate(CAMERA_MOST) || allocate(kSmall))) return false;
     s->latest = s->held = kNone;
     __atomic_store_n(&gService, s, __ATOMIC_RELEASE);
 #ifdef KERNEL
@@ -415,7 +474,7 @@ void asteroids_camera_probe(void) {
     __atomic_store_n(&gCamera, c, __ATOMIC_RELEASE);
     if (level == CameraService) {
         const bool ok = beginService();
-        IOLog("[camera] service for iOS: %d\n", ok);
+        IOLog("[camera] service for iOS: %d, %u bytes a picture\n", ok, c->buffer);
         return;
     }
     thread_t thread = nullptr;
@@ -425,7 +484,7 @@ int asteroids_camera_row(unsigned index, char *out, size_t cap) {
     const Camera *c = __atomic_load_n(&gCamera, __ATOMIC_ACQUIRE);
     const Service *s = __atomic_load_n(&gService, __ATOMIC_ACQUIRE);
     if (!c || !s) return c ? camera_row(&c->state, index, out, cap) : 0;
-    if (!index) return snprintf(out, cap, "[camera] service: wanted %d open %d starts %u err %d | frames %llu taken %llu slots %u %u %u exposure %u of %u | log %u", s->owner != nullptr, s->open,
+    if (!index) return snprintf(out, cap, "[camera] service: wanted %d camera %u open %d starts %u err %d | frames %llu taken %llu slots %u %u %u exposure %u of %u | log %u", s->owner != nullptr, s->which, s->open,
                                 s->starts, s->error, s->number, s->taken, s->writing, s->latest, s->held, c->state.exposure, s->exposure, s->lines);
     return index < 4 ? camera_row(&c->state, index - 1, out, cap) : index < 7 && s->last.error ? camera_row(&s->last, index - 4, out, cap) : 0;
 }

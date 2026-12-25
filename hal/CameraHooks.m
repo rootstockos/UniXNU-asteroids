@@ -111,6 +111,29 @@ static void follow_errors(void) {
     camera_log("own log: %s", set && message_text ? "followed" : "not available");
     if (set && message_text) listener_before = set(OS_LOG_TYPE_ERROR, ^(os_log_type_t type, void *message) { heard(type, message); });
 }
+static id member(id object, const char *name) {
+    Ivar v = object ? class_getInstanceVariable(object_getClass(object), name) : NULL;
+    return v ? object_getIvar(object, v) : nil;
+}
+static void waits(id graph, unsigned n, int64_t after) {
+    static const char *const groups[] = { "_startGroup", "_sourceNodesStartGroup", "_nonDeferredSourceNodesStartGroup" };
+    bool waiting = false;
+    for (unsigned i = 0; i < 3; i++) {
+        dispatch_group_t group = member(graph, groups[i]);
+        if (!group || !dispatch_group_wait(group, DISPATCH_TIME_NOW)) continue;
+        waiting = true;
+        camera_log("start %u: after %lld s %s is not done", n, after, groups[i]);
+    }
+    if (!waiting) return;
+    int64_t (*number)(id, SEL) = (int64_t (*)(id, SEL))objc_msgSend;
+    for (id sink in [member(graph, "_sinkNodes") copy]) if (!((BOOL (*)(id, SEL))objc_msgSend)(sink, sel_registerName("isActive")))
+        camera_log("start %u: receiver %s %s is %s", n, object_getClassName(sink), [ask(sink, "sinkID") description].UTF8String ?: "-", [ask(sink, "currentStateDebugString") description].UTF8String ?: "-");
+    int64_t most = 0;
+    NSArray *nodes = [member(graph, "_nodes") copy];
+    for (id node in nodes) most = MAX(most, number(node, sel_registerName("preparedConfigurationID")));
+    for (id node in nodes) if (number(node, sel_registerName("preparedConfigurationID")) < most)
+        camera_log("start %u: %s %s is not prepared", n, object_getClassName(node), [ask(node, "name") description].UTF8String ?: "-");
+}
 static void diagnose(void) {
     SEL resolve = sel_registerName("resolveCommonBufferFormat");
     __block IMP resolved = NULL;
@@ -136,6 +159,20 @@ static void diagnose(void) {
             camera_log("graph %lld: %s: %s", number, e.name.UTF8String, e.reason.UTF8String);
             @throw;
         }
+    });
+    /* A start that takes long: who is not ready? After ten seconds iOS gives up without a name, and ends the process. */
+    SEL begin = sel_registerName("start:");
+    __block IMP begun = NULL;
+    begun = replace("BWGraph", false, "start:", ^BOOL(id me, NSError *__autoreleasing *error) {
+        static _Atomic unsigned starts;
+        unsigned n = ++starts;
+        __weak id graph = me;
+        for (int64_t after = 4; after <= 8; after += 4) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, after * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @try { waits(graph, n, after); } @catch (NSException *e) { camera_log("start %u: %s", n, e.reason.UTF8String); }
+        });
+        BOOL ok = ((BOOL (*)(id, SEL, NSError *__autoreleasing *))begun)(me, begin, error);
+        if (!ok) camera_log("start %u: %s", n, error && *error ? (*error).description.UTF8String : "failed");
+        return ok;
     });
     SEL make = sel_registerName("newPixelBuffer");
     __block IMP made = NULL;
@@ -191,6 +228,22 @@ void camera_install_hooks(void) {
         chosen = replace("FigCaptureSourceAttributes", false, sel_getName(scheme), ^int(id me) { return MIN(((int (*)(id, SEL))chosen)(me, scheme), 1); });
         limit("FigCaptureStillImageSettings", "qualityPrioritization", "setQualityPrioritization:", 1);
         limit("FigAudioCaptureConnectionConfiguration", "audioCaptureMode", "setAudioCaptureMode:", 1);
+        /* This phone has no driver for its microphones. iOS starts one for every video, and when that fails it stops the camera too: the
+         * session comes without its sound, like that of an app that records none. The movie is silent. */
+        SEL decode = sel_registerName("initWithXPCEncoding:");
+        __block IMP decoded = NULL;
+        decoded = replace("FigCaptureSessionConfiguration", false, sel_getName(decode), ^void *(void *me, void *message) {
+            void *session = ((void *(*)(void *, SEL, void *))decoded)(me, decode, message);
+            id configuration = (__bridge id)session;
+            NSArray *all = [ask(configuration, "connectionConfigurations") copy];
+            Class sound = objc_getClass("FigAudioCaptureConnectionConfiguration");
+            for (id one in all) if (sound && [one isKindOfClass:sound]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(configuration, sel_registerName("removeConnectionConfiguration:"), one);
+                static dispatch_once_t said;
+                dispatch_once(&said, ^{ camera_log("a session without its sound: no microphone"); });
+            }
+            return session;
+        });
         software_encoder();
 #ifdef CAMERA_DEBUG
         diagnose();

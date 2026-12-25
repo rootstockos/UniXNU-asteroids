@@ -39,16 +39,12 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) override {
-        static const struct {uint8_t in, out;} shape[] = {{0, 4}, {0, 0}, {2, 4}, {1, 0}, {0, 0}};
+        static const struct {uint8_t in, out;} shape[] = {{1, 5}, {0, 0}, {2, 4}, {1, 0}, {0, 0}};
         if (selector > AppleCameraLog || args->scalarInputCount != shape[selector].in || args->scalarOutputCount < shape[selector].out) return kIOReturnBadArgument;
         int rc = 0;
         switch (selector) {
         case AppleCameraStart:
-            args->scalarOutput[0] = CAMERA_WIDTH;
-            args->scalarOutput[1] = CAMERA_HEIGHT;
-            args->scalarOutput[2] = CAMERA_LINE;
-            args->scalarOutput[3] = (CAMERA_FRAME + 0x3fff) & ~0x3fffu;
-            rc = asteroids_camera_start(this);
+            rc = asteroids_camera_start(this, args->scalarInput[0], args->scalarOutput);
             break;
         case AppleCameraStop: asteroids_camera_stop(this); break;
         case AppleCameraNext: rc = asteroids_camera_next(this, args->scalarInput[0], (unsigned)(args->scalarInput[1] & 0xffff), args->scalarOutput); break;

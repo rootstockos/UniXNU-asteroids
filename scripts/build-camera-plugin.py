@@ -7,6 +7,7 @@
 
   MediaCapture/ISP.mediacapture   the plug-in, signed ad hoc
   MediaCapture/streams.plist      the cameras it offers, with the stream formats of the iPhone's own list
+  sensors.bin                     the settings of the main, the tele and the front camera's sensors for the kernel (camera_sensors.py)
   D48/*.plist                     CMCapture's settings for this iPhone without what needs Apple's image processor or neural engine; the
                                   app and cameracaptured both read them and have to agree
 
@@ -21,6 +22,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import camera_sensors
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / '.cache/camera-settings'
@@ -52,14 +55,15 @@ SupportedSemanticSegmentationMatteURNs FastSwitchingMainCaptureStreamFormat'''.s
 # Numbers with a limit.
 AT_MOST = {'stillImageNoiseReductionAndFusionScheme': 1, 'CameraSensorOrientationCompensation': 0, 'MaxContinuousZoomFactorForDepthDataDelivery': 1.0}
 
-# The cameras of the iPhone, all shown by the ultrawide one (Picture) but the front one, which has no driver and stays grey.
-# Zoom: the part of the picture to show, 1.0 all of it. Channel: CameraChannelIndex.
+# The cameras of the iPhone, and which of the phone's show them: the first of Cameras that works (package/CameraHw.h: 0 ultrawide, 1 tele, 2 main, 3 front),
+# from a zoom of 2 on the tele camera. Zoom: what is taken of the ultrawide camera's picture when it shows this one, 2.0 is the middle half of its width: iOS
+# puts it at 0.5x and the main one at 1x. Channel: CameraChannelIndex.
 CAMERAS = [
-    dict(Name='Back', PortType='PortTypeBack', Device='Back Camera', Picture=True, Zoom=1.0, FieldOfView=73.8, FocalLength=5.96, FNumber=1.6, PixelSize=1.0,
+    dict(Name='Back', PortType='PortTypeBack', Device='Back Camera', Cameras=[2, 0], Tele=True, Zoom=2.0, FieldOfView=73.8, FocalLength=5.96, FNumber=1.6, PixelSize=1.0,
          Focal35=26, Channel=0),
-    dict(Name='Back Ultra Wide', PortType='PortTypeBackSuperWide', Device='Back Ultra Wide Camera', Picture=True, Zoom=1.0, FieldOfView=108.3, FocalLength=2.22,
+    dict(Name='Back Ultra Wide', PortType='PortTypeBackSuperWide', Device='Back Ultra Wide Camera', Cameras=[0], Zoom=1.0, FieldOfView=108.3, FocalLength=2.22,
          FNumber=2.2, PixelSize=0.7, Focal35=13, Channel=1),
-    dict(Name='Front', PortType='PortTypeFront', Device='Front Camera', Picture=False, Zoom=1.0, FieldOfView=73.3, FocalLength=2.69, FNumber=1.9, PixelSize=1.0,
+    dict(Name='Front', PortType='PortTypeFront', Device='Front Camera', Cameras=[3], Zoom=1.0, FieldOfView=73.3, FocalLength=2.69, FNumber=1.9, PixelSize=1.0,
          Focal35=23, Channel=2),
 ]
 
@@ -214,8 +218,13 @@ def main():
         return
     streams = settings_to(out / 'camera' / MODEL)
     (media / 'streams.plist').write_bytes(plistlib.dumps({'Streams': streams}))
+    sensors = camera_sensors.build()
+    if sensors:
+        (out / 'camera/sensors.bin').write_bytes(sensors)
+    else:
+        print(f'Only the ultrawide camera will work: {camera_sensors.CACHE} is empty (docs/camera.md, camera_sensors.py --take)')
     cdhash = plug_in(media)
-    (out / 'report.json').write_text(json.dumps({'firmware_prefix': 'firmware/camera', 'directory': 'camera', 'cdhash': cdhash,
+    (out / 'report.json').write_text(json.dumps({'firmware_prefix': 'firmware/camera', 'directory': 'camera', 'cdhash': cdhash, 'sensors': len(sensors or b''),
                                                  'formats': {s['PortType']: len(s['Formats']) for s in streams}}, indent=2) + '\n')
     print(f'camera plug-in: CDHash {cdhash}, ' + ', '.join(f"{s['Name']} {len(s['Formats'])} formats" for s in streams))
 

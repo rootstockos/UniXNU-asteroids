@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* See CameraHw.h. The numbers: Linux's camcc-milos.c and gcc-milos.c (clocks), csid-340.c and vfe-340.c (receiver and writer, whose layout this
- * chip's "665" shares at other offsets), imx355.c (the sensor's settings); Nothing's kernel sources for this phone: the 665's offsets, the PHY's
+ * chip's "665" shares at other offsets), imx355.c and s5kjn5.c (the sensors'); Nothing's kernel sources for this phone: the 665's offsets, the PHY's
  * values (version 2.2.1) and the regulator chip WL28681; the stock devicetree: wiring and voltages. */
 #include "CameraHw.h"
 #ifdef KERNEL
@@ -59,7 +59,7 @@ static uint8_t chip_address(unsigned chip) {return chip ? CHIP_SECOND : CHIP_FIR
 int camera_rail_code(unsigned output, unsigned millivolts)
 {
     const unsigned base = output <= 2 ? 496 : 1372, first = output <= 2 ? 61 : 1;
-    if (output < 1 || output > 7 || millivolts < base || millivolts > (output <= 2 ? 1300u : 2900u) || (millivolts - base) % 8) return -1;
+    if (output < 1 || output > 7 || millivolts < base || millivolts > (output <= 2 ? 1300u : 3010u) || (millivolts - base) % 8) return -1;
     return (int)((millivolts - base) / 8 + first);
 }
 /* Their I2C by hand, about 40 kHz: gpio 32 data, 33 clock, low or left to the pull-up. The engine these pins belong to is shared with other
@@ -199,6 +199,8 @@ static const struct value pll0[] = {{0x10, 0x4444003e}, {0x14, 0x8000}, {0x20, 0
 static const struct value pll4[] = {{0x10, 0x44440024}, {0x14, 0x7555}, {0x20, 0x20485699}, {0x24, 0x00182261}, {0x28, 0x82aa299c}, {0x18, 0x400},
                                     {0x1c, 5}, {0x30, 3}, {0x34, 0x9000}, {0x38, 0x34}};      /* 700 MHz; 350 (even) */
 static const struct value pll2[] = {{0x1c, 0x10000030}, {0x20, 0x80890263}, {0x24, 0x217}, {0x10, 0x32}, {0x14, 1}, {0x18, 0x00100000}};   /* 960 MHz */
+static const struct value pll4_fast[] = {{0x10, 0x4444003b}, {0x14, 0x6000}, {0x20, 0x20485699}, {0x24, 0x00182261}, {0x28, 0x82aa299c}, {0x18, 0x400},
+                                    {0x1c, 5}, {0x30, 3}, {0x34, 0x9000}, {0x38, 0x34}};      /* 1140 MHz; 570 (even) */
 /* Source, 2 * divider - 1. */
 struct root {uint32_t at; uint8_t source, divider;};
 static const struct root roots[] = {
@@ -208,7 +210,7 @@ static const struct root roots[] = {
     {0x2401c, 6, 3},      /* the camera's network: 300 */
     {0x21004, 6, 31}, {0x22004, 6, 31},   /* I2C: 37.5 */
     {0x1c05c, 6, 3},      /* PHY to receiver: 300 */
-    {0x19070, 6, 3},      /* PHY 3's timer: 300 */
+    {0x19004, 6, 3}, {0x19028, 6, 3}, {0x1904c, 6, 3}, {0x19070, 6, 3},   /* the PHYs' timers: 300 */
     {0x1c030, 6, 3},      /* CSID 0: 300 */
     {0x1c004, 2, 1},      /* TFE 0: 350 */
 };
@@ -219,7 +221,7 @@ static const struct branch branches[] = {
     {0x24034, false}, {0x24010, false}, {0x24004, false}, {0x2404c, false},
 };
 static const struct branch stream_branches[] = {
-    {0x1c078, true}, {0x1c01c, true}, {0x1c048, true}, {0x1c074, true}, {0x19088, true}, {0x1908c, true},
+    {0x1c078, true}, {0x1c01c, true}, {0x1c048, true}, {0x1c074, true},     /* then each PHY's two: phy_branch() */
 };
 #define COUNT(a) (sizeof (a) / sizeof *(a))
 
@@ -312,15 +314,38 @@ static void clocks_off(const struct camera_io *io, const struct camera_state *s)
 /* ---- the camera modules ---- */
 struct module {
     const char *name;
-    uint8_t master, clock, clock_pin, reset_pin;      /* all on CCI 1 */
+    uint32_t cci;                                     /* the I2C engine, and which of its two buses */
+    uint8_t master, clock, clock_pin, reset_pin, phy;
+    bool trios;                                       /* a link of three wires a lane (C-PHY), three lanes; else four pairs (D-PHY) */
+    uint8_t settle;                                   /* of a lane, in the timer's periods */
+    uint8_t address;
     uint16_t id_register, id;
     uint8_t rails;
-    struct rail rail[3];                              /* in the order of the stock devicetree */
+    struct rail rail[4];                              /* in the order they are switched on */
+    bool built_in;                                    /* the settings are here, and the gain is Sony's */
+    uint16_t lines;                                   /* the longest exposure */
+    uint32_t line_ns;
+    struct camera_shape shape;
 };
-static const struct module modules[2] = {
-    {"ultrawide", 1, 3, 86, 43, 0x0016, 0x0355, 3, {{1, 4, 2700}, {0, 4, 1804}, {1, 2, 1200}}},
-    {"tele", 0, 2, 85, 42, 0x0000, 0x38e5, 3, {{0, 4, 1804}, {1, 1, 1000}, {1, 3, 2204}}},
+static const struct module modules[Cameras] = {
+    {"ultrawide", CameraCci1, 1, 3, 86, 43, 3, false, 22, 0x1a, 0x0016, 0x0355, 3, {{1, 4, 2700}, {0, 4, 1804}, {1, 2, 1200}}, true, 5214, 6400,
+        {CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_LINE, CameraRedFirst, false}},
+    {"tele", CameraCci1, 0, 2, 85, 42, 2, true, 23, 0x2d, 0x0000, 0x38e5, 3, {{0, 4, 1804}, {1, 1, 1000}, {1, 3, 2204}}, false, 4844 - 16, 6872,
+        {4096, 3072, 5120, CameraGreenBlue, false}},
+    {"main", CameraCci0, 0, 0, 83, 40, 0, true, 26, 0x10, 0x0000, 0x08e9, 4, {{0, 4, 1804}, {0, 1, 1048}, {0, 3, 2804}, {0, 6, 3004}}, false, 6528 - 16, 5093,
+        {4080, 3072, 5100, CameraGreenRed, false}},
+    {"front", CameraCci0, 1, 1, 84, 41, 1, false, 20, 0x3d, 0x0000, 0x4841, 3, {{0, 4, 1804}, {0, 2, 1056}, {0, 7, 2804}}, false, 5142 - 16, 6478,
+        {3280, 2464, 4100, CameraGreenBlue, true}},      /* iOS expects its top where the rear cameras have theirs */
 };
+bool camera_shape(unsigned which, struct camera_shape *shape)
+{
+    if (which >= Cameras) return false;
+    *shape = modules[which].shape;
+    return true;
+}
+/* The writer counts in 16 bytes; at most every line of a frame is filled up to that. */
+static uint32_t frame_bytes(const struct module *m) {return ((m->shape.line + 15u) & ~15u) * m->shape.height;}
+static uint32_t phy_branch(const struct module *m, unsigned i) {return 0x1901c + m->phy * 0x24u + i * 4;}   /* the timer's, its own */
 static uint32_t module_root(const struct module *m) {return 0x18004 + m->clock * 0x20u;}
 static uint32_t module_branch(const struct module *m) {return 0x1801c + m->clock * 0x20u;}
 static void module_off(const struct camera_io *io, const struct module *m)
@@ -334,7 +359,8 @@ static void module_off(const struct camera_io *io, const struct module *m)
 }
 static int module_on(const struct camera_io *io, struct camera_state *s, const struct module *m)
 {
-    step(io, s, CameraStepPower, m == modules ? "power for the ultrawide camera" : "power for the tele camera");
+    step(io, s, CameraStepPower, "power for a camera:");
+    step(io, s, CameraStepPower, m->name);
     pin(io, m->reset_pin, 0, PullNone, 0);
     int rc = 0;
     for (unsigned i = 0; i < m->rails; ++i)
@@ -345,43 +371,52 @@ static int module_on(const struct camera_io *io, struct camera_state *s, const s
     io->sleep(io->context, 5);
     pin(io, m->reset_pin, 0, PullNone, 1);
     io->sleep(io->context, 20);
+    /* 400 kHz; the maker's software talks to the large ones at 1 MHz, which would save the tele camera 0.2 s. */
+    if (!qcom_cam_cci_reset_init(IO, m->cci, 1, QCOM_CAM_CCI_FAST))
+        return fail(s, CameraStepBus, -60, CCI2_IRQ_STATUS_0, rd(io, m->cci, CCI2_IRQ_STATUS_0));
     return 0;
 }
+/* The buses' lines, with the pins' strong pull-up (2.2 kOhm). */
+#define STRONG (1u << 13)
 static int bus_on(const struct camera_io *io, struct camera_state *s)
 {
     step(io, s, CameraStepBus, "the camera's I2C");
-    for (unsigned gpio = 92; gpio <= 95; ++gpio) pin(io, gpio, 1, PullUp, -1);
+    for (unsigned gpio = 88; gpio <= 95; ++gpio) {pin(io, gpio, 1, PullUp, -1); update(io, CameraTlmm, gpio * 0x1000u, STRONG, STRONG);}
     s->cci = rd(io, CameraCci1, 0);
-    if (!qcom_cam_cci_reset_init(IO, CameraCci1, 1, QCOM_CAM_CCI_FAST)) return fail(s, CameraStepBus, -60, CCI2_IRQ_STATUS_0, rd(io, CameraCci1, CCI2_IRQ_STATUS_0));
     return 0;
 }
 static void bus_off(const struct camera_io *io)
 {
-    for (unsigned gpio = 92; gpio <= 95; ++gpio) pin(io, gpio, 0, PullDown, -1);
+    for (unsigned gpio = 88; gpio <= 95; ++gpio) {update(io, CameraTlmm, gpio * 0x1000u, STRONG, 0); pin(io, gpio, 0, PullDown, -1);}
 }
-/* Where sensors of these families live. Only the ID is read; the lens (0x0c, 0x72), the stabiliser and the EEPROM (0x50 to 0x57) are left alone. */
-static const uint8_t addresses[] = {0x1a, 0x10, 0x20, 0x21, 0x2d, 0x36, 0x3d};
+/* Which of the buses' lines are high: data and clock of CCI 0's two, then of CCI 1's. All, as long as nobody talks. */
+static uint32_t bus_lines(const struct camera_io *io)
+{
+    uint32_t high = 0;
+    for (unsigned i = 0; i < 8; ++i) high |= (rd(io, CameraTlmm, (88 + i) * 0x1000u + 4) & 1) << i;
+    return high;
+}
+/* Only the ID is read; the lens (0x0c, 0x72), the stabiliser and the EEPROM (0x50 to 0x57) are left alone. */
 static int identify(const struct camera_io *io, struct camera_state *s, unsigned which)
 {
     const struct module *m = &modules[which];
     struct camera_found *f = &s->found[which];
-    step(io, s, CameraStepSensor, which ? "the tele camera's ID" : "the ultrawide camera's ID");
-    for (size_t i = 0; i < COUNT(addresses); ++i) {
-        uint8_t b[2] = {0, 0};
-        const uint32_t rc = qcom_cam_cci_read_reg(IO, CameraCci1, m->master, addresses[i], m->id_register, 2, b, 2);
-        if (rc) {if (!f->address) f->bus = rc; continue;}
-        if (f->address && (b[0] << 8 | b[1]) != m->id) continue;
-        f->address = addresses[i];
-        f->id = (uint16_t)(b[0] << 8 | b[1]);
-        f->bus = 0;
-        if (f->id == m->id) return 0;
+    uint8_t b[2] = {0, 0};
+    step(io, s, CameraStepSensor, "its ID");
+    s->idle = bus_lines(io);
+    f->bus = qcom_cam_cci_read_reg(IO, m->cci, m->master, m->address, m->id_register, 2, b, 2);
+    if (f->bus) {
+        s->stuck[0] = bus_lines(io);
+        s->stuck[1] = rd(io, m->cci, CCI2_IRQ_STATUS_0);
+        s->stuck[2] = rd(io, m->cci, CCI2_Q_CUR_WORD_CNT(m->master, 0));
+        return -6;
     }
-    return -6;
+    f->address = m->address;
+    f->id = (uint16_t)(b[0] << 8 | b[1]);
+    return f->id == m->id ? 0 : -6;
 }
 
 /* ---- the ultrawide camera: four lanes of 720 Mbit/s from 19.2 MHz ---- */
-#define LINK_HZ 360000000u
-#define TIMER_HZ 300000000u
 #define FRAME_LINES 5224u    /* 30 pictures a second: 288 MHz / 1836 / 5224 */
 static const uint32_t sensor_setup[] = {   /* register << 8 | value */
     0x304e03, 0x434816, 0x435019, 0x44080a, 0x440c0b, 0x44115f, 0x44122c, 0x462300, 0x462c0f, 0x462d00, 0x462e00, 0x468454, 0x480a07, 0x490807,
@@ -396,30 +431,70 @@ static const struct {uint16_t at, value;} sensor_words[] = {
     {0x0344, 40}, {0x0346, 32}, {0x0348, 40 + 2 * CAMERA_WIDTH - 1}, {0x034a, 32 + 2 * CAMERA_HEIGHT - 1}, {0x034c, CAMERA_WIDTH}, {0x034e, CAMERA_HEIGHT},
     {0x0136, 0x1333}, {0x030e, 75}, {0x0820, 2880}, {0x0342, 1836}, {0x0340, FRAME_LINES}, {0x020e, 0x0100},
 };
-static uint32_t sensor_write(const struct camera_io *io, const struct camera_state *s, uint16_t at, uint16_t value, unsigned bytes)
+static uint32_t sensor_send(const struct camera_io *io, const struct module *m, const uint8_t *b, unsigned n)
 {
     uint32_t rc = 0;
-    for (unsigned again = 0; again < 3; ++again)
-        if (!(rc = qcom_cam_cci_write_reg(IO, CameraCci1, modules[0].master, s->found[0].address, at, value, (uint8_t)bytes))) return 0;
+    for (unsigned again = 0; again < 3; ++again) if (!(rc = qcom_cam_cci_write(IO, m->cci, m->master, m->address, b, n))) return 0;
     return rc;
 }
-static int sensor_set(const struct camera_io *io, struct camera_state *s)
+static uint32_t sensor_write(const struct camera_io *io, const struct camera_state *s, uint16_t at, uint16_t value, unsigned bytes)
+{
+    const uint8_t b[4] = {(uint8_t)(at >> 8), (uint8_t)at, (uint8_t)(bytes == 2 ? value >> 8 : value), (uint8_t)value};
+    return sensor_send(io, &modules[s->which], b, 2 + bytes);
+}
+/* The settings that came with the phone, from one place to SettingStart or the end; `from` is where to go on. */
+static int sensor_list(const struct camera_io *io, struct camera_state *s, uint32_t *from)
+{
+    const struct module *m = &modules[s->which];
+    uint32_t count = 0, at = *from;
+    const uint16_t *list = io->settings(io->context, m->id, &count);
+    if (!list) return fail(s, CameraStepSensor, -2, m->id, 0);
+    while (at < count) {
+        const unsigned kind = list[at] >> 12, n = list[at] & 0xfff;
+        ++at;
+        if (kind == SettingStart) break;
+        if (kind == SettingPause) {io->sleep(io->context, (n + 9) / 10); continue;}
+        if (kind > SettingBytes || !n || n >= count - at) return fail(s, CameraStepSensor, -22, m->id, at);
+        const uint16_t reg = list[at++];
+        const unsigned size = kind == SettingBytes ? 1 : 2, most = 8 / size;       /* the sensor counts on by itself */
+        for (unsigned i = 0; i < n; i += most) {
+            const unsigned part = n - i < most ? n - i : most, to = reg + i * size;
+            uint8_t b[10] = {(uint8_t)(to >> 8), (uint8_t)to};
+            for (unsigned k = 0; k < part; ++k) {
+                const uint16_t v = list[at + i + k];
+                if (size == 2) b[2 + 2 * k] = (uint8_t)(v >> 8);
+                b[2 + size * k + size - 1] = (uint8_t)v;
+            }
+            const uint32_t rc = sensor_send(io, m, b, 2 + part * size);
+            if (rc) return fail(s, CameraStepSensor, -5, to, rc);
+        }
+        at += n;
+    }
+    *from = at;
+    return 0;
+}
+static int sensor_set(const struct camera_io *io, struct camera_state *s, uint32_t *from)
 {
     uint32_t rc;
-    step(io, s, CameraStepSensor, "the ultrawide camera's settings");
+    step(io, s, CameraStepSensor, "its settings");
+    if (!modules[s->which].built_in) return sensor_list(io, s, from);
     for (size_t i = 0; i < COUNT(sensor_setup); ++i)
         if ((rc = sensor_write(io, s, (uint16_t)(sensor_setup[i] >> 8), sensor_setup[i] & 0xff, 1))) return fail(s, CameraStepSensor, -5, sensor_setup[i] >> 8, rc);
     for (size_t i = 0; i < COUNT(sensor_words); ++i)
         if ((rc = sensor_write(io, s, sensor_words[i].at, sensor_words[i].value, 2))) return fail(s, CameraStepSensor, -5, sensor_words[i].at, rc);
     return 0;
 }
-/* exposure: lines, in sixteenths of the gain, which comes in when the lines of a frame are used up: 1024 / (1024 - register), 16 at most. */
-enum {MostLines = FRAME_LINES - 10};
+/* The gain comes in when the lines of a frame are used up, 16 at most: Sony's is 1024 / (1024 - register), Samsung's register / 32. */
+enum {MostExposure = (FRAME_LINES - 10) * 256};
 static int sensor_expose(const struct camera_io *io, struct camera_state *s, uint32_t exposure, unsigned pattern)
 {
-    exposure = exposure < 16 * 4 ? 16 * 4 : exposure > MostLines * 256 ? MostLines * 256 : exposure;
-    const uint32_t lines = exposure / 16 < MostLines ? exposure / 16 : MostLines, times16 = exposure / lines;
-    const uint32_t gain = 1024 - 16384 / (times16 < 16 ? 16 : times16 > 256 ? 256 : times16);
+    const struct module *m = &modules[s->which];
+    exposure = exposure < 16 * 4 ? 16 * 4 : exposure > MostExposure ? MostExposure : exposure;
+    const uint64_t light = (uint64_t)exposure * 6400 / m->line_ns;      /* this sensor's lines, in sixteenths */
+    const uint32_t lines = light / 16 < 4 ? 4 : light / 16 < m->lines ? (uint32_t)(light / 16) : m->lines;
+    uint32_t times16 = (uint32_t)(light / lines);
+    times16 = times16 < 16 ? 16 : times16 > 256 ? 256 : times16;
+    const uint32_t gain = m->built_in ? 1024 - 16384 / times16 : (uint32_t)(light * 2 / lines) > 512 ? 512 : (uint32_t)(light * 2 / lines) < 32 ? 32 : (uint32_t)(light * 2 / lines);
     uint32_t rc;
     s->exposure = exposure;
     s->lines = lines;
@@ -429,54 +504,88 @@ static int sensor_expose(const struct camera_io *io, struct camera_state *s, uin
     return 0;
 }
 
-/* ---- PHY 3: how long a lane settles before its data counts, in the timer's periods ---- */
+/* ---- the PHYs: how long a pair settles before its data counts, in the timer's periods ---- */
 uint8_t camera_settle(uint32_t link_hz, uint32_t timer_hz)
 {
     const uint32_t bit_ps = (uint32_t)(1000000000000ull / link_hz / 2), period_ps = (uint32_t)(1000000000000ull / timer_hz);
     const uint32_t periods = (85000 + 6 * bit_ps) / period_ps;
     return periods > 6 ? (uint8_t)(periods - 6) : 0;
 }
-static void phy_on(const struct camera_io *io)
+static void phy_wr(const struct camera_io *io, const struct module *m, uint32_t at, uint32_t value) {wr(io, CameraPhy, m->phy * 0x2000u + at, value);}
+static void phy_pairs(const struct camera_io *io, const struct module *m)
 {
     /* Per lane: first its reset values, then its settings; 0xe00 is the clock's lane, which differs in three. */
     static const uint16_t lanes[] = {0xe00, 0, 0x400, 0x800, 0xc00};
     static const uint8_t first[][2] = {{0x94, 0}, {0xa0, 0}, {0x90, 0xf}, {0x98, 8}, {0x94, 7}};
     static const uint8_t then[][2] = {{0x30, 0}, {0x00, 0x8e}, {0x38, 0xfe}, {0x2c, 1}, {0x34, 0xf}, {0x1c, 0xa}, {0x14, 0x60}, {0x3c, 0xb8}, {0x04, 0xc}, {0x20, 0}, {0x08, 0}, {0x10, 0x52}};
-    const uint8_t settle = camera_settle(LINK_HZ, TIMER_HZ);
-    wr(io, CameraPhy3, 0x1000, 1);
-    pause_us(io, 100);
-    wr(io, CameraPhy3, 0x1014, 0xd5);    /* the clock's lane and all four */
-    wr(io, CameraPhy3, 0x1084, 0);
-    wr(io, CameraPhy3, 0x108c, 0);
-    pause_us(io, 1);
-    wr(io, CameraPhy3, 0x101c, 0x7a);
-    wr(io, CameraPhy3, 0x1018, 1);
     for (size_t l = 0; l < COUNT(lanes); ++l) {
-        for (size_t i = 0; i < COUNT(first); ++i) wr(io, CameraPhy3, lanes[l] + first[i][0], first[i][1]);
+        for (size_t i = 0; i < COUNT(first); ++i) phy_wr(io, m, lanes[l] + first[i][0], first[i][1]);
         pause_us(io, 210);
     }
     for (size_t l = 0; l < COUNT(lanes); ++l) {
         for (size_t i = 0; i < COUNT(then); ++i) {
-            uint8_t v = then[i][0] == 0x08 ? settle : then[i][1];
+            uint8_t v = then[i][0] == 0x08 ? m->settle : then[i][1];
             if (!l && then[i][0] == 0x00) {
-                wr(io, CameraPhy3, 0xe28, 4);
-                wr(io, CameraPhy3, 0xe00, 0x80);
-                wr(io, CameraPhy3, 0xe0c, 0xff);
+                phy_wr(io, m, 0xe28, 4);
+                phy_wr(io, m, 0xe00, 0x80);
+                phy_wr(io, m, 0xe0c, 0xff);
                 continue;
             }
             if (!l && then[i][0] == 0x38) v = 0x1f;
-            wr(io, CameraPhy3, lanes[l] + then[i][0], v);
+            phy_wr(io, m, lanes[l] + then[i][0], v);
         }
-        if (!l) continue;                /* no measuring of the lanes' skew at this rate */
-        wr(io, CameraPhy3, lanes[l] + 0x94, 0);
-        for (unsigned at = 0x5c; at <= 0x64; at += 4) wr(io, CameraPhy3, lanes[l] + at, 0);
+        if (!l) continue;                /* no measuring of the lanes' skew: the sensors send no pattern for it */
+        phy_wr(io, m, lanes[l] + 0x94, 0);
+        for (unsigned at = 0x5c; at <= 0x64; at += 4) phy_wr(io, m, lanes[l] + at, 0);
     }
-    wr(io, CameraPhy3, 0x1000, 2);
 }
-static void phy_off(const struct camera_io *io)
+/* Three lanes of three wires, for 1.5 to 2 Gsymbols/s each. What the sources leave open is tried: the wiring's length, and whether the maker's
+ * software counts the speed of one lane or of the link. A try without any picture makes the next start take the next set. */
+enum {LinkSets = 3};
+static uint8_t link_set[Cameras];
+static void phy_trios(const struct camera_io *io, const struct module *m, unsigned set)
 {
-    wr(io, CameraPhy3, 0x1014, 0);
-    wr(io, CameraPhy3, 0x1000, 1);
+    static const uint16_t lanes[] = {0x200, 0x600, 0xa00};
+    static const uint8_t registers[8] = {0x68, 0x94, 0x78, 0x88, 0x6c, 0x8c, 0x70, 0x74};
+    static const uint8_t rate[LinkSets][8] = {{0xf1, 1, 0x2e, 0x20, 0x05, 0x37, 0, 3}, {0xf1, 1, 0x2e, 0x20, 0x3d, 0x30, 0, 3}, {0x41, 1, 0x81, 0x20, 0x3f, 0x37, 0, 0}};
+    static const uint8_t first[][2] = {{0xf4, 0}, {0xf8, 0}, {0xfc, 0}, {0xf0, 0xef}};
+    static const uint8_t then[][2] = {{0x04, 0}, {0xe4, 0}, {0xe8, 0x7f}, {0xec, 0x7f}, {0x18, 0x3e}, {0x1c, 0x41}, {0x20, 0x41}, {0x24, 0x7f}, {0x28, 0}, {0x2c, 0}, {0x64, 1},
+        {0x44, 0xb2}, {0xbc, 0xd0}, {0x54, 0}, {0x40, 0}, {0x60, 0xa8}, {0x84, 0}, {0x90, 2}};
+    for (size_t l = 0; l < COUNT(lanes); ++l) for (size_t i = 0; i < COUNT(registers); ++i) phy_wr(io, m, lanes[l] + registers[i], rate[set][i]);
+    pause_us(io, 10);
+    for (size_t l = 0; l < COUNT(lanes); ++l) {
+        phy_wr(io, m, lanes[l] + 0x0c, m->settle);
+        phy_wr(io, m, lanes[l] + 0x08, 0);
+        phy_wr(io, m, lanes[l] + 0x10, 0);
+        phy_wr(io, m, lanes[l] + 0x14, set < 2 && m->settle < 26 ? 9 : 0);     /* the slower one of the two */
+    }
+    for (size_t l = 0; l < COUNT(lanes); ++l) {
+        for (size_t i = 0; i < COUNT(first); ++i) phy_wr(io, m, lanes[l] + first[i][0], first[i][1]);
+        pause_us(io, 211);
+    }
+    for (size_t l = 0; l < COUNT(lanes); ++l) {
+        for (size_t i = 0; i < COUNT(then); ++i) phy_wr(io, m, lanes[l] + then[i][0], then[i][1]);
+        phy_wr(io, m, lanes[l] + 0x110, 0x35);
+    }
+}
+static void phy_on(const struct camera_io *io, const struct module *m, unsigned set)
+{
+    phy_wr(io, m, 0x1000, 1);
+    pause_us(io, 100);
+    phy_wr(io, m, 0x1014, m->trios ? 0x2a : 0xd5);    /* all lanes, for pairs also the clock's */
+    phy_wr(io, m, 0x1084, 0);
+    phy_wr(io, m, 0x108c, 0);
+    pause_us(io, 1);
+    phy_wr(io, m, 0x101c, 0x7a);
+    phy_wr(io, m, 0x1018, 1);
+    if (m->trios) phy_trios(io, m, set); else phy_pairs(io, m);
+    phy_wr(io, m, 0x1000, m->trios ? 0xe : 2);
+    if (m->trios) pause_us(io, 3050);
+}
+static void phy_off(const struct camera_io *io, const struct module *m)
+{
+    phy_wr(io, m, 0x1014, 0);
+    phy_wr(io, m, 0x1000, 1);
 }
 
 /* ---- the receiver (CSID 0) and the writer (TFE 0, from 0x1800; its memory side from 0x3000), raw path 0, which is the writer's client 7 ---- */
@@ -500,6 +609,7 @@ void camera_ask(const struct camera_io *io, struct camera_state *s, unsigned slo
 }
 static int receiver_on(const struct camera_io *io, struct camera_state *s)
 {
+    const struct module *m = &modules[s->which];
     step(io, s, CameraStepReceiver, "the receiver and the writer");
     s->csid = rd(io, CameraIsp, 0);
     s->tfe = rd(io, CameraIsp, 0x1800);
@@ -524,7 +634,7 @@ static int receiver_on(const struct camera_io *io, struct camera_state *s)
     wr(io, CameraIsp, Client + 0x0c, 0xffff);
     wr(io, CameraIsp, Client + 0x10, 0);
     wr(io, CameraIsp, Client + 0x14, 0xffff);
-    wr(io, CameraIsp, Client + 0x08, CAMERA_FRAME);
+    wr(io, CameraIsp, Client + 0x08, frame_bytes(m));
     wr(io, CameraIsp, Client + 0x18, 0);
     wr(io, CameraIsp, Client + 0x38, 0);
     wr(io, CameraIsp, Client + 0x3c, 1);
@@ -537,7 +647,8 @@ static int receiver_on(const struct camera_io *io, struct camera_state *s)
     wr(io, CameraIsp, 0x1e70, 0x00140014);
     camera_ask(io, s, 0);
 
-    wr(io, CameraIsp, 0x100, 3 | 0x3210u << 4 | (3 + 1) << 20);   /* four lanes in order, PHY 3 */
+    /* The lanes, in order, and whose. */
+    wr(io, CameraIsp, 0x100, (m->trios ? 2 | 0x210u << 4 | 1u << 24 : 3 | 0x3210u << 4) | (m->phy + 1u) << 20);
     wr(io, CameraIsp, 0x104, 1);                                  /* corrects single bits */
     wr(io, CameraIsp, 0x24, 0x09ffb800);
     wr(io, CameraIsp, 0x300, 0x2bu << 16 | 0xfu << 12 | 1u << 2 | 1);   /* RAW10 as it comes, measured */
@@ -594,13 +705,16 @@ int camera_look(const struct camera_io *io, struct camera_state *s)
     look(io, s);
     if (s->fault) return fail(s, CameraStepStream, -14, s->fault, s->frames);
     if (s->frames >= s->asked) {s->waited = 0; return 1;}
-    if (++s->waited <= 1000) return 0;
+    if (++s->waited <= 500) return 0;
     static const uint16_t states[9] = {0x10b0, 0x10b4, 0x10b8, 0x10bc, 0xec0, 0x0c0, 0x4c0, 0x8c0, 0xcc0};
-    for (unsigned i = 0; i < 9; ++i) s->phy[i] = rd(io, CameraPhy3, states[i]);
+    static const uint16_t trios[9] = {0x10b0, 0x10b4, 0x10b8, 0x10bc, 0x358, 0x758, 0xb58, 0x340, 0x740};
+    const struct module *m = &modules[s->which];
+    for (unsigned i = 0; i < 9; ++i) s->phy[i] = rd(io, CameraPhy, m->phy * 0x2000u + (m->trios ? trios : states)[i]);
     uint8_t b[2] = {0xee, 0xee};
-    qcom_cam_cci_read_reg(IO, CameraCci1, modules[0].master, s->found[0].address, 0x0005, 2, b, 1);
-    qcom_cam_cci_read_reg(IO, CameraCci1, modules[0].master, s->found[0].address, 0x0100, 2, b + 1, 1);
+    qcom_cam_cci_read_reg(IO, m->cci, m->master, m->address, 0x0005, 2, b, 1);
+    qcom_cam_cci_read_reg(IO, m->cci, m->master, m->address, 0x0100, 2, b + 1, 1);
     s->alive = (uint32_t)b[0] << 8 | b[1];
+    if (!s->frames) ++link_set[s->which];
     return fail(s, CameraStepStream, -60, s->receiver, s->path);
 }
 /* A picture: the fourth frame from now, so that a change of the exposure is in it. Nobody writes to it afterwards. */
@@ -649,31 +763,48 @@ static bool judge_bars(struct camera_state *s)
     s->bars[8] = 0;
     return !memcmp(s->bars, right, 8);
 }
+/* The large sensors send four to five times as much as the ultrawide one: the receiver at 400 instead of 300 MHz, the writer's part at 570
+ * instead of 350. */
+static bool stream_clocks(const struct camera_io *io, bool fast)
+{
+    const bool parked = root_set(io, 0x1c004, 0, 1, 0);
+    pll_off(io, Pll4, true);
+    return parked && pll_on(io, Pll4, fast ? pll4_fast : pll4, COUNT(pll4), true) && root_set(io, 0x1c004, 2, 1, 0) && root_set(io, 0x1c030, 6, fast ? 2 : 3, 0);
+}
 static int stream_on(const struct camera_io *io, struct camera_state *s, unsigned pattern)
 {
+    const struct module *m = &modules[s->which];
+    uint32_t from = 0;
     step(io, s, CameraStepMemory, "memory for pictures");
-    int rc = io->memory(io->context, &s->iova);
+    int rc = io->memory(io->context, frame_bytes(m), &s->iova);
     if (rc) return fail(s, CameraStepMemory, rc, 0, 0);
-    if ((rc = sensor_set(io, s)) || (rc = sensor_expose(io, s, 1000 * 16, pattern))) return rc;
+    if ((rc = sensor_set(io, s, &from)) || (rc = sensor_expose(io, s, 1000 * 16, pattern))) return rc;
+    if (!m->built_in && !stream_clocks(io, true)) return fail(s, CameraStepClocks, -60, Pll4, rd(io, CameraCc, Pll4));
     for (size_t i = 0; i < COUNT(stream_branches); ++i)
         if ((rc = branch_on(io, s, CameraCc, stream_branches[i].at, stream_branches[i].essential))) return rc;
+    for (unsigned i = 0; i < 2; ++i) if ((rc = branch_on(io, s, CameraCc, phy_branch(m, i), true))) return rc;
     if ((rc = receiver_on(io, s))) return rc;
     s->streaming = true;
-    phy_on(io);
+    s->link = link_set[s->which] % LinkSets;
+    phy_on(io, m, s->link);
     step(io, s, CameraStepStream, "pictures");
+    if (!m->built_in) return sensor_list(io, s, &from);
     const uint32_t bus = sensor_write(io, s, 0x0100, 1, 1);
     return bus ? fail(s, CameraStepStream, -5, 0x0100, bus) : 0;
 }
 static void stream_off(const struct camera_io *io, struct camera_state *s)
 {
+    const struct module *m = &modules[s->which];
     if (s->streaming) {
         sensor_write(io, s, 0x0100, 0, 1);
         io->sleep(io->context, 40);
         receiver_off(io);
-        phy_off(io);
+        phy_off(io, m);
         s->streaming = false;
     }
+    for (unsigned i = 0; i < 2; ++i) update(io, CameraCc, phy_branch(m, i), 1, 0);
     for (size_t i = COUNT(stream_branches); i--;) update(io, CameraCc, stream_branches[i].at, 1, 0);
+    if (!m->built_in) stream_clocks(io, false);
 }
 static void stream(const struct camera_io *io, struct camera_state *s)
 {
@@ -696,7 +827,7 @@ static void stream(const struct camera_io *io, struct camera_state *s)
             const uint64_t next = (uint64_t)s->exposure * 200 / light, most = (uint64_t)s->exposure * 8;
             exposure = (uint32_t)(next > most ? most : next);
             if (exposure < 16 * 4) exposure = 16 * 4;
-            if (exposure > MostLines * 256) exposure = MostLines * 256;
+            if (exposure > MostExposure) exposure = MostExposure;
             if (exposure == s->exposure) break;
         }
     }
@@ -717,7 +848,7 @@ static void survey(const struct camera_io *io, struct camera_state *s)
     /* Without their clock the camera's registers do not answer, and reading them stops the phone. */
     if (s->gcc[1] & 1 && !(s->gcc[1] & OFF)) s->gdsc = rd(io, CameraCc, Domain);
 }
-/* Power and clocks for both cameras, and their I2C. */
+/* Power and clocks for all cameras, and their I2C. */
 static int system_on(const struct camera_io *io, struct camera_state *s)
 {
     s->clocks_up = true;
@@ -739,12 +870,14 @@ int camera_run(const struct camera_io *io, struct camera_state *s, int level)
     survey(io, s);
     if (level >= CameraSupplies) {
         if (!supplies(io, s) && level >= CameraIdentify && !system_on(io, s)) {
-            /* Both, whatever becomes of the first. The ultrawide camera last, for it stays on for the pictures. */
-            for (unsigned which = 2; which--;) {
+            /* All, whatever becomes of the first. The ultrawide camera last, for it stays on for the pictures. */
+            for (unsigned which = Cameras; which--;) {
                 const struct module *m = &modules[which];
                 if (which && level > CameraIdentify) continue;
+                s->which = which;
                 const int missing = module_on(io, s, m) ? 0 : identify(io, s, which);
                 if (missing && !which) fail(s, CameraStepSensor, missing, s->found[0].address, s->found[0].id);
+                if (which && s->error) {s->found[which].bus = s->value; s->error = 0;}      /* the rows say it; the others go on */
                 if (!s->error && !which && level >= CameraBars) stream(io, s);
                 module_off(io, m);
             }
@@ -754,15 +887,32 @@ int camera_run(const struct camera_io *io, struct camera_state *s, int level)
     if (!s->error) s->step = CameraStepDone;
     return s->error;
 }
-int camera_open(const struct camera_io *io, struct camera_state *s)
+static void module_leave(const struct camera_io *io, struct camera_state *s)
 {
-    memset(s, 0, sizeof *s);
-    s->level = CameraService;
-    survey(io, s);
-    if (!supplies(io, s) && !system_on(io, s)) {
+    if (!s->module_up) return;
+    stream_off(io, s);
+    module_off(io, &modules[s->which]);
+    s->module_up = false;
+}
+int camera_open(const struct camera_io *io, struct camera_state *s, unsigned which)
+{
+    if (which >= Cameras) return -22;
+    if (s->bus_up && !s->error) {
+        module_leave(io, s);
+        /* From the state, not from the member: the kernel stops when more is cleared than the member named has room for. */
+        memset((uint8_t *)s + offsetof(struct camera_state, csid), 0, offsetof(struct camera_state, iova) - offsetof(struct camera_state, csid));
+        s->waited = 0;
+    } else {
+        memset(s, 0, sizeof *s);
+        s->level = CameraService;
+        survey(io, s);
+        if (!supplies(io, s)) system_on(io, s);
+    }
+    if (!s->error) {
         s->module_up = true;
-        const int missing = module_on(io, s, &modules[0]) ? 0 : identify(io, s, 0);
-        if (missing) fail(s, CameraStepSensor, missing, s->found[0].address, s->found[0].id);
+        s->which = which;
+        const int missing = module_on(io, s, &modules[which]) ? 0 : identify(io, s, which);
+        if (missing) fail(s, CameraStepSensor, missing, s->found[which].bus, s->found[which].id);
         if (!s->error) stream_on(io, s, 0);
     }
     if (s->error) camera_close(io, s);
@@ -771,11 +921,7 @@ int camera_open(const struct camera_io *io, struct camera_state *s)
 int camera_expose(const struct camera_io *io, struct camera_state *s, uint32_t exposure) {return sensor_expose(io, s, exposure, 0);}
 void camera_close(const struct camera_io *io, struct camera_state *s)
 {
-    if (s->module_up) {
-        stream_off(io, s);
-        module_off(io, &modules[0]);
-        s->module_up = false;
-    }
+    module_leave(io, s);
     system_off(io, s);
 }
 
@@ -789,7 +935,8 @@ int camera_row(const struct camera_state *s, unsigned index, char *out, size_t c
                         s->gdsc, s->stopped, s->chip[0][0], s->chip[0][1], s->chip[0][2], s->chip[0][3], s->chip[1][0], s->chip[1][1], s->chip[1][2], s->chip[1][3], s->cci,
                         s->found[0].address, s->found[0].id, s->found[0].bus, s->found[1].address, s->found[1].id, s->found[1].bus);
     case 1:
-        return snprintf(out, cap, "[camera] pins %x %x %x %x %x %x %x %x bus %x:%x %x:%x levels %x", s->pins[0], s->pins[1], s->pins[2], s->pins[3], s->pins[4], s->pins[5], s->pins[6], s->pins[7], s->bus[0], s->bus[1], s->bus[2], s->bus[3], s->levels);
+        return snprintf(out, cap, "[camera] use %u link %u, main %02x: %04x (%x) front %02x: %04x (%x) | pins %x %x %x %x %x %x %x %x bus %x:%x %x:%x levels %x | lines %x, then %x irq %x words %x", s->which, s->link,
+                        s->found[2].address, s->found[2].id, s->found[2].bus, s->found[3].address, s->found[3].id, s->found[3].bus, s->pins[0], s->pins[1], s->pins[2], s->pins[3], s->pins[4], s->pins[5], s->pins[6], s->pins[7], s->bus[0], s->bus[1], s->bus[2], s->bus[3], s->levels, s->idle, s->stuck[0], s->stuck[1], s->stuck[2]);
     case 2:
         return snprintf(out, cap, "[camera] csid %x tfe %x frames %u polls %u | rx %x path %x top %x writer %x viol %x over %x size %x fault %x | packets %u ecc %u crc %u "
                         "measured %x phy %x %x %x %x, %x %x %x %x %x sensor %x | lines %u gain %u mean %u %u %u bars %s", s->csid, s->tfe, s->frames, s->polls, s->receiver, s->path, s->top, s->writer, s->violation,
