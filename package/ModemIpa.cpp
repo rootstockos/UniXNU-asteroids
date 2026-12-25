@@ -189,7 +189,7 @@ int domain() {
 // A translation fault, or an error the GSI has noted: 0 when neither.
 int trouble() {
     Ipa &p = *gIpa;
-    p.faults = rd(p.smmu, (p.domain.pages + p.domain.bank) * 4096 + 0x58);
+    p.faults = rd(p.smmu, (p.domain.pages + p.domain.bank) * 4096 + 0x58) & 0xc00001fe;   // the others tell the tables' format
     p.gsiError = rd(p.gsi, 0x25240);
     return p.faults ? -EFAULT : p.gsiError ? -EIO : 0;
 }

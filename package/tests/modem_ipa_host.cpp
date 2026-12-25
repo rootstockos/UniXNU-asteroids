@@ -128,7 +128,7 @@ static uint8_t *seen(uint64_t va, size_t n, bool write) {
         }
     }
     ++faultCount;
-    put(smmu, cb + 0x58, 2);
+    put(smmu, cb + 0x58, 0x402);
     return nullptr;
 }
 static Bytes fetch(uint64_t va, size_t n) {
@@ -248,7 +248,7 @@ void store32(volatile uint8_t *where, uint32_t v) {
     uint8_t *w = (uint8_t *)where;
     if (w >= smmu && w < smmu + sizeof smmu) {
         const size_t at = (size_t)(w - smmu);
-        if (at >= kPages * 4096 && (at & 4095) == 0x58) v = get(smmu, at) & ~v;   // written ones clear it
+        if (at >= kPages * 4096 && (at & 4095) == 0x58) v = (get(smmu, at) & ~v) | 0x400;   // written ones clear it; the format of the tables stays
         put(smmu, at, v);
     } else if (w >= reg && w < reg + sizeof reg) {
         const size_t at = (size_t)(w - reg);
