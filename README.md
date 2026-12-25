@@ -25,7 +25,7 @@ UniXNU's:
 | `drivers/GopFramebuffer` | [rootstockos/GopFramebuffer](https://github.com/rootstockos/GopFramebuffer) (branch `asteroids`: UniXNU's current driver with this board's scanout pipes; `archive/2026-12-22/ipados-17` holds the iPadOS 17 fork) | GOP framebuffer, zero-copy scanout and the GPU copy presenter |
 | `kits/AdrenoFirmware` | [rootstockos/AdrenoFirmware](https://github.com/rootstockos/AdrenoFirmware) (branch `asteroids`) | GMU/HFI kit with the A8xx performance table and votes |
 
-## State (2026-12-23)
+## State (2026-12-25)
 
 **iOS 27.0.1 (24A446, the iPhone17,4 images)** is the profile in daily use. On a 12 GB / 256 GB phone it is started from memory with
 `fastboot boot` and runs with GPU drawing, touch, buttons, brightness, sound with volume, Wi-Fi and the right date; what was measured
@@ -193,12 +193,14 @@ under `out/asteroids-12gb-256gb/`.
 
 ### The state tested on the phone
 
-The branches named under "Sources" hold what runs on a 12 GB / 256 GB phone (iOS 27.0.1, 2026-12-23), with the GPU driver of
-NativeMetal `927ec1d`. The images on that phone were lab images (below). Most of the state is in `board.toml` and needs nothing.
+The `dev` branches hold what runs on a 12 GB / 256 GB phone (iOS 27.0.1, 2026-12-25), with the GPU driver of NativeMetal `77223a2`: check
+all four repositories under "Sources" out with `-b dev`. They belong together: the driver asks the kernel of this branch whether it may
+leave out cleaning the cache. The images on that phone were lab images (below). Most of the state is in `board.toml` and needs nothing.
 These are given to the payload command:
 
 ```sh
-./unixnu build payload "${A[@]}" --kernel-arg ui-points=390 --kernel-arg picture-time=2000 --kernel-arg msgbuf=1048576
+./unixnu build payload "${A[@]}" --kernel-arg ui-points=390 --kernel-arg picture-time=2000 --kernel-arg msgbuf=1048576 \
+  --kernel-arg ubwc-scanout=1 --kernel-arg panic-restart=1 --kernel-arg mark-bootloader=1
 ```
 
 | Boot argument | Without it | What it does |
@@ -207,7 +209,7 @@ These are given to the payload command:
 | `picture-time=2000` | off | iOS starts each frame 2 ms after a picture change |
 | `msgbuf=1048576` | 128 KiB | a longer kernel log |
 | `gpu-private-pages=0` | closed | leaves the kernel's own GPU buffers (rings, fences, saved contexts) open to GPU programs, for a comparison |
-| `ubwc-scanout=1` | off | the display reads compressed pictures itself; not in daily use |
+| `ubwc-scanout=1` | off | the display reads compressed pictures itself; in daily use since 2026-12-24 |
 | `panic-restart=1`, `mark-bootloader=1` | off | after a panic the hypervisor restarts the phone into the bootloader, 70 to 75 s later (seen twice); a hang should end the same way |
 | `panic-restart=2`, `mark-bootloader=1` | off | the same, and after a panic the kernel asks for the restart itself once the log is on flash; the watchdog stays armed behind it. Not yet run on a phone. A kernel without this takes 2 for off |
 
