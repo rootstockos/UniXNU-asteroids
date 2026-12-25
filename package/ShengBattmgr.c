@@ -44,6 +44,11 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmInputSuspend] = {0, 0, 0},
 };
 #define NO_CYCLE 0xff
+/* The sign of property 9: sheng's firmware counts discharging as positive (1), the 3a's counts charging as positive (0). Seen in 293 changes
+ * between neighbouring readings: the battery's voltage rises with this value, by 46 mV per A. */
+#ifndef SHENG_BATTMGR_DISCHARGE_POSITIVE
+#define SHENG_BATTMGR_DISCHARGE_POSITIVE 0
+#endif
 
 static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
 static uint32_t le32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
@@ -228,7 +233,7 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     s->fully_charged = s->external && (status == 4 || s->percent == 100);
     s->critical = s->present && !s->external && s->percent <= 2;
     s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
-    s->current_ma = HAS(BmCurrent) ? -V(BmCurrent) / 1000 : 0;
+    s->current_ma = HAS(BmCurrent) ? (SHENG_BATTMGR_DISCHARGE_POSITIVE ? -V(BmCurrent) : V(BmCurrent)) / 1000 : 0;
     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
     s->temperature_valid = HAS(BmTemperature) && V(BmTemperature) >= -4000 && V(BmTemperature) <= 9000;
     s->temperature = s->temperature_valid ? V(BmTemperature) : 0;
