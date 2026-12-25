@@ -498,6 +498,12 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 #   viewDidAppear still open it.
 # The two lines belong together: with the first alone the real status bar has the sheet's colours until 10 % of the way. On the phone the status
 # bar looked the same with and without them at ten places where the finger held the sheet.
+# A window that gets a new level is put in its place alone, one in dyld_shared_cache_arm64e.01, which every app runs:
+# - -[UIWindow setWindowLevel:] (0x184ce8b74, UIKitCore): the window is attached to its scene again, in front of the others of its level. Then
+#   _updateVisibleWindowOrderWithTest:nil attaches every window of the scene again, from the back to the front. The scene sorts by level and time
+#   of attaching, so the order stays the same, but each window costs a full update of the scene and of everyone who watches it. SpringBoard
+#   does it twice when the lock screen or Notification Center goes away, 26-33 ms on its main thread before the sheet may move on. The call
+#   becomes a NOP. Measured on the phone: these passes 27 -> 0 ms, the whole answer to the lifted finger 139 -> 113 ms when unlocking.
 # Pictures that Apple ships only for P3 screens, two in CoreUI (dyld_shared_cache_arm64e.15), which every app runs:
 # - -[CUICatalog _private_resolvedRenditionKeyFromThemeRef:...] (0x1bb4c5da0, seven instructions): asked for P3, the lookup tries sRGB when there
 #   is no P3 picture; asked for sRGB, it gives up. The system image of the iPhone17,4 carries 4295 pictures only in P3 (the needle of Maps'
@@ -516,6 +522,7 @@ text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5",
                "dyld_shared_cache_arm64e.36,472784c,e1ccd694,20008052",
                "dyld_shared_cache_arm64e.36,4bd9e94,22008052,c2020052",
                "dyld_shared_cache_arm64e.36,4368e3c,1f010039,1f2003d5",
+               "dyld_shared_cache_arm64e.01,48e8b74,5324ce94,1f2003d5",
                "dyld_shared_cache_arm64e.15,30c5da0,960200b4e00313aafe952e951f0016eb,e00313aaff952e951f0016eb21020054",
                "dyld_shared_cache_arm64e.15,30c5db0,0102005411060094,c20240d2e00313aa"]
 # The line may have 1000 characters. Left out because they change nothing here: gpu-irq=1, offline-hid-home=1, gpu-dcvs-up=85 and
