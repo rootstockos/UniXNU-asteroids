@@ -233,6 +233,9 @@ extern volatile uint32_t native_gpu_power_stage __attribute__((weak_import));
 extern uint32_t native_gpu_uc[16] __attribute__((weak_import));
 extern char native_gpu_uc_text[4][120] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_wc_audit[6] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_wc_seen[11] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_audit_control[2] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_wc_distrusted __attribute__((weak_import));
 extern volatile uint32_t native_adreno_submit_ibs[4] __attribute__((weak_import));
 extern volatile uint32_t native_touch_edge_stats[4] __attribute__((weak_import));
 extern volatile uint32_t native_touch_hid_multi[3] __attribute__((weak_import));
@@ -1092,18 +1095,30 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              native_adreno_submit_ibs[2], native_adreno_submit_ibs[3]);
     at = put(out, at, cap, row, sizeof row);
   }
-  // The submissions' write-combine work: audits, IB lines compared and found dirty, pages set back to write-combined, the re-assertion's
-  // total time, and the CPU cache maintenance passes (count, total ms, MiB).
+  // The submissions' write-combine work: audits (gpu-audit=1), the IBs and KiB compared in them and the lines found dirty, what the comparison
+  // called dirty in a page made dirty for it and right after (64,0 when it works; 0,0 when it did not run), pages set back to
+  // write-combined, the re-assertion's total time, and the CPU cache maintenance passes (count, total ms, MiB).
   if (&native_adreno_wc_audit && &native_adreno_reassert_ticks && &native_adreno_cache_stats) {
     uint64_t f = 0;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
     if (!f) f = 19200000;
-    char row[200];
-    snprintf(row, sizeof row, "[wc] audited=%u lines=%u dirty=%u reset=%u reassert_ms=%llu | maintenance passes=%llu ms=%llu MiB=%llu",
-             native_adreno_wc_audit[0], native_adreno_wc_audit[1], native_adreno_wc_audit[2], native_adreno_wc_audit[5],
+    char row[300];
+    snprintf(row, sizeof row, "[wc] audited=%u ibs=%u KiB=%u dirty=%u stale=%u control=%u,%u/64 reset=%u reassert_ms=%llu | maintenance passes=%llu ms=%llu MiB=%llu",
+             native_adreno_wc_audit[0], &native_adreno_wc_seen ? native_adreno_wc_seen[0] : 0, native_adreno_wc_audit[1] >> 4,
+             native_adreno_wc_audit[2], native_adreno_wc_audit[3],
+             &native_adreno_audit_control ? native_adreno_audit_control[0] : 0, &native_adreno_audit_control ? native_adreno_audit_control[1] : 0,
+             native_adreno_wc_audit[5],
              (unsigned long long)(native_adreno_reassert_ticks * 1000 / f), (unsigned long long)native_adreno_cache_stats[3],
              (unsigned long long)(native_adreno_cache_stats[0] * 1000 / f), (unsigned long long)(native_adreno_cache_stats[1] >> 20));
     at = put(out, at, cap, row, sizeof row);
+    // The looks at the clients' own mappings of their write-combined buffers (gpu-audit=1): cached=0 counts only with buffers and KiB above
+    // 0 and both control numbers equal (the status page, which must read cacheable). distrusted: the submission that ended the trust.
+    if (&native_adreno_wc_seen && native_adreno_wc_seen[1]) {
+      const volatile uint32_t *n = native_adreno_wc_seen;
+      snprintf(row, sizeof row, "[wc own] looks=%u buffers=%u KiB=%u cached_pages=%u pid=%u | not mapped KiB=%u buffers=%u foreign_pages=%u | control=%u/%u distrusted=%u",
+               n[1], n[2], n[3], n[4], n[10], n[5], n[7], n[6], n[9], n[8], &native_adreno_wc_distrusted ? native_adreno_wc_distrusted : 0);
+      at = put(out, at, cap, row, sizeof row);
+    }
   }
   // CPU clusters and L3 as voted (CpuFreqProbe, refreshed every round) and the GPU's initial HFI perf/bandwidth vote.
   if (&native_cpufreq_row && native_cpufreq_row[0]) {
