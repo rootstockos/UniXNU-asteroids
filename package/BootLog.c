@@ -191,6 +191,8 @@ extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile int32_t native_wpss_stats[16] __attribute__((weak_import));
+extern int asteroids_camera_row(unsigned index, char *out, size_t cap) __attribute__((weak_import));
+extern int asteroids_camera_line(char *out, size_t cap) __attribute__((weak_import));
 extern volatile int32_t native_video_stats[24] __attribute__((weak_import));
 extern char native_video_text[128] __attribute__((weak_import));
 extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import)), vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_refused, vt_host_sessions,
@@ -1807,6 +1809,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       snprintf(row, sizeof row, "[wpss] svc %.159s", native_wpss_services);
       at = put(out, at, cap, row, sizeof row);
     }
+  }
+  // asteroids: the cameras (CameraHw.c, camera=N): step and error, chips and IDs, pins, the receiver, and a small picture (scripts/camera-picture.py).
+  if (&asteroids_camera_row) {
+    char row[512];
+    for (unsigned i = 0; i < 40 && asteroids_camera_row(i, row, sizeof row) > 0; ++i) at = put(out, at, cap, row, sizeof row);
+    for (unsigned i = 0; i < 64 && asteroids_camera_line(row, sizeof row) > 0; ++i) at = put(out, at, cap, row, sizeof row);
   }
   // asteroids: the WiFi module on the WPSS (AsteroidsWifi.cpp, wifi=5): stage and error, interrupts and vectors seen, QRTR packets in/out,
   // DMA KiB used/peak, firmware files served|refused<<16, SMMU result, dropped packets, scans asked, networks, rounds/1024, start result,
