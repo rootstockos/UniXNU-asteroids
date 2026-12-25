@@ -59,7 +59,7 @@ static uint8_t chip_address(unsigned chip) {return chip ? CHIP_SECOND : CHIP_FIR
 int camera_rail_code(unsigned output, unsigned millivolts)
 {
     const unsigned base = output <= 2 ? 496 : 1372, first = output <= 2 ? 61 : 1;
-    if (output < 1 || output > 7 || millivolts < base || millivolts > (output <= 2 ? 1300u : 3010u) || (millivolts - base) % 8) return -1;
+    if (output < 1 || output > 7 || millivolts < base || millivolts > (output <= 2 ? 1300u : 3100u) || (millivolts - base) % 8) return -1;
     return (int)((millivolts - base) / 8 + first);
 }
 /* Their I2C by hand, about 40 kHz: gpio 32 data, 33 clock, low or left to the pull-up. The engine these pins belong to is shared with other
@@ -322,19 +322,20 @@ struct module {
     uint16_t id_register, id;
     uint8_t rails;
     struct rail rail[4];                              /* in the order they are switched on */
+    struct rail motor;                                /* of the lens; 0 mV: it does not move */
     bool built_in;                                    /* the settings are here, and the gain is Sony's */
     uint16_t lines;                                   /* the longest exposure */
     uint32_t line_ns;
     struct camera_shape shape;
 };
 static const struct module modules[Cameras] = {
-    {"ultrawide", CameraCci1, 1, 3, 86, 43, 3, false, 22, 0x1a, 0x0016, 0x0355, 3, {{1, 4, 2700}, {0, 4, 1804}, {1, 2, 1200}}, true, 5214, 6400,
+    {"ultrawide", CameraCci1, 1, 3, 86, 43, 3, false, 22, 0x1a, 0x0016, 0x0355, 3, {{1, 4, 2700}, {0, 4, 1804}, {1, 2, 1200}}, {0, 0, 0}, true, 5214, 6400,
         {CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_LINE, CameraRedFirst, false}},
-    {"tele", CameraCci1, 0, 2, 85, 42, 2, true, 23, 0x2d, 0x0000, 0x38e5, 3, {{0, 4, 1804}, {1, 1, 1000}, {1, 3, 2204}}, false, 4844 - 16, 6872,
+    {"tele", CameraCci1, 0, 2, 85, 42, 2, true, 23, 0x2d, 0x0000, 0x38e5, 3, {{0, 4, 1804}, {1, 1, 1000}, {1, 3, 2204}}, {1, 5, 2804}, false, 4844 - 16, 6872,
         {4096, 3072, 5120, CameraGreenBlue, false}},
-    {"main", CameraCci0, 0, 0, 83, 40, 0, true, 26, 0x10, 0x0000, 0x08e9, 4, {{0, 4, 1804}, {0, 1, 1048}, {0, 3, 2804}, {0, 6, 3004}}, false, 6528 - 16, 5093,
+    {"main", CameraCci0, 0, 0, 83, 40, 0, true, 26, 0x10, 0x0000, 0x08e9, 4, {{0, 4, 1804}, {0, 1, 1048}, {0, 3, 2804}, {0, 6, 3004}}, {0, 5, 3100}, false, 6528 - 16, 5093,
         {4080, 3072, 5100, CameraGreenRed, false}},
-    {"front", CameraCci0, 1, 1, 84, 41, 1, false, 20, 0x3d, 0x0000, 0x4841, 3, {{0, 4, 1804}, {0, 2, 1056}, {0, 7, 2804}}, false, 5142 - 16, 6478,
+    {"front", CameraCci0, 1, 1, 84, 41, 1, false, 20, 0x3d, 0x0000, 0x4841, 3, {{0, 4, 1804}, {0, 2, 1056}, {0, 7, 2804}}, {0, 0, 0}, false, 5142 - 16, 6478,
         {3280, 2464, 4100, CameraGreenBlue, true}},      /* iOS expects its top where the rear cameras have theirs */
 };
 bool camera_shape(unsigned which, struct camera_shape *shape)
@@ -396,7 +397,7 @@ static uint32_t bus_lines(const struct camera_io *io)
     for (unsigned i = 0; i < 8; ++i) high |= (rd(io, CameraTlmm, (88 + i) * 0x1000u + 4) & 1) << i;
     return high;
 }
-/* Only the ID is read; the lens (0x0c, 0x72), the stabiliser and the EEPROM (0x50 to 0x57) are left alone. */
+/* Only the ID is read; the stabiliser (0x72) and the EEPROM (0x50 to 0x57) are left alone. */
 static int identify(const struct camera_io *io, struct camera_state *s, unsigned which)
 {
     const struct module *m = &modules[which];
@@ -431,12 +432,13 @@ static const struct {uint16_t at, value;} sensor_words[] = {
     {0x0344, 40}, {0x0346, 32}, {0x0348, 40 + 2 * CAMERA_WIDTH - 1}, {0x034a, 32 + 2 * CAMERA_HEIGHT - 1}, {0x034c, CAMERA_WIDTH}, {0x034e, CAMERA_HEIGHT},
     {0x0136, 0x1333}, {0x030e, 75}, {0x0820, 2880}, {0x0342, 1836}, {0x0340, FRAME_LINES}, {0x020e, 0x0100},
 };
-static uint32_t sensor_send(const struct camera_io *io, const struct module *m, const uint8_t *b, unsigned n)
+static uint32_t module_send(const struct camera_io *io, const struct module *m, uint8_t address, const uint8_t *b, unsigned n)
 {
     uint32_t rc = 0;
-    for (unsigned again = 0; again < 3; ++again) if (!(rc = qcom_cam_cci_write(IO, m->cci, m->master, m->address, b, n))) return 0;
+    for (unsigned again = 0; again < 3; ++again) if (!(rc = qcom_cam_cci_write(IO, m->cci, m->master, address, b, n))) return 0;
     return rc;
 }
+static uint32_t sensor_send(const struct camera_io *io, const struct module *m, const uint8_t *b, unsigned n) {return module_send(io, m, m->address, b, n);}
 static uint32_t sensor_write(const struct camera_io *io, const struct camera_state *s, uint16_t at, uint16_t value, unsigned bytes)
 {
     const uint8_t b[4] = {(uint8_t)(at >> 8), (uint8_t)at, (uint8_t)(bytes == 2 ? value >> 8 : value), (uint8_t)value};
@@ -502,6 +504,49 @@ static int sensor_expose(const struct camera_io *io, struct camera_state *s, uin
     if ((rc = sensor_write(io, s, 0x0202, (uint16_t)lines, 2)) || (rc = sensor_write(io, s, 0x0204, (uint16_t)gain, 2)) || (rc = sensor_write(io, s, 0x0600, (uint16_t)pattern, 2)))
         return fail(s, CameraStepSensor, -5, 0x0202, rc);
     return 0;
+}
+
+/* ---- the lens: an AW86016 on the sensor's bus drives its motor both ways from the middle. A camera whose lens does not answer goes on without. ---- */
+enum {LensAddress = 0x0c, LensStep = 128};             /* a step: the most in one go, so that it does not knock against its ends */
+static void lens_write(const struct camera_io *io, struct camera_state *s, const uint8_t *b, unsigned n)
+{
+    if (s->lens_error || !(s->lens_error = module_send(io, &modules[s->which], LensAddress, b, n))) return;
+    s->lens = LensNone;
+}
+static void lens_go(const struct camera_io *io, struct camera_state *s, uint32_t to)
+{
+    const uint8_t b[3] = {3, (uint8_t)(to >> 8), (uint8_t)to};
+    s->lens = to;
+    lens_write(io, s, b, 3);
+}
+bool camera_lens(const struct camera_io *io, struct camera_state *s, uint32_t to)
+{
+    if (s->lens == LensNone) return true;
+    if (to > LensMost) to = LensMost;
+    if (s->lens != to) lens_go(io, s, to > s->lens + LensStep ? s->lens + LensStep : to + LensStep < s->lens ? s->lens - LensStep : to);
+    return s->lens == to || s->lens == LensNone;
+}
+static void lens_on(const struct camera_io *io, struct camera_state *s)
+{
+    static const uint8_t first[][2] = {{2, 2}, {6, 0x40}, {7, 0x62}};      /* the maker's: against ringing */
+    const struct rail *r = &modules[s->which].motor;
+    s->lens = LensNone;
+    s->lens_error = 0;
+    if (!r->millivolts) return;
+    s->lens_up = true;
+    if (rail_on(io, s, r)) {s->lens_error = (uint32_t)s->error; s->error = 0; return;}
+    io->sleep(io->context, 2);
+    for (size_t i = 0; i < COUNT(first); ++i) {lens_write(io, s, first[i], 2); pause_us(io, 100);}
+    if (!s->lens_error) lens_go(io, s, LensRest);
+}
+static void lens_off(const struct camera_io *io, struct camera_state *s)
+{
+    if (!s->lens_up) return;
+    while (!camera_lens(io, s, LensRest)) io->sleep(io->context, 10);
+    io->sleep(io->context, 10);
+    rail_off(io, &modules[s->which].motor);
+    s->lens = LensNone;
+    s->lens_up = false;
 }
 
 /* ---- the PHYs: how long a pair settles before its data counts, in the timer's periods ---- */
@@ -891,6 +936,7 @@ static void module_leave(const struct camera_io *io, struct camera_state *s)
 {
     if (!s->module_up) return;
     stream_off(io, s);
+    lens_off(io, s);
     module_off(io, &modules[s->which]);
     s->module_up = false;
 }
@@ -913,7 +959,7 @@ int camera_open(const struct camera_io *io, struct camera_state *s, unsigned whi
         s->which = which;
         const int missing = module_on(io, s, &modules[which]) ? 0 : identify(io, s, which);
         if (missing) fail(s, CameraStepSensor, missing, s->found[which].bus, s->found[which].id);
-        if (!s->error) stream_on(io, s, 0);
+        if (!s->error) {lens_on(io, s); stream_on(io, s, 0);}
     }
     if (s->error) camera_close(io, s);
     return s->error;
@@ -939,8 +985,8 @@ int camera_row(const struct camera_state *s, unsigned index, char *out, size_t c
                         s->found[2].address, s->found[2].id, s->found[2].bus, s->found[3].address, s->found[3].id, s->found[3].bus, s->pins[0], s->pins[1], s->pins[2], s->pins[3], s->pins[4], s->pins[5], s->pins[6], s->pins[7], s->bus[0], s->bus[1], s->bus[2], s->bus[3], s->levels, s->idle, s->stuck[0], s->stuck[1], s->stuck[2]);
     case 2:
         return snprintf(out, cap, "[camera] csid %x tfe %x frames %u polls %u | rx %x path %x top %x writer %x viol %x over %x size %x fault %x | packets %u ecc %u crc %u "
-                        "measured %x phy %x %x %x %x, %x %x %x %x %x sensor %x | lines %u gain %u mean %u %u %u bars %s", s->csid, s->tfe, s->frames, s->polls, s->receiver, s->path, s->top, s->writer, s->violation,
-                        s->overflow, s->size, s->fault, s->packets, s->ecc, s->crc, s->measured, s->phy[0], s->phy[1], s->phy[2], s->phy[3], s->phy[4], s->phy[5], s->phy[6], s->phy[7], s->phy[8], s->alive, s->lines, s->gain,
+                        "measured %x phy %x %x %x %x, %x %x %x %x %x sensor %x | lines %u gain %u lens %x (%x) mean %u %u %u bars %s", s->csid, s->tfe, s->frames, s->polls, s->receiver, s->path, s->top, s->writer, s->violation,
+                        s->overflow, s->size, s->fault, s->packets, s->ecc, s->crc, s->measured, s->phy[0], s->phy[1], s->phy[2], s->phy[3], s->phy[4], s->phy[5], s->phy[6], s->phy[7], s->phy[8], s->alive, s->lines, s->gain, s->lens, s->lens_error,
                         s->mean[0], s->mean[1], s->mean[2], s->bars[0] ? s->bars : "none");
     default: break;
     }

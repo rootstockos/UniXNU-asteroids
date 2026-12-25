@@ -20,6 +20,7 @@
 #include <os/log.h>
 #include <pthread.h>
 #include <ptrauth.h>
+#include "CameraFocus.h"
 #include "CameraPicture.h"
 #include "CameraPlugIn.h"
 #include "CameraService.h"
@@ -145,6 +146,9 @@ void camera_log(const char *format, ...) {
     NSMutableDictionary *values;    /* the other properties as they were set */
     NSMutableArray<NSDictionary *> *stills;
     CMTime last;
+    /* What iOS wants of the focus, until the thread takes it: a search, or a place (0 to 255, else -1); and whether it stays there then. */
+    bool search, held;
+    int place, command, taken;      /* the number of its last FocusNow, and of the last one the thread knows of; 0: none */
     uint64_t sent, dropped, waited, turn;   /* turn: when it was started, among the others; pump.lock */
 }
 @end
@@ -314,7 +318,10 @@ typedef struct { NSString *__unsafe_unretained name, *__unsafe_unretained type, 
     P(@"ColorSpace", @"Number", @"ReadWrite", @0) P(@"Streaming_YCbCrMatrix", @"String", @"ReadWrite", (__bridge id)kCVImageBufferYCbCrMatrix_ITU_R_709_2) \
     P(@"ZoomFactor", @"Number", @"ReadWrite", @1.0) P(@"MaxZoomFactor", @"Number", @"ReadOnly", @16.0) \
     P(@"MaxExposureDuration", @"Number", @"ReadWrite", @(1.0 / 30.0)) P(@"ExposureMode", @"Number", @"ReadWrite", @2) \
-    P(@"FocusMode", @"Number", @"ReadWrite", @2) P(@"WhiteBalanceMode", @"Number", @"ReadWrite", @2) P(@"FlashMode", @"String", @"ReadWrite", @"ForceFlashOff") \
+    P(@"FocusMode", @"Number", @"ReadWrite", @2) P(@"FocusNow", @"Collection", @"WriteOnly", nil) \
+    P(@"AutoFocusNow", @"Collection", @"WriteOnly", nil) P(@"ContinuousAutoFocusNow", @"Collection", @"WriteOnly", nil) P(@"LockAFNow", @"Collection", @"WriteOnly", nil) P(@"ManualFocusNow", @"Number", @"WriteOnly", nil) \
+    P(@"AFWindowParams", @"Collection", @"ReadWrite", @[]) P(@"AFSearchPositions", @"Collection", @"ReadWrite", @[]) P(@"MatrixFocusParams", @"Collection", @"ReadWrite", @{}) \
+    P(@"AutoFocusMode", @"String", @"ReadWrite", @"AutoFocusModeMatrix") P(@"Apply3AWindowSettings", @"Boolean", @"ReadWrite", @NO) P(@"WhiteBalanceMode", @"Number", @"ReadWrite", @2) P(@"FlashMode", @"String", @"ReadWrite", @"ForceFlashOff") \
     P(@"AEStability", @"Number", @"ReadWrite", @0) P(@"AEConvergenceSpeed", @"Number", @"ReadWrite", @0) P(@"ExposureBias", @"Number", @"ReadWrite", @0) \
     P(@"HistogramParams", @"Collection", @"ReadWrite", @{}) P(@"VideoStabilizationStrength", @"Number", @"ReadWrite", @0) \
     P(@"FrameMetadataEnabled", @"Boolean", @"ReadWrite", @YES) P(@"CameraChannelIndex", @"Number", @"ReadOnly", about[@"Channel"]) \
@@ -418,6 +425,15 @@ static void unexpected(const char *who, NSString *key) {
     } else if ([key hasPrefix:@"StillImageCaptureNow"]) {
         [stills addObject:dictionary(value) ?: @{}];
         line = [value description];
+    } else if ([key isEqualToString:@"FocusNow"] || [key isEqualToString:@"AutoFocusNow"] || [key isEqualToString:@"ContinuousAutoFocusNow"] || [key isEqualToString:@"LockAFNow"] || [key isEqualToString:@"ManualFocusNow"]) {
+        NSDictionary *how = dictionary(value);
+        /* A tap: CMCapture sends LockAFNow, the window, and FocusNow, the last only when the camera also has AutoFocusNow, which it does not use then. */
+        if ([key isEqualToString:@"FocusNow"] || [key isEqualToString:@"AutoFocusNow"]) search = true, place = -1, held = number(how[@"LockAfterFocus"], 0), command = number(how[@"CommandID"], 0);
+        else if ([key isEqualToString:@"ManualFocusNow"]) search = false, held = true, place = number(value, -1);
+        else held = [key isEqualToString:@"LockAFNow"];
+#ifdef CAMERA_DEBUG
+        line = [[value description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "] ?: @"";
+#endif
     } else {
         old = values[key];
         values[key] = value;
@@ -434,16 +450,27 @@ static void unexpected(const char *who, NSString *key) {
 @end
 
 /* --- frames --- */
+/* busy: the search for the focus goes on; place, sharp: where the lens is, 0 to 255, and what it sees there. */
+typedef struct { PictureSource picture; bool there; int camera; uint64_t exposure; CMTime time; PictureLook look; bool busy; uint32_t place; float sharp; } Frame;
+
 /* CMCapture adds to this dictionary in place, so it has to be a mutable one. */
-static NSMutableDictionary *frame_metadata(CameraStream *s, NSDictionary *kind, double rate, CMTime time, uint64_t n, uint64_t exposure, CVPixelBufferRef buffer, bool near) {
+static NSMutableDictionary *frame_metadata(CameraStream *s, NSDictionary *kind, double rate, CMTime time, uint64_t n, const Frame *frame, CVPixelBufferRef buffer, bool near) {
     NSMutableDictionary *(^whole)(void) = ^{ return [@{ @"X": @0.0, @"Y": @0.0, @"Width": @1.0, @"Height": @1.0 } mutableCopy]; };
+    const uint64_t exposure = frame && frame->there ? frame->exposure : 0;
     double lines = MIN(exposure / 16., 5214.), gain = exposure ? exposure / 16. / lines : 1;
     NSMutableDictionary *all = [@{ @"PortType": s->about[@"PortType"], @"SensorID": s->about[@"SensorID"], @"RawSensorWidth": kind[@"SensorWidth"], @"RawSensorHeight": kind[@"SensorHeight"],
                @"QuadraBinningFactor": @1, @"FinalCropRect": whole(), @"TotalSensorCropRect": whole(),
                @"ValidBufferRect": [@{ @"X": @0, @"Y": @0, @"Width": @(CVPixelBufferGetWidth(buffer)), @"Height": @(CVPixelBufferGetHeight(buffer)) } mutableCopy],
                @"ExposureTime": @(exposure ? lines * 6.4e-6 : 1 / 30.), @"CurrentFrameRate": @(rate), @"Gain": @(gain), @"NormalizedSNR": @25.0, @"LuxLevel": @500,
-               @"FocalLenIn35mmFilm": s->about[@"Focal35"], @"Timestamp": @((int64_t)(CMTimeGetSeconds(time) * 1e9)), @"FrameCount": @(n), @"FocusPosition": @128,
-               @"CurrentFocusPosition": @128, @"AEStable": @YES, @"AFStable": @YES, @"AWBStable": @YES } mutableCopy];
+               @"FocalLenIn35mmFilm": s->about[@"Focal35"], @"Timestamp": @((int64_t)(CMTimeGetSeconds(time) * 1e9)), @"FrameCount": @(n), @"AEStable": @YES, @"AWBStable": @YES } mutableCopy];
+    /* CMCapture takes a search as ended with a frame that has the number of its request and a status other than 2, and looks at neither without the sums. */
+    const bool busy = frame && frame->busy;
+    NSNumber *place = @(frame && frame->there ? frame->place : 128), *sum = @((int64_t)(frame ? frame->sharp : 0));
+    NSMutableArray *sums = [NSMutableArray arrayWithCapacity:16];
+    for (int i = 0; i < 16; i++) [sums addObject:sum];
+    all[@"FocusPosition"] = all[@"CurrentFocusPosition"] = all[@"LogicalFocusLensPosition"] = place;
+    all[@"AFStable"] = @(!busy), all[@"AFStatus"] = busy ? @2 : @1, all[@"FocusingMethod"] = @0, all[@"FocusPeakSumArray"] = sums;
+    if (s->taken) all[@"FocusNowCommandID"] = @(s->taken);
     /* The zoom that is already in the picture; iOS crops the rest. */
     if (near) all[@"ZoomFactor"] = all[@"SecondaryScalerZoomFactor"] = @2.0;
     return all;
@@ -461,7 +488,6 @@ static int camera_for(CameraStream *s, int now, const bool broken[Cameras]) {
     return NoCamera;
 }
 
-typedef struct { PictureSource picture; bool there; int camera; uint64_t exposure; CMTime time; PictureLook look; } Frame;
 
 static bool draw(CVPixelBufferRef buffer, const Frame *frame, bool picture, uint32_t zoom) {
     static uint16_t curve[1024];
@@ -552,7 +578,7 @@ static bool deliver(CameraStream *s, NSString *name, NSDictionary *handlers, NSD
     }
     uint64_t drawn = mach_absolute_time();
     CVBufferSetAttachments(buffer, (__bridge CFDictionaryRef)color_of(format, width, height, number(output[@"ColorSpace"], 0)), kCVAttachmentMode_ShouldPropagate);
-    NSMutableDictionary *metadata = frame_metadata(s, kind, rate, frame->time, s->sent + 1, frame->there ? frame->exposure : 0, buffer, frame->there && frame->camera == Tele && s->about[@"Tele"]);
+    NSMutableDictionary *metadata = frame_metadata(s, kind, rate, frame->time, s->sent + 1, frame, buffer, frame->there && frame->camera == Tele && s->about[@"Tele"]);
     for (NSString *key in @[ @"SettingsID", @"CaptureSettingsID", @"StillImageCaptureType", @"CaptureType" ]) if (still[key]) metadata[key] = still[key];
     CVBufferSetAttachment(buffer, CFSTR("MetadataDictionary"), (__bridge CFTypeRef)metadata, kCVAttachmentMode_ShouldPropagate);
     PixelHandler pixels = handlers[@"PixelBufferHandler"];
@@ -701,6 +727,11 @@ typedef struct {
     uint8_t *half;              /* a large sensor's frame at half the size */
     uint64_t since;             /* started, until the first frame came */
     Calm calm;
+    bool level;                 /* the last look at the exposure left it as it was; a search waits for that, */
+    uint32_t asked;             /* but only so many frames, counted here from the one it was asked for */
+    uint32_t frames;
+    uint32_t aimed;             /* where the lens was sent last */
+    bool begun;
 } Running;
 static void running_end(Running *r) {
     free(r->calm.room), free(r->half);
@@ -722,7 +753,7 @@ static bool running_start(Running *r, int camera, uint64_t exposure) {
         return false;
     }
     *r = (Running){ .camera = camera, .width = (uint32_t)width, .height = (uint32_t)height, .line = (uint32_t)line, .step = (uint32_t)step, .order = start[4] & 255, .turned = start[4] >> 8 & 1,
-        .large = large, .since = mach_absolute_time(), .stride = large ? 0 : (uint32_t)line };
+        .large = large, .since = mach_absolute_time(), .stride = large ? 0 : (uint32_t)line, .aimed = FOCUS_REST };
     if (large) r->half = malloc((size_t)picture_half_line(r->width) * (r->height / 2));
     r->calm = large ? calm_new(r->width / 2, r->height / 2) : calm_new(r->width, r->height);
     IOConnectCallScalarMethod(service.port, AppleCameraExpose, &exposure, 1, NULL, NULL);
@@ -745,6 +776,70 @@ static double seconds_since(uint64_t then) {
     return (double)(mach_absolute_time() - then) * base.numer / base.denom / 1e9;
 }
 
+/* --- focus --- */
+/* The part of the picture iOS wants sharp, in thousandths of what the stream's camera shows; the tele camera shows the middle half of it. */
+static FocusWindow window_of(id value, bool near) {
+    FocusWindow w = { 1000, 1000, 0, 0 };
+    if ([value isKindOfClass:NSArray.class]) for (id one in value) {
+        NSDictionary *d = dictionary(one);
+        int left = number(d[@"hStart"], -1), top = number(d[@"vStart"], -1), width = number(d[@"width"], 0), height = number(d[@"height"], 0);
+        if (left < 0 || top < 0 || width <= 0 || height <= 0 || left + width > 1000 || top + height > 1000 || !number(d[@"weight"], 1)) continue;
+        w.left = MIN(w.left, (uint32_t)left), w.top = MIN(w.top, (uint32_t)top), w.right = MAX(w.right, (uint32_t)(left + width)), w.bottom = MAX(w.bottom, (uint32_t)(top + height));
+    }
+    if (w.right <= w.left || w.bottom <= w.top) return FOCUS_MIDDLE;
+    if (near) {
+        uint32_t *at[] = { &w.left, &w.top, &w.right, &w.bottom };
+        for (int i = 0; i < 4; i++) *at[i] = *at[i] < 250 ? 0 : *at[i] > 750 ? 1000 : *at[i] * 2 - 500;
+        if (w.right < w.left + 60 || w.bottom < w.top + 60) return FOCUS_MIDDLE;
+    }
+    return w;
+}
+/* lens: AppleCameraNext's word about it. streams[chosen] is the one whose camera this is. */
+static void focus_turn(Focus *f, Running *run, Frame *frame, uint64_t lens, NSArray<CameraStream *> *streams, CameraStream *chosen) {
+    const bool there = (lens & 0xffff) != ASTEROIDS_CAMERA_NO_LENS;
+    bool search = false, held = false;
+    int place = -1;
+    id window = nil;
+    for (CameraStream *s in streams) {
+        os_unfair_lock_lock(&s->lock);
+        if (s == chosen) search = s->search, held = s->held, place = s->place, window = s->values[@"AFWindowParams"];
+        s->search = false, s->place = -1, s->taken = s->command;
+        os_unfair_lock_unlock(&s->lock);
+    }
+    run->frames++;
+    frame->place = 128;
+    if (!there) return;
+    if (place >= 0) focus_go(f, focus_of_told(place)), run->begun = true, run->asked = 0;
+    else if (search || !run->begun || run->asked) {
+        run->asked++;
+        if (run->level || run->asked > 30) focus_search(f, !f->found), run->begun = true, run->asked = 0;
+    }
+    f->held = held;
+    /* Once every other frame is enough to watch. */
+    if (run->begun && (focus_busy(f) || (run->frames & 1))) {
+        const bool moved = lens & ASTEROIDS_CAMERA_LENS_MOVED;
+        const FocusWindow w = window_of(window, frame->camera == Tele);
+        const FocusSharp sharp = moved ? (FocusSharp){ 0, 0, 0 } : focus_sharp(&frame->picture, w);
+        __unused const FocusStep step = f->step;
+        __unused const bool ended = focus_frame(f, (uint32_t)lens & 0xffff, moved, sharp);
+#ifdef CAMERA_DEBUG
+        static NSMutableString *way;
+        if (!way) way = [NSMutableString string];
+        if (step != FocusWatches && !moved) [way appendFormat:@" %s%u:%.0f/%.0f", step == FocusWide ? "" : step == FocusNarrow ? "n" : "g", (unsigned)lens & 0xffff, sharp.coarse, sharp.fine];
+        if (ended) {
+            camera_log("camera %d, focus %s at %u, search %u, part %u %u %u %u, light %.0f, exposure %llu:%s", frame->camera, f->found ? "found" : "not found", f->want, f->searches, w.left, w.top, w.right, w.bottom, sharp.light, frame->exposure, way.UTF8String);
+            [way setString:@""];
+        }
+#endif
+        if (!moved) frame->sharp = sharp.fine;
+    }
+    if (run->begun && f->want != run->aimed) {
+        const uint64_t to = run->aimed = f->want;
+        IOConnectCallScalarMethod(service.port, AppleCameraFocus, &to, 1, NULL, NULL);
+    }
+    frame->busy = focus_busy(f) || run->asked, frame->place = focus_told((uint32_t)lens & 0xffff);
+}
+
 static void *pump_thread(__unused void *context) {
     pthread_setname_np("asteroids.camera");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -752,6 +847,7 @@ static void *pump_thread(__unused void *context) {
     static const int most[Cameras] = { 5, 2, 2, 2 };
     static int lost[Cameras];
     static PictureLook looks[Cameras] = { PICTURE_LOOK_FIRST, PICTURE_LOOK_FIRST, PICTURE_LOOK_FIRST, PICTURE_LOOK_FIRST };
+    static Focus focus[Cameras] = { [0 ... Cameras - 1] = { .step = FocusWatches, .want = FOCUS_REST } };
     uint64_t last = 0, judged = 0;
     __unused uint32_t mean = 0;
     Running run = { .camera = NoCamera };
@@ -774,27 +870,29 @@ static void *pump_thread(__unused void *context) {
         /* The stream that was started last decides. */
         bool broken[Cameras];
         int camera = NoCamera;
+        CameraStream *chosen = nil;
         for (int i = 0; i < Cameras; i++) broken[i] = lost[i] >= most[i];
-        for (CameraStream *s in streams) if ((camera = camera_for(s, run.camera, broken)) != NoCamera) break;
+        for (CameraStream *s in streams) if ((camera = camera_for(s, run.camera, broken)) != NoCamera) { chosen = s; break; }
         Frame frame = { .camera = camera };
         if (camera == NoCamera && run.camera != NoCamera) {
             IOConnectCallScalarMethod(service.port, AppleCameraStop, NULL, 0, NULL, NULL);
             running_end(&run);
             camera_log("camera off: only grey pictures wanted");
         }
+        if (camera != run.camera && camera != NoCamera) focus[camera].step = FocusWatches;
         if (camera != run.camera && !running_start(&run, camera, looks[camera].exposure)) {
             lost[camera]++;
             continue;
         }
         if (camera != NoCamera) {
             PictureLook *look = &looks[camera];
-            uint64_t in[2] = { last, 200 }, out[4] = { 0 };
-            uint32_t count = 4;
+            uint64_t in[2] = { last, 200 }, out[5] = { 0 };
+            uint32_t count = 5;
             kern_return_t rc = IOConnectCallScalarMethod(service.port, AppleCameraNext, in, 2, out, &count);
             /* iOS gives a camera ten seconds for its first picture: another one has to come in time. */
             bool late = rc == kIOReturnTimeout && camera != Ultrawide && run.since && seconds_since(run.since) > 7;
             if (rc == kIOReturnTimeout && !late) continue;
-            if (rc || count != 4 || (out[0] + 1) * run.step > service.size) {
+            if (rc || count != 5 || (out[0] + 1) * run.step > service.size) {
                 camera_log("camera %d, next frame: 0x%x", camera, rc);
                 IOConnectCallScalarMethod(service.port, AppleCameraStop, NULL, 0, NULL, NULL);
                 running_end(&run);
@@ -810,14 +908,18 @@ static void *pump_thread(__unused void *context) {
             __unused uint64_t began = mach_absolute_time();
             frame.there = true;
             frame.picture = running_picture(&run, service.frames + out[0] * run.step);
+            frame.exposure = out[3];
+            /* Before the rest: the sooner the lens moves, the less of the next frame shows it. */
+            focus_turn(&focus[camera], &run, &frame, out[4], streams, chosen);
             if (run.calm.room) calm_frame(&run.calm, &frame.picture, out[3]);
             __unused uint64_t work = mach_absolute_time() - began;
-            frame.exposure = out[3];
             frame.time = CMClockMakeHostTimeFromSystemUnits(out[2]);
-            if (last >= judged + 3) {
+            /* The exposure stays during a search: a brighter picture is a sharper one, by the numbers. */
+            if (last >= judged + 3 && !focus_busy(&focus[camera])) {
                 uint64_t before = look->exposure;
                 picture_judge(&frame.picture, frame.exposure, look, &mean);
                 if (look->exposure != before) IOConnectCallScalarMethod(service.port, AppleCameraExpose, &look->exposure, 1, NULL, NULL);
+                run.level = look->exposure == frame.exposure;
                 judged = last;
             }
             frame.look = *look;
@@ -826,6 +928,7 @@ static void *pump_thread(__unused void *context) {
 #endif
         } else {
             usleep(33000);
+            for (CameraStream *s in streams) { os_unfair_lock_lock(&s->lock); s->search = false, s->taken = s->command; os_unfair_lock_unlock(&s->lock); }
             frame.time = CMClockGetTime(CMClockGetHostTimeClock());
         }
         for (CameraStream *s in streams) deliver_all(s, &frame);
@@ -859,7 +962,7 @@ static void test_alone(NSArray<NSDictionary *> *list) {
         for (NSDictionary *about in list) for (int near = 0; near <= (about[@"Tele"] ? 1 : 0); near++, from += 10) {
             CameraStream *s = [CameraStream new];
             s->lock = OS_UNFAIR_LOCK_INIT, s->about = about, s->kinds = about[@"Formats"], s->outputs = default_outputs(), s->last = kCMTimeInvalid;
-            s->values = [@{ @"ZoomFactor": near ? @2 : @1 } mutableCopy], s->stills = [NSMutableArray array];
+            s->values = [@{ @"ZoomFactor": near ? @2 : @1 } mutableCopy], s->stills = [NSMutableArray array], s->place = -1;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, from * (int64_t)NSEC_PER_SEC), queue, ^{
                 camera_log("test without an app: %s, zoom %d", [about[@"Name"] UTF8String], near + 1);
                 pump_set(s, true);
@@ -942,7 +1045,7 @@ static OSStatus stream_attach(Object object, CMSampleBufferRef sample, __unused 
     os_unfair_lock_unlock(&s->lock);
     CMTime time = CMSampleBufferGetPresentationTimeStamp(sample);
     if (!CMTIME_IS_NUMERIC(time)) time = CMClockGetTime(CMClockGetHostTimeClock());
-    CMSetAttachment(sample, CFSTR("MetadataDictionary"), (__bridge CFTypeRef)frame_metadata(s, kind, 30, time, s->sent, 0, buffer, false), kCMAttachmentMode_ShouldPropagate);
+    CMSetAttachment(sample, CFSTR("MetadataDictionary"), (__bridge CFTypeRef)frame_metadata(s, kind, 30, time, s->sent, NULL, buffer, false), kCMAttachmentMode_ShouldPropagate);
     return noErr;
 }
 static OSStatus stream_prepare(__unused Object object) { return noErr; }
@@ -1036,7 +1139,7 @@ OSStatus ISPCaptureDeviceCreate(CFAllocatorRef allocator, __unused CFDictionaryR
             CameraStream *s = [CameraStream new];
             s->lock = OS_UNFAIR_LOCK_INIT;
             s->about = about, s->kinds = about[@"Formats"], s->outputs = default_outputs(), s->last = kCMTimeInvalid;
-            s->values = [NSMutableDictionary dictionary], s->stills = [NSMutableArray array];
+            s->values = [NSMutableDictionary dictionary], s->stills = [NSMutableArray array], s->place = -1;
             NSMutableArray *formats = [NSMutableArray array];
             for (NSDictionary *kind in s->kinds) [formats addObject:format_entry(kind, about) ?: @{}];
             s->formats = formats;

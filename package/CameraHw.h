@@ -73,9 +73,10 @@ struct camera_state {
     uint32_t phy[9], alive;                           /* without pictures: the PHY's states, common then lanes; the sensor's frame counter and mode */
     uint32_t iova, waited, exposure;                  /* exposure: as in camera_expose() */
     uint32_t lines, gain;
+    uint32_t lens, lens_error;                        /* where the lens is, LensNone without one; and why there is none */
     uint32_t mean[3];
     char bars[9];                                     /* what the test picture's eight bars are: WYCGMRBK when all is right */
-    bool has_picture, bus_up, module_up, clocks_up, streaming;
+    bool has_picture, bus_up, module_up, clocks_up, streaming, lens_up;
     uint16_t small[CAMERA_ROWS][CAMERA_COLUMNS][3];
 };
 
@@ -88,6 +89,10 @@ void camera_ask(const struct camera_io *io, struct camera_state *s, unsigned slo
 int camera_look(const struct camera_io *io, struct camera_state *s);    /* 1: all that was asked for is there; 0: not yet; else an error */
 /* In units of 6.4 us, in sixteenths of the gain, for every camera. */
 int camera_expose(const struct camera_io *io, struct camera_state *s, uint32_t exposure);
+/* The lens of the main and the tele camera: 0 to LensMost, and LensRest is where it is without current. One step of the way there; true: it has
+ * arrived, or there is no lens that moves. camera_open() leaves it at rest, and it goes back there before its power goes off. */
+enum {LensRest = 512, LensMost = 1023, LensNone = 0xffff};
+bool camera_lens(const struct camera_io *io, struct camera_state *s, uint32_t to);
 void camera_close(const struct camera_io *io, struct camera_state *s);
 /* Log rows: 0 when index is past the last. */
 int camera_row(const struct camera_state *s, unsigned index, char *out, size_t cap);

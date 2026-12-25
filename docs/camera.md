@@ -41,8 +41,11 @@ Go up one number at a time and look at the `[camera]` rows first:
 - `package/QcomCamCci.c`: the cameras' I2C, from UniXNU's QcomCamera.
 - The regulator chips' bus is driven by hand over two pins, since its engine is shared with other processors.
 
+- The main and the tele camera each have a motor for the lens (AW86016, 0x0c on the sensor's bus; 3.1 V and 2.8 V from output 5 of their regulator
+  chip). 512 of 0 to 1023 is where the lens is without current.
+
 Voltages, pins and order come from the phone's stock devicetree; a voltage is read back before it is switched on. Never written: the
-calibration memories (EEPROM), the lens drives and the stabiliser. The flash LED is not touched.
+calibration memories (EEPROM) and the stabiliser. The flash LED is not touched.
 
 The ultrawide camera's settings are in `package/CameraHw.c`. Those of the other three sensors are the phone maker's and not in this repository.
 Copy them once from the phone's vendor partition:
@@ -107,6 +110,29 @@ The frames of the large sensors are made half as wide and high first, which also
 A video is silent: there is no driver for the microphones, and iOS stops the camera when it cannot start one (`unable to make session active`,
 561145203, seen as a video mode that stays at its first picture). `hal/CameraHooks.m` takes the sound out of the session.
 
+### Focus
+
+Only the main and the tele camera have a lens that moves. On the phone (2026-12-25) both lenses moved, and the search ended at the top of a clear curve:
+a room at 394 to 399 with the main camera and at 513 to 521 with the tele camera, something else at 751 with the main one. A tap did not
+search at first (see below); since the correction tap to focus works on the phone with both cameras.
+
+- The kernel moves it at most 128 steps a picture, puts it at 512 at the start and back there before its power goes off. When the motor does not answer,
+  the camera goes on without it (`lens ffff (error)` in the third `[camera]` row). `AppleCameraNext` tells where the lens was for a picture, and
+  whether it moved then.
+- The plug-in searches by contrast (`hal/CameraFocus.h`): wide steps around the last place, or along the whole way when it has none, then narrow ones
+  around the best. The sensors' phase pixels and the maker's calibration (in the EEPROM) are not used. A search takes one to two seconds; the
+  exposure stands still meanwhile, so a search waits until it is right, but not longer than 30 frames. The first one on the phone did not wait, and
+  searched a dark picture for three seconds.
+- It searches when a camera starts, when the picture has become another one and is still, and when iOS asks (`FocusNow`, a tap) in the part iOS names
+  (`AFWindowParams`). `LockAFNow`, `ContinuousAutoFocusNow` and `ManualFocusNow` work too.
+- For a tap CMCapture sends `LockAFNow`, the window and then `FocusNow`, the last only when the camera also has the property `AutoFocusNow`. Without it
+  a tap locks the focus and is reported as done.
+- CMCapture's own search is not used. It takes a search as ended when a frame's metadata has `FocusPeakSumArray`, an `AFStatus` other than 2, `AFStable`
+  and the request's number as `FocusNowCommandID`. iOS counts lens positions from 0 (far) to 255 (near); that the motor's higher numbers are the
+  near ones is an assumption.
+
+Built with `CAMERA_DEBUG=1`, the log has a line for each search, with the contrast at every place it looked at.
+
 Zoom is iOS's work: it takes the zoom a frame already has from the frame's `ZoomFactor` label, which the plug-in sets only for the tele camera, and
 crops the rest itself.
 A plug-in that cropped without the label would zoom twice.
@@ -130,5 +156,5 @@ The plug-in's interface and what iOS expects of it are from [Mrioosts/UniXNU-fux
 Video: the only encoder is iOS's software one (VCPHEVC), which is far too slow for these pictures on all cores. When a recording ends it has more than
 ten seconds of work left, and iOS starts cameracaptured again; the video is lost.
 
-The microphones, focus (the main and the tele camera have a lens that moves; it stays where it rests, so they may be out of focus), the flash, the sensors' full
+The microphones, the flash, the sensors' full
 resolution, and pictures made on the GPU or the OPE instead of the CPU.

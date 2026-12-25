@@ -51,7 +51,7 @@ stays busy (the big cores at 85–90% over a boot); what keeps them busy is not 
   the signal bars. **Calls, emergency calls among them, texts and mobile data do not work.** Its storage is served from copies in
   memory; nothing is written to flash. It runs beside Wi-Fi. Off by default.
 - Cameras (2026-12-25): with `camera=6 disable-jobs=com.apple.none` (off by default) iOS's Camera app shows live pictures from all four cameras:
-  0.5x ultrawide, 1x main, 2x tele, and front. No focus and no sound; video does not record yet. `docs/camera.md`.
+  0.5x ultrawide, 1x main, 2x tele, and front. Main and tele focus, by themselves and by a tap; no sound; video does not record yet. `docs/camera.md`.
 - Bluetooth (2026-11-14): the WCN6750 through sheng's QcaBluetooth (`drivers/QcaBluetooth`), firmware read from the
   `bluetooth_a/b` partition, iOS 27 only: the controller starts and scanning works. Pairing, Bluetooth audio and sleep/wake
   are untested.

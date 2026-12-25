@@ -29,7 +29,8 @@ static const char *current = "";
 static struct {
     unsigned level = 5;
     unsigned quietAfter = 0;      // the camera stops after so many frames
-    bool noChip, noMove, stuckClock, noRails, gccStuck, noLock, noWide, noTele, otherId, silent, tall, smmuBusy, swapped, badVoltage, overload, noMain, quietLarge, noSettings, badSettings, littleMemory;
+    bool noChip, noMove, stuckClock, noRails, gccStuck, noLock, noWide, noTele, otherId, silent, tall, smmuBusy, swapped, badVoltage, overload, noMain, quietLarge, noLens, noLensPower, noSettings, badSettings, littleMemory;
+    unsigned lensDies = 0;        // after so many words from us
     unsigned link;         // the set of values the link of three wires works with
     double light = 1;      // of the scene
 } is;
@@ -149,6 +150,7 @@ static bool reach(unsigned w, uint32_t at = 0) {         // a register that answ
 }
 
 // ---- the regulator chips, and their bus ----
+static void watchLenses();
 struct Chip {bool out; uint8_t address, reg[32]; uint64_t since;};
 static Chip chip[2];
 int pmicGpio(unsigned gpio, bool high) {
@@ -194,7 +196,8 @@ static void busEdge() {
                     if (wire.at == 0x12) {CHECK(wire.byte == 2); if (!is.noMove) wire.to->address = 0x61;}
                     else {
                         CHECK(wire.at == 3 || (wire.at >= 4 && wire.at <= 10));
-                        wire.to->reg[wire.at & 31] = is.badVoltage && wire.at > 3 ? 0xff : is.overload && wire.at == 3 ? 0x80 : (uint8_t)wire.byte;
+                        wire.to->reg[wire.at & 31] = is.badVoltage && wire.at > 3 ? 0xff : is.overload && wire.at == 3 ? 0x80 : is.noLensPower && wire.at == 3 ? (uint8_t)(wire.byte & ~0x10) : (uint8_t)wire.byte;
+                        watchLenses();
                     }
                     ++wire.at;
                 }
@@ -216,12 +219,13 @@ static Sensor sensor[Cameras];
 static const struct {
     uint8_t address, engine, bus, clockPin, clock, resetPin; uint16_t id;
     struct {uint8_t chip, output; uint16_t mv;} rail[4];
+    struct {uint8_t chip, output; uint16_t mv;} motor;
     unsigned width, height; double line_us; unsigned lines; bool trios, red2; uint8_t settle; uint32_t rx;
 } kind[Cameras] = {
-    {0x1a, 1, 1, 86, 3, 43, 0x0355, {{1, 4, 2700}, {0, 4, 1804}, {1, 2, 1200}, {}}, 1600, 1200, 6.4, 5224, false, false, 0x16, 3 | 0x3210 << 4 | 4 << 20},
-    {0x2d, 1, 0, 85, 2, 42, 0x38e5, {{0, 4, 1804}, {1, 1, 1000}, {1, 3, 2204}, {}}, 4096, 3072, 6.872, 4844, true, false, 23, 2 | 0x210 << 4 | 3 << 20 | 1 << 24},
-    {0x10, 0, 0, 83, 0, 40, 0x08e9, {{0, 4, 1804}, {0, 1, 1048}, {0, 3, 2804}, {0, 6, 3004}}, 4080, 3072, 5.093, 6528, true, false, 26, 2 | 0x210 << 4 | 1 << 20 | 1 << 24},
-    {0x3d, 0, 1, 84, 1, 41, 0x4841, {{0, 4, 1804}, {0, 2, 1056}, {0, 7, 2804}, {}}, 3280, 2464, 6.478, 5142, false, false, 20, 3 | 0x3210 << 4 | 2 << 20},
+    {0x1a, 1, 1, 86, 3, 43, 0x0355, {{1, 4, 2700}, {0, 4, 1804}, {1, 2, 1200}, {}}, {}, 1600, 1200, 6.4, 5224, false, false, 0x16, 3 | 0x3210 << 4 | 4 << 20},
+    {0x2d, 1, 0, 85, 2, 42, 0x38e5, {{0, 4, 1804}, {1, 1, 1000}, {1, 3, 2204}, {}}, {1, 5, 2804}, 4096, 3072, 6.872, 4844, true, false, 23, 2 | 0x210 << 4 | 3 << 20 | 1 << 24},
+    {0x10, 0, 0, 83, 0, 40, 0x08e9, {{0, 4, 1804}, {0, 1, 1048}, {0, 3, 2804}, {0, 6, 3004}}, {0, 5, 3100}, 4080, 3072, 5.093, 6528, true, false, 26, 2 | 0x210 << 4 | 1 << 20 | 1 << 24},
+    {0x3d, 0, 1, 84, 1, 41, 0x4841, {{0, 4, 1804}, {0, 2, 1056}, {0, 7, 2804}, {}}, {}, 3280, 2464, 6.478, 5142, false, false, 20, 3 | 0x3210 << 4 | 2 << 20},
 };
 static unsigned word(const Sensor &s, unsigned at) {auto f = [&](unsigned a) {auto i = s.reg.find(a); return i == s.reg.end() ? 0u : i->second;}; return f(at) << 8 | f(at + 1);}
 static bool powered(unsigned which) {
@@ -231,6 +235,7 @@ static bool powered(unsigned which) {
         double want = 0;
         for (auto &r : k.rail) if (r.mv && r.chip == c && r.output == o) want = r.mv;
         if (want && volts(c, o) != want) power = false;
+        if (k.motor.mv && k.motor.chip == c && k.motor.output == o) {CHECK(!volts(c, o) || volts(c, o) == k.motor.mv); continue;}
         if (!want && volts(c, o)) only = false;
     }
     const uint32_t c = get(Tlmm, k.resetPin * 0x1000u);
@@ -239,6 +244,35 @@ static bool powered(unsigned which) {
     CHECK(!released || only);                                     // one camera at a time
     const bool clock = (get(Tlmm, k.clockPin * 0x1000u) >> 2 & 15) == 1 && runs(0x1801c + k.clock * 0x20, 0x18004 + k.clock * 0x20, 19.2);
     return power && released && clock;
+}
+// The lenses' motors: what they need before the first move, never more than a step at once, and at rest before the power goes.
+struct Lens {bool on; uint64_t since; unsigned words, at, moves, least, most;};
+static Lens lens[Cameras];
+static void watchLenses() {
+    for (unsigned i = 0; i < Cameras; ++i) if (kind[i].motor.mv) {
+        const bool on = volts(kind[i].motor.chip, kind[i].motor.output) == kind[i].motor.mv;
+        if (on && !lens[i].on) {CHECK(sensor[i].alive); lens[i] = {true, now_us, 0, 512, 0, 512, 512};}
+        if (!on && lens[i].on) CHECK(sensor[i].alive && (lens[i].at == 512 || is.lensDies));
+        lens[i].on = on;
+    }
+}
+static bool toLens(unsigned which, const uint8_t *b, unsigned n) {
+    static const uint8_t first[3][2] = {{2, 2}, {6, 0x40}, {7, 0x62}};
+    Lens &l = lens[which];
+    CHECK(kind[which].motor.mv && l.on && now_us - l.since >= 2000);
+    if (is.noLens || (is.lensDies && l.words >= is.lensDies)) return false;
+    if (l.words < 3) CHECK(n == 2 && b[0] == first[l.words][0] && b[1] == first[l.words][1]);
+    else {
+        const unsigned to = n == 3 ? b[1] << 8 | b[2] : 9999;
+        CHECK(n == 3 && b[0] == 3 && to <= 1023 && std::abs((int)to - (int)l.at) <= 128);
+        if (l.words == 3) CHECK(to == 512);
+        l.at = to;
+        l.least = std::min(l.least, to);
+        l.most = std::max(l.most, to);
+        ++l.moves;
+    }
+    ++l.words;
+    return true;
 }
 static void watchCameras() {
     for (unsigned i = 0; i < Cameras; ++i) {
@@ -266,7 +300,7 @@ static void cciStart(unsigned e, uint32_t v) {
         CHECK(to < 0x50 || to > 0x57);                             // the EEPROMs
         unsigned which = 0;
         while (kind[which].engine != e || kind[which].bus != m) ++which;
-        CHECK(to == kind[which].address);
+        CHECK(to == kind[which].address || (to == 0x0c && !q));
         Sensor &s = sensor[which];
         const bool here = s.alive && now_us - s.since > 10000 && !(which == CameraUltrawide ? is.noWide : which == CameraTele ? is.noTele : which == CameraMain && is.noMain);
         if (!here) {put(Cci, 0xc0c, 1u << (27 + 2 * m + q)); continue;}
@@ -283,6 +317,7 @@ static void cciStart(unsigned e, uint32_t v) {
             for (size_t i = 1; i < w.size() - 1; ++i) for (unsigned k = 0; k < 4; ++k) b.push_back((uint8_t)(w[i] >> 8 * k));
             const unsigned n = b[0] >> 4;
             CHECK((b[0] & 15) == 9 && n >= 2 && n + 1 <= b.size() && w.back() == 0x108);
+            if (to == 0x0c) {put(Cci, 0xc0c, toLens(which, &b[1], n) ? 1u << (12 * m + 4) : 1u << (27 + 2 * m)); continue;}
             at[m] = b[1] << 8 | b[2];
             static uint64_t before;                              // the pause of the pretended settings
             if (which && n > 2 && at[m] == 0x5000) before = now_us;
@@ -581,8 +616,8 @@ template <class Set, class Then> static void test(const char *name, Set set, The
 int main(int argc, char **argv) {
     const auto as = [] {};
     static int me, other;
-    static uint64_t got[4], shape[5];
-    CHECK(camera_rail_code(4, 1804) == 55 && camera_rail_code(4, 2700) == 167 && camera_rail_code(3, 2204) == 105 && camera_rail_code(1, 1000) == 124 && camera_rail_code(2, 1200) == 149);
+    static uint64_t got[5], shape[5];
+    CHECK(camera_rail_code(4, 1804) == 55 && camera_rail_code(4, 2700) == 167 && camera_rail_code(3, 2204) == 105 && camera_rail_code(1, 1000) == 124 && camera_rail_code(2, 1200) == 149 && camera_rail_code(5, 3100) == 217 && camera_rail_code(5, 2804) == 180);
     CHECK(camera_rail_code(2, 1804) < 0 && camera_rail_code(4, 3300) < 0 && camera_rail_code(8, 1804) < 0 && camera_rail_code(4, 1800) < 0);
     CHECK(camera_settle(360000000, 300000000) == 0x16);
     test("nothing asked", [] {is.level = 0;}, [](Result) {CHECK(rows.empty() && !written_any);});
@@ -691,6 +726,62 @@ int main(int argc, char **argv) {
         char row[512];
         CHECK(asteroids_camera_row(0, row, sizeof row) > 0 && strstr(row, "wanted 0 camera 0 open 0 starts 8 err 0"));
     });
+    // The lens: where it goes, how a frame tells, and that a camera without one is as good as before.
+    static const auto next = [&](uint64_t last) {
+        int rc;
+        while ((rc = asteroids_camera_next(&me, last, 100, got)) == 1) CHECK(now_us < 60000000);
+        CHECK(!rc);
+        return got[1];
+    };
+    test("the lenses", [] {is.level = 6;}, [&](Result) {
+        for (unsigned which : {2u, 1u, 2u, 0u, 1u, 3u}) {
+            CHECK(!asteroids_camera_start(&me, which, shape));
+            const Lens &l = lens[which];
+            uint64_t last = next(next(next(0)));
+            if (!kind[which].motor.mv) {CHECK(got[4] == ASTEROIDS_CAMERA_NO_LENS && !asteroids_camera_focus(&me, 700)); last = next(last); CHECK(got[4] == ASTEROIDS_CAMERA_NO_LENS); continue;}
+            CHECK(got[4] == 512 && l.at == 512 && l.moves == 1);
+            for (unsigned to : {560u, 130u, 1023u, 5000u, 0u, 512u, 700u}) {
+                CHECK(!asteroids_camera_focus(&me, to));
+                const unsigned want = std::min(to, 1023u);
+                unsigned frames = 0;
+                while (got[4] != want && ++frames < 20) {
+                    last = next(last);
+                    CHECK((got[4] & 0xffff) <= 1023 && (got[4] & ~0xffffu) <= ASTEROIDS_CAMERA_LENS_MOVED);
+                    if (got[4] == want) CHECK(l.at == want);
+                }
+                CHECK(got[4] == want && frames <= 11);
+                const unsigned moves = l.moves;
+                last = next(next(last));
+                CHECK(got[4] == want && l.moves == moves);
+            }
+            CHECK(l.least == 0 && l.most == 1023 && asteroids_camera_focus(&other, 3) == -ENXIO);
+        }
+        CHECK(!asteroids_camera_start(&me, 2, shape));
+        CHECK(!asteroids_camera_focus(&me, 900));
+        for (uint64_t i = 0, last = 0; i < 6; ++i) last = next(last);
+        asteroids_camera_stop(&me);
+        others();
+        CHECK(!lens[1].on && !lens[2].on && lens[2].at == 512 && lens[2].most == 900);
+    });
+    for (unsigned how = 0; how < 3; ++how) {
+        static unsigned kept;
+        kept = how;
+        test(how == 0 ? "no lens" : how == 1 ? "no power for the lens" : "the lens stops", [] {is.level = 6; is.noLens = kept == 0; is.noLensPower = kept == 1; is.lensDies = kept == 2 ? 6 : 0;}, [&](Result) {
+            for (unsigned which : {2u, 1u}) {
+                CHECK(!asteroids_camera_start(&me, which, shape));
+                uint64_t last = next(0);
+                CHECK((got[4] == ASTEROIDS_CAMERA_NO_LENS) == (kept != 2) && !asteroids_camera_focus(&me, 200));
+                for (unsigned i = 0; i < 8; ++i) last = next(last);
+                CHECK(got[4] == ASTEROIDS_CAMERA_NO_LENS);
+                char row[512];
+                CHECK(asteroids_camera_row(3, row, sizeof row) > 0 && strstr(row, "lens ffff (") && !strstr(row, "lens ffff (0)"));
+                pictures(which, 5);
+            }
+            asteroids_camera_stop(&me);
+            others();
+            CHECK(!lens[1].on && !lens[2].on);
+        });
+    }
     static const auto refused = [&](unsigned which) {
         int rc;
         CHECK(!asteroids_camera_start(&me, which, shape));

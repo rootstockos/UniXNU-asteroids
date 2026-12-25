@@ -17,9 +17,11 @@ static int bad;
 /* --- the service --- */
 enum { STEP = 0xf00000 };
 static uint8_t *frames, *scene[4];
+static uint64_t lit_;           /* the frame at the start, or when the exposure was changed last */
+static bool sought_;            /* the lens was sent somewhere since the start */
 static _Atomic uint64_t number_, exposure_ = 32000, starts, stops, quiet, exposed;
 static _Atomic bool on;
-static _Atomic int camera_ = -1, dead = -1, silent = -1, used[4];    /* the one that runs, one that does not start, one that gives nothing */
+static _Atomic int camera_ = -1, dead = -1, silent = -1, used[4], lens_ = 512, aim_ = 512, depth_;    /* the one that runs, one that does not start, one that gives nothing */
 static const struct { uint32_t width, height, line, colours; } shape[4] = { { 1600, 1200, 2000, 0 }, { 4096, 3072, 5120, 2 }, { 4080, 3072, 5104, 1 }, { 3280, 2464, 4112, 258 } };
 #undef IOServiceGetMatchingService
 /* The middle half is brighter than the edge; of the front camera, the sensor's lower half is dark. */
@@ -30,6 +32,17 @@ static void fill(uint8_t *f, int which, int level) {
         if (which == 3) middle = y < h / 2 + 200;
         uint8_t *p = f + (size_t)y * shape[which].line + x * 5; p[0] = p[1] = p[2] = p[3] = (uint8_t)(16 + (middle ? level : level / 4)), p[4] = 0;
     }
+}
+/* The main camera's part around the middle, as sharp as the lens is near depth_. */
+static void sharpen(uint8_t *f) {
+    static uint8_t rows[2][5120];
+    const int off = abs(lens_ - depth_) / 4, size = 64;
+    for (int i = 0; i < 2; i++) for (int x = 0; x < 1020; x++) {
+        const int at = x % size, edge = at < size / 2 ? at : size - at, side = (x / size + i) & 1;
+        const float part = off ? fminf(1, .5f + .5f * (float)edge / (float)off) : 1, v = 60 + (side ? 40 : -40) * (2 * part - 1);
+        uint8_t *p = rows[i] + x * 5; p[0] = p[1] = p[2] = p[3] = (uint8_t)(16 + v), p[4] = 0;
+    }
+    for (int y = 800; y < 2272; y++) memcpy(f + (size_t)y * shape[2].line, rows[y / 256 & 1], 5100);
 }
 io_service_t test_get(mach_port_t m, CFDictionaryRef d) { (void)m; CFRelease(d); return 77; }
 kern_return_t test_open(io_service_t s, task_port_t t, uint32_t k, io_connect_t *c) { (void)s; (void)t; (void)k; *c = 78; return 0; }
@@ -52,17 +65,25 @@ kern_return_t test_scalar(mach_port_t c, uint32_t sel, const uint64_t *in, uint3
         int which = (int)in[0];
         CHECK(n == 1 && *m == 5 && which < 4 && which != camera_, "started twice");
         if (which == dead) return kIOReturnError;
-        starts += !on, on = true, camera_ = which, used[which]++, exposure_ = 16000;
+        starts += !on, on = true, camera_ = which, lens_ = aim_ = 512, used[which]++, exposure_ = 16000, lit_ = number_, sought_ = false;
         for (int i = 0; i < 3; i++) memcpy(frames + i * STEP, scene[which], (size_t)shape[which].line * shape[which].height);
         out[0] = shape[which].width, out[1] = shape[which].height, out[2] = shape[which].width / 4 * 5, out[3] = STEP, out[4] = shape[which].colours; return 0;
     }
     case AppleCameraStop: CHECK(on, "stopped twice"); on = false, camera_ = -1, stops++; return 0;
-    case AppleCameraExpose: CHECK(n == 1 && in[0] >= PICTURE_EXPOSURE_MIN && in[0] <= PICTURE_EXPOSURE_MAX, "exposure %llu", in[0]); exposure_ = in[0]; exposed++; return 0;
+    case AppleCameraExpose: CHECK(n == 1 && in[0] >= PICTURE_EXPOSURE_MIN && in[0] <= PICTURE_EXPOSURE_MAX, "exposure %llu", in[0]); exposure_ = in[0]; exposed++; lit_ = number_; return 0;
+    case AppleCameraFocus: CHECK(n == 1 && on && (camera_ == 1 || camera_ == 2) && in[0] >= 208 && in[0] <= 960, "focus %llu of %d", in[0], camera_);
+        CHECK(sought_ || number_ >= lit_ + 3, "a search %llu frames after a change of the exposure", number_ - lit_); sought_ = true; aim_ = (int)in[0]; return 0;
     case AppleCameraNext:
-        CHECK(n == 2 && *m == 4 && on, "next %u %u", n, *m);
+        CHECK(n == 2 && *m == 5 && on, "next %u %u", n, *m);
         if (camera_ == silent) { usleep((useconds_t)in[1] * 1000); return kIOReturnTimeout; }
         if (quiet) { quiet--; usleep(20000); return quiet % 2 ? kIOReturnTimeout : kIOReturnError; }
         usleep(8000);
+        {
+            const int was = lens_;
+            lens_ = aim_ > lens_ + 128 ? lens_ + 128 : aim_ < lens_ - 128 ? lens_ - 128 : aim_;
+            out[4] = camera_ == 1 || camera_ == 2 ? (uint64_t)lens_ | (lens_ != was ? ASTEROIDS_CAMERA_LENS_MOVED : 0) : ASTEROIDS_CAMERA_NO_LENS;
+            if (depth_ && camera_ == 2) sharpen(frames + (number_ + 1) % 3 * STEP);
+        }
         number_++; out[0] = number_ % 3, out[1] = number_, out[2] = mach_absolute_time(), out[3] = exposure_; return 0;
     }
     CHECK(0, "selector %u", sel); return kIOReturnBadArgument;
@@ -130,7 +151,7 @@ int main(int argc, char **argv) {
             CHECK([get(o, @"VideoOutputConfigurations", 0)[@"Metadata"][@"SkyMaskConfiguration"][@"Width"] intValue] == 256, "defaults");
         }
         /* A preview from two cameras at a time, a pool each. */
-        static _Atomic int seen[3], wrong; static double level, corner[3], centre[3], zoomed[3]; static CMTime before[3];
+        static _Atomic int seen[3], wrong; static double level, corner[3], centre[3], zoomed[3]; static _Atomic int status[3], stable[3], ended[3], place[3]; static CMTime before[3];
         static const uint32_t formats[] = { PICTURE_420F, PICTURE_420V, PICTURE_BGRA };
         void (^taker)(CVPixelBufferRef, CMTime) = nil;
         NSMutableArray *pools = [NSMutableArray array];
@@ -157,6 +178,8 @@ int main(int argc, char **argv) {
                 CVPixelBufferUnlockBaseAddress(b, 1);
                 if (!i) { CVPixelBufferLockBaseAddress(b, 1); level = *(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(b, 0); CVPixelBufferUnlockBaseAddress(b, 1); }
                 zoomed[i] = [m[@"ZoomFactor"] doubleValue];
+                if ([m[@"FocusPeakSumArray"] count] != 16 || !m[@"AFStatus"] || !m[@"AFStable"]) wrong++;
+                status[i] = [m[@"AFStatus"] intValue], stable[i] = [m[@"AFStable"] intValue], ended[i] = status[i] == 2 ? 0 : [m[@"FocusNowCommandID"] intValue], place[i] = [m[@"LogicalFocusLensPosition"] intValue];
                 seen[i]++;
             };
             void (^sample)(CMSampleBufferRef) = ^(CMSampleBufferRef b) { if (!CMGetAttachment(b, CFSTR("MetadataDictionary"), NULL)) wrong++; take(CMSampleBufferGetImageBuffer(b), CMSampleBufferGetPresentationTimeStamp(b)); };
@@ -214,6 +237,26 @@ int main(int argc, char **argv) {
         /* From 2x on the tele camera, whose frames say that they are near; a little less and it stays, less and it goes. */
         set(a, @"ZoomFactor", @1.9); SHOWS(2, "1.9x"); set(a, @"ZoomFactor", @2); SHOWS(1, "2x"); CHECK(zoomed[0] == 2, "no label");
         set(a, @"ZoomFactor", @1.95); SHOWS(1, "1.95x"); set(a, @"ZoomFactor", @1.7); SHOWS(2, "1.7x"); CHECK(!zoomed[0], "still a label");
+        /* The focus: it finds the place by itself, then for a request, whose number comes with the first frame after it; held, by hand and free again. */
+#define UNTIL(c) do { int left = 2000; while (!(c) && left--) usleep(10000); CHECK(c, "status %d, ended %d, lens %d of %d, place %d", status[0], ended[0], lens_, depth_, place[0]); } while (0)
+#define FRAMES(n) do { const int from = seen[0]; int left = 2000; while (seen[0] < from + (n) && left--) usleep(10000); } while (0)
+        RUN(a, stop); usleep(100000); depth_ = 610; set(a, @"ZoomFactor", @1); status[0] = 0;
+        /* Without AutoFocusNow a tap only locks: CMCapture sends LockAFNow and never the FocusNow after it (2026-12-25, on the phone). */
+        NSDictionary *has = get(a, @"SupportedPropertiesDictionary", 0);
+        CHECK(has[@"AutoFocusNow"] && has[@"FocusNow"] && has[@"LockAFNow"], "no search for a tap");
+        set(a, @"FocusNow", @{ @"LockAfterFocus": @NO, @"CommandID": @1 }); RUN(a, start);
+        UNTIL(status[0] == 2); UNTIL(status[0] == 1); CHECK(abs(lens_ - depth_) < 8 && stable[0] && ended[0] == 1, "found %d", lens_);
+        CHECK(abs(place[0] - (lens_ - 208) * 255 / 752) <= 1, "told %d for %d", place[0], lens_);
+        set(a, @"AFWindowParams", @[ @{ @"hStart": @350, @"vStart": @350, @"width": @200, @"height": @200, @"weight": @1 } ]);
+        set(a, @"LockAFNow", nil); set(a, @"FocusNow", @{ @"LockAfterFocus": @YES, @"CommandID": @77 });
+        UNTIL(status[0] == 2); CHECK(!ended[0] && !stable[0], "too early"); UNTIL(ended[0] == 77); CHECK(abs(lens_ - depth_) < 8, "asked for, %d", lens_);
+        depth_ = 300; FRAMES(60); CHECK(abs(lens_ - 610) < 8 && status[0] == 1, "locked, %d", lens_);
+        set(a, @"ContinuousAutoFocusNow", nil); UNTIL(abs(lens_ - 300) < 8 && status[0] == 1);
+        set(a, @"ManualFocusNow", @255); UNTIL(lens_ == 960 && place[0] == 255); FRAMES(60); CHECK(lens_ == 960, "by hand %d", lens_);
+        set(a, @"FocusNow", @{ @"LockAfterFocus": @NO, @"CommandID": @78 }); UNTIL(ended[0] == 78 && abs(lens_ - 300) < 8);
+        /* A camera whose lens stays where it is answers at once. */
+        RUN(front, start); SHOWS(3, "front for the focus"); set(front, @"FocusNow", @{ @"CommandID": @5 }); UNTIL(ended[2] == 5); CHECK(place[2] == 128, "%d", place[2]); RUN(front, stop);
+        depth_ = 0; usleep(100000);
         /* A tele camera that does not work, then no main one: the next best. */
         dead = 1; set(a, @"ZoomFactor", @3); SHOWS(2, "3x without the tele camera"); CHECK(!zoomed[0], "a label for the main one"); RUN(a, stop); usleep(200000);
         set(a, @"ZoomFactor", @1); silent = 2; RUN(a, start); usleep(7000000); SHOWS(0, "1x without the main camera");
