@@ -665,8 +665,9 @@ static int audio_plays_sysctl SYSCTL_HANDLER_ARGS {
 	if (!d) {
 		return ENOTSUP;
 	}
-	char text[900];
-	const int n = audio_plays_text((const ShengAudioVolume *)((const uint8_t *)d - SHENG_AUDIO_DIAG_OFFSET + SHENG_AUDIO_VOLUME_OFFSET), text, sizeof text);
+	char text[1700];
+	const uint8_t *page = (const uint8_t *)d - SHENG_AUDIO_DIAG_OFFSET;
+	const int n = audio_plays_text((const ShengAudioVolume *)(page + SHENG_AUDIO_VOLUME_OFFSET), (const ShengAudioTiming *)(page + SHENG_AUDIO_TIMING_OFFSET), text, sizeof text);
 	return req->newptr ? EPERM : SYSCTL_OUT(req, text, (size_t)n + 1);
 }
 

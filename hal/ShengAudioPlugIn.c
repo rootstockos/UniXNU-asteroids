@@ -20,8 +20,9 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <os/lock.h>
 #include <os/log.h>
-#include "ShengAudioAbi.h"
+#include "ShengAudioVolume.h"
 
 enum {kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kOutStream = 3, kInStream = 4, kVolume = 5, kMute = 6};
 // asteroids: with the built-in transport ('bltn', audio-transport=0x626c746e) the device poses as an iPhone's "Codec" device. iOS 27's
@@ -49,7 +50,8 @@ static Boolean gMuted;
 static Boolean codecMode(void) {return gTransport == kAudioDeviceTransportTypeBuiltIn;}
 static CFStringRef deviceUID(void) {return codecMode() ? CFSTR("Codec") : CFSTR(kDeviceUID);}
 static ShengAudioControl *gControl;
-static int16_t *gOut, *gIn;
+static int32_t *gOut;
+static int16_t *gIn;
 static UInt32 gIoUsers;
 // The element the volume control answers for. iOS 27's VirtualAudio builds the built-in speaker's volume control for output element 4, as
 // it does the mute, and asks the device for its decibel range and value there. With the control on the main element it found none: the
@@ -59,8 +61,10 @@ static UInt32 gVolumeElement = kAudioObjectPropertyElementMain;
 // The volume in dB, exactly as it was set, so that reading it back gives the same number. Until iOS sets one: a quarter of the range down.
 static Float32 gVolumeDb = -9.0f;
 static Float32 toScalar(Float32 db);
+static Float32 gain(void);
 static Float64 gHostTicksPerFrame;
 static void setHostClock(void);
+static void publishVolume(void);
 
 // ---- Kernel service ------------------------------------------------------------------------------------------------------------
 static int mapType(uint32_t type, void **out) {
@@ -100,6 +104,7 @@ static int connectService(void) {
     gOut = out; gIn = in; gControl = c;
     gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
     setHostClock();
+    publishVolume();
     return 0;
 }
 static ShengAudioVolume *volumeRecord(void) {return gControl ? (ShengAudioVolume *)((uint8_t *)gControl + SHENG_AUDIO_VOLUME_OFFSET) : NULL;}
@@ -111,6 +116,42 @@ static void noteVolume(int32_t value) {
     v->event[n].ms = hostMs();
     v->event[n].value = value;
     v->events += 1;
+}
+static ShengAudioTiming *timing(void) {return (ShengAudioTiming *)((uint8_t *)gControl + SHENG_AUDIO_TIMING_OFFSET);}
+// When a frame is heard, in ms since boot: for the record.
+static uint32_t heardMs(uint64_t frame) {
+    const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
+    const int64_t now = host > anchor ? (int64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
+    return (uint32_t)((int64_t)hostMs() + ((int64_t)frame - now) / (int64_t)(SHENG_AUDIO_RATE / 1000));
+}
+// The volume belongs to the sound that is written (package/ShengAudioVolume.h); the service applies it where the sound leaves the ring. The lock is
+// held for some microseconds and hands its holder the priority of the IO threads that wait for it.
+static os_unfair_lock gVolumeLock = OS_UNFAIR_LOCK_INIT;
+static ShengAudioVolumeWriter gWriter;
+static ShengAudioGain *gainList(void) {return (ShengAudioGain *)((uint8_t *)gControl + SHENG_AUDIO_GAIN_OFFSET);}
+static void noteHold(uint32_t back) {
+    ShengAudioTiming *t = timing();
+    const ShengAudioGain *g = gainList();
+    const uint32_t n = t->holds % SHENG_AUDIO_TIMING_HOLDS, newest = (g->count - 1) % SHENG_AUDIO_GAIN_CHANGES;
+    t->hold[n].ms = hostMs();
+    t->hold[n].from_ms = heardMs(g->change[newest].frame);
+    t->hold[n].millidb = g->change[newest].millidb;
+    t->hold[n].back = back;
+    t->holds += 1;
+}
+static void publishVolume(void) {
+    if (!gControl) return;
+    os_unfair_lock_lock(&gVolumeLock);
+    const int32_t millidb = (int32_t)(gVolumeDb * 1000.0f);
+    ShengAudioTiming *t = timing();
+    const uint32_t n = t->sets % SHENG_AUDIO_TIMING_SETS;
+    t->set[n].ms = hostMs();
+    t->set[n].heard_ms = heardMs(gControl->out_written);
+    t->set[n].millidb = millidb;
+    t->set[n].muted = gMuted;
+    t->sets += 1;
+    if (sheng_audio_volume_set(&gWriter, gainList(), (uint32_t)(gain() * (Float32)SHENG_AUDIO_GAIN_ONE), millidb, gMuted, gControl->out_taken)) noteHold(1);
+    os_unfair_lock_unlock(&gVolumeLock);
 }
 static kern_return_t call(uint32_t selector) {return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;}
 
@@ -270,6 +311,7 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
             volumeRecord()->millidb = (int32_t)(v * 1000.0f);
         }
         if (same) return 0;
+        publishVolume();
         noteVolume((int32_t)(v * 1000.0f));
         AudioObjectPropertyAddress changed[2] = {{kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
                                                  {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
@@ -282,6 +324,7 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
         gMuted = muted;
         if (gControl) {volumeRecord()->mute_sets += 1; volumeRecord()->muted = muted;}
         if (same) return 0;
+        publishVolume();
         noteVolume(muted ? SHENG_AUDIO_VOLUME_MUTED : SHENG_AUDIO_VOLUME_UNMUTED);
         AudioObjectPropertyAddress changed = {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
         gHost->PropertiesChanged(gHost, kMute, 1, &changed);
@@ -662,6 +705,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
                 v->play[n].end_ms = 0;
                 v->play[n].peak_mix = v->play[n].peak_out = 0;
                 v->play[n].millidb = v->millidb;
+                timing()->loud[n].written_ms = timing()->loud[n].heard_ms = 0;
                 v->plays += 1;
             }
         }
@@ -728,7 +772,6 @@ static void noteThread(ShengAudioDiag *diag) {
     } else diag->io_tc = -1;
     mach_port_deallocate(mach_task_self(), self);
 }
-static inline int16_t toS16(Float32 v) {v *= 32767.0f; return (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);}
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, AudioObjectID stream, UInt32 client, UInt32 op, UInt32 frames,
                               const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
     (void)d; (void)o; (void)client; (void)secondary;
@@ -750,20 +793,23 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         diag->writes += 1;
         const Float32 *src = main;
         uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
-        const Float32 g = gain();
         Float32 peak = 0;
-        for (UInt32 i = 0; i < 2 * frames; ++i) {const Float32 v = fabsf(src[i]); if (v > peak) peak = v;}
+        UInt32 loudest = 0;
+        for (UInt32 i = 0; i < 2 * frames; ++i) {const Float32 v = fabsf(src[i]); if (v > peak) {peak = v; loudest = i / 2;}}
         const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);
         if (p > diag->mix_peak) diag->mix_peak = p;
         ShengAudioVolume *volume = volumeRecord();
         if (volume->plays) {
-            const uint32_t n = (volume->plays - 1) % SHENG_AUDIO_VOLUME_PLAYS, out = (uint32_t)((Float32)p * g);
-            if (p > volume->play[n].peak_mix) {volume->play[n].peak_mix = p; volume->play[n].millidb = volume->millidb;}
-            if (out > volume->play[n].peak_out) volume->play[n].peak_out = out;
+            const uint32_t n = (volume->plays - 1) % SHENG_AUDIO_VOLUME_PLAYS;
+            if (p > volume->play[n].peak_mix) {
+                volume->play[n].peak_mix = p;    // the service notes what is left of it after the volume
+                timing()->loud[n].written_ms = hostMs();
+                timing()->loud[n].heard_ms = heardMs(t + loudest);
+            }
         }
         // The audio server runs more than one IO context on the device (i539: 65291 writes of 1024 frames in a 600 s run, 2.3 times the
         // frames that played), each with its own mix. Each is added to what the ring holds, so a context writing silence does not replace
-        // another one's sound; the service clears every period it takes.
+        // another one's sound; the service clears every period it takes and applies the volume there.
         if (diag->last_host) {
             const Float64 ms = (Float64)(host - diag->last_host) / gHostTicksPerFrame / (kRate / 1000.0);
             diag->interval[ms < 15 ? 0 : ms < 25 ? 1 : ms < 40 ? 2 : ms < 80 ? 3 : ms < 160 ? 4 : 5] += 1;
@@ -777,10 +823,15 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             diag->overlaps += 1;
             if (written - t > diag->overlap_max) diag->overlap_max = (uint32_t)(written - t);
         }
+        if (p) {
+            os_unfair_lock_lock(&gVolumeLock);
+            if (sheng_audio_volume_write(&gWriter, gainList(), gOut, src, t, frames)) noteHold(0);
+            os_unfair_lock_unlock(&gVolumeLock);
+        }
         for (UInt32 i = 0; i < frames; ++i, ++t) {
-            int16_t *dst = gOut + 2 * (t % SHENG_AUDIO_RING_FRAMES);
-            dst[0] = toS16(dst[0] / 32767.0f + src[2 * i] * g);
-            dst[1] = toS16(dst[1] / 32767.0f + src[2 * i + 1] * g);
+            int32_t *dst = gOut + 2 * (t % SHENG_AUDIO_RING_FRAMES);
+            sheng_audio_ring_add(dst, src[2 * i]);
+            sheng_audio_ring_add(dst + 1, src[2 * i + 1]);
         }
         if (t > gControl->out_written) gControl->out_written = t;
         gControl->out_written_host = host;

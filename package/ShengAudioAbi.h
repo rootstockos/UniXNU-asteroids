@@ -2,8 +2,9 @@
 /* The interface between the sheng audio service (AudioProbe.cpp, IOKit class ShengAudio) and the audio server plug-in that iOS loads
  * (hal/ShengAudioPlugIn.c). The plug-in opens the service, maps three memory types and starts and stops each direction.
  *
- * Memory type 0 is the control page; 1 the playback ring; 2 the capture ring. Rings hold 16-bit little-endian interleaved samples,
- * ring_frames frames each. Sample time t lives at frame t % ring_frames. Sample time 0 of a direction is the frame the DSP plays (or
+ * Memory type 0 is the control page; 1 the playback ring; 2 the capture ring. Rings hold interleaved samples, ring_frames frames each: the
+ * capture ring 16-bit ones, the playback ring 32-bit ones in 1/256 of a 16-bit step, before the volume (ShengAudioVolume.h). Sample time t
+ * lives at frame t % ring_frames. Sample time 0 of a direction is the frame the DSP plays (or
  * captures) at host time anchor_host of that direction; one frame lasts ticks_per_frame_q32 / 2^32 host ticks. The anchors are set
  * once, when the service starts, so one timeline holds for the whole boot; the service clears each playback period once it has taken it. The service consumes
  * playback frames lead_frames ahead of the play position and fills capture frames lead_frames behind it, so the plug-in writes at least
@@ -14,7 +15,7 @@
 
 #define SHENG_AUDIO_CLASS "ShengAudio"
 #define SHENG_AUDIO_MAGIC 0x53484155u        /* 'SHAU' */
-#define SHENG_AUDIO_VERSION 1u
+#define SHENG_AUDIO_VERSION 3u                /* 3: the playback ring holds 32-bit samples before the volume, which the service applies */
 #define SHENG_AUDIO_RATE 48000u
 #define SHENG_AUDIO_OUT_CHANNELS 2u
 #define SHENG_AUDIO_IN_CHANNELS 1u
@@ -42,7 +43,35 @@ typedef struct {
     volatile uint64_t in_written;            /* the service: the sample time after the last captured frame in the ring */
     volatile uint64_t out_written_host;      /* the plug-in: host time of its last write */
     volatile uint32_t out_holes;             /* the service: written periods that held a run of 64 or more silent frames */
+    volatile uint64_t out_taken;             /* the service: the next frame it takes from the playback ring */
 } ShengAudioControl;
+
+/* The volume for the service to apply (ShengAudioVolume.h): from which frame on which gain holds, entry n at n % SHENG_AUDIO_GAIN_CHANGES. A newer
+ * entry goes before an older one for every frame it holds for. A slider drawn over music adds one with each write; if more are ahead than fit, the
+ * steps get coarser. */
+#define SHENG_AUDIO_RING_ONE 256              /* one 16-bit step in the playback ring */
+#define SHENG_AUDIO_GAIN_ONE (1u << 24)       /* the gain of 0 dB, the most there is */
+#define SHENG_AUDIO_GAIN_OFFSET 1024u
+#define SHENG_AUDIO_GAIN_CHANGES 60u
+typedef struct {
+    volatile uint32_t count, muted;
+    uint64_t reserved;
+    struct {volatile uint64_t frame; volatile uint32_t gain; volatile int32_t millidb;} change[SHENG_AUDIO_GAIN_CHANGES];
+} ShengAudioGain;
+
+/* When sounds and changes of the volume meet, so that a change that misses its sound shows by how much. Written by the plug-in only; ms since boot.
+ * loud, entry n belongs to entry n of ShengAudioVolume.play: when its loudest sample was written and is heard. set: iOS sets the volume or the
+ * mute; heard_ms: when the furthest frame written until then is heard. hold: the entries of ShengAudioGain: when they were made, the moment of
+ * hearing they hold from, and whether a sound was written (0) or a rise reached back to one (1). */
+#define SHENG_AUDIO_TIMING_OFFSET 512u
+#define SHENG_AUDIO_TIMING_SETS 8u
+#define SHENG_AUDIO_TIMING_HOLDS 8u
+typedef struct {
+    struct {volatile uint32_t written_ms, heard_ms;} loud[10];
+    volatile uint32_t sets, holds;
+    struct {volatile uint32_t ms, heard_ms; volatile int32_t millidb; volatile uint32_t muted;} set[SHENG_AUDIO_TIMING_SETS];
+    struct {volatile uint32_t ms, from_ms; volatile int32_t millidb; volatile uint32_t back;} hold[SHENG_AUDIO_TIMING_HOLDS];
+} ShengAudioTiming;
 
 /* Second half of the control page: the plug-in records what the audio server asked for and it does not answer (selector, object id
  * << 24 | scope fourcc's first byte), so the kernel log names them without the unified log. */
@@ -85,7 +114,8 @@ typedef struct {
     volatile uint32_t entry[SHENG_AUDIO_TRACE_SLOTS][2];
 } ShengAudioTrace;
 /* After that, the output volume as the audio server uses it: every change of the volume and of the mute, and every stretch of playback
- * with the peaks before and after the volume. Times are ms since boot. */
+ * with the peaks before and after the volume. Times are ms since boot. The service fills in peak_out, and with it millidb, where the sound
+ * leaves the ring; millidb is the volume at the start until then. */
 #define SHENG_AUDIO_VOLUME_OFFSET 3648u
 #define SHENG_AUDIO_VOLUME_EVENTS 20u
 #define SHENG_AUDIO_VOLUME_PLAYS 10u
@@ -99,6 +129,10 @@ typedef struct {
     struct {volatile uint32_t ms; volatile int32_t value;} event[SHENG_AUDIO_VOLUME_EVENTS];
     struct {volatile uint32_t start_ms, end_ms, peak_mix, peak_out; volatile int32_t millidb;} play[SHENG_AUDIO_VOLUME_PLAYS];
 } ShengAudioVolume;
+_Static_assert(sizeof(ShengAudioControl) <= SHENG_AUDIO_TIMING_OFFSET, "the control data reach into the timing");
+_Static_assert(sizeof(((ShengAudioTiming *)0)->loud) / sizeof(((ShengAudioTiming *)0)->loud[0]) == SHENG_AUDIO_VOLUME_PLAYS, "one entry for each play");
+_Static_assert(SHENG_AUDIO_TIMING_OFFSET + sizeof(ShengAudioTiming) <= SHENG_AUDIO_GAIN_OFFSET, "the timing reaches into the volume");
+_Static_assert(SHENG_AUDIO_GAIN_OFFSET + sizeof(ShengAudioGain) <= SHENG_AUDIO_DIAG_OFFSET, "the volume reaches into the diagnostics");
 _Static_assert(SHENG_AUDIO_DIAG_OFFSET + sizeof(ShengAudioDiag) <= SHENG_AUDIO_TRACE_OFFSET, "the diagnostics reach into the trace");
 _Static_assert(SHENG_AUDIO_TRACE_OFFSET + sizeof(ShengAudioTrace) <= SHENG_AUDIO_VOLUME_OFFSET, "the trace reaches into the volume record");
 _Static_assert(SHENG_AUDIO_VOLUME_OFFSET + sizeof(ShengAudioVolume) <= 4096, "the volume record does not fit the control page");

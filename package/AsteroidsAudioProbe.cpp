@@ -36,7 +36,7 @@ extern "C" {
 #include "GeniI2c.h"
 #include "SmmuBypass.h"
 #include "QcomRpmh.h"
-#include "ShengAudioAbi.h"
+#include "ShengAudioVolume.h"
 #include "BootResetCore.h"
 }
 #include <IOKit/IOService.h>
@@ -65,6 +65,7 @@ constexpr uint32_t kIntentSize = 512, kIntentCount = 20, kRing = 16, kMessage = 
 constexpr uint32_t kPort = 0x2001;                   // our GPR port; every answer comes back to it
 constexpr uint32_t kRate = SHENG_AUDIO_RATE, kChannels = SHENG_AUDIO_OUT_CHANNELS, kPeriodFrames = SHENG_AUDIO_PERIOD_FRAMES;
 constexpr uint32_t kPeriodBytes = kPeriodFrames * kChannels * 2, kSlots = 8, kBufferBytes = 64 * 1024, kRingFrames = SHENG_AUDIO_RING_FRAMES;
+constexpr uint32_t kRingBytes = kRingFrames * kChannels * sizeof(int32_t);
 // kLeadFrames: the least lead the plug-in is given (300 ms; sheng's i539), raised per run when the DSP's queue needs more (syncPlayback).
 constexpr uint32_t kInFlight = 4, kLeadFrames = 30 * kPeriodFrames, kKeepMs = 5000;
 constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSmmu = 0x15000000ULL, kSmmuBytes = 0xd0000ULL, kSe = 0x00898000ULL;
@@ -145,7 +146,8 @@ struct Audio {
     // The shared memory of the service (ShengAudioAbi.h).
     OSSharedPtr<IOBufferMemoryDescriptor> control, outRing, inRing;
     ShengAudioControl *ctl;
-    int16_t *out;
+    int32_t *out;
+    ShengAudioVolumeState volume;
     volatile uint32_t want;            // ShengAudioOutputRunning / ShengAudioInputRunning as the plug-in asks
     volatile uint32_t serving;         // the service accepts requests
     bool running, statusRead, tone;
@@ -475,16 +477,15 @@ void prmVotes() {
 bool setupShared() {
     const IOOptionBits shared = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
     gAudio.control = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared, 4096, 4096), OSNoRetain);
-    gAudio.outRing = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared,
-        kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2, 4096), OSNoRetain);
+    gAudio.outRing = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared, kRingBytes, 4096), OSNoRetain);
     gAudio.inRing = OSSharedPtr<IOBufferMemoryDescriptor>(IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared,
         kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2, 4096), OSNoRetain);
     if (!gAudio.control || !gAudio.outRing || !gAudio.inRing) return false;
     gAudio.ctl = static_cast<ShengAudioControl *>(gAudio.control->getBytesNoCopy());
-    gAudio.out = static_cast<int16_t *>(gAudio.outRing->getBytesNoCopy());
+    gAudio.out = static_cast<int32_t *>(gAudio.outRing->getBytesNoCopy());
     gAudio.in = static_cast<int16_t *>(gAudio.inRing->getBytesNoCopy());
     memset(gAudio.ctl, 0, 4096);
-    memset(gAudio.out, 0, kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2);
+    memset(gAudio.out, 0, kRingBytes);
     memset(gAudio.inRing->getBytesNoCopy(), 0, kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2);
     mach_timebase_info_data_t tb;
     clock_timebase_info(&tb);
@@ -510,6 +511,8 @@ void notePeak(const int16_t *p, uint32_t count, unsigned shift) {
     const uint32_t now = (uint32_t)native_audio_service[7], mine = (now >> shift) & 0xffffu;
     if ((uint32_t)peak > mine) native_audio_service[7] = (int32_t)((now & ~(0xffffu << shift)) | (uint32_t)peak << shift);
 }
+
+ShengAudioGain *sharedVolume() {return reinterpret_cast<ShengAudioGain *>(reinterpret_cast<uint8_t *>(gAudio.ctl) + SHENG_AUDIO_GAIN_OFFSET);}
 
 // The frame of the shared timeline that plays now.
 uint64_t framesNow() {
@@ -544,17 +547,21 @@ void syncPlayback() {
 }
 
 // Sends period n (timeline frames n * kPeriodFrames on) from the playback ring through DSP slot n % kSlots. Outside the test tone the
-// frames taken are cleared, so a frame the plug-in did not write in time plays as silence (sheng's i531).
+// frames taken get the volume and are cleared, so a frame the plug-in did not write in time plays as silence (sheng's i531).
 bool submit(uint64_t n) {
     uint8_t b[GPR_MAX_PACKET];
     const uint32_t slot = (uint32_t)(n % kSlots);
     int16_t *dst = reinterpret_cast<int16_t *>(gAudio.bufferVa + slot * kPeriodBytes);
-    const uint32_t at = (uint32_t)((n * kPeriodFrames) % kRingFrames), head = kRingFrames - at < kPeriodFrames ? kRingFrames - at : kPeriodFrames;
-    memcpy(dst, gAudio.out + at * kChannels, head * kChannels * 2);
-    if (head < kPeriodFrames) memcpy(dst + head * kChannels, gAudio.out, (kPeriodFrames - head) * kChannels * 2);
-    if (!gAudio.tone) {
-        memset(gAudio.out + at * kChannels, 0, head * kChannels * 2);
-        if (head < kPeriodFrames) memset(gAudio.out, 0, (kPeriodFrames - head) * kChannels * 2);
+    if (gAudio.tone) {
+        for (uint32_t i = 0; i < kPeriodFrames * kChannels; ++i)
+            dst[i] = (int16_t)(gAudio.out[(n * kPeriodFrames * kChannels + i) % (kRingFrames * kChannels)] / SHENG_AUDIO_RING_ONE);
+    } else {
+        gAudio.ctl->out_taken = (n + 1) * kPeriodFrames;
+        const uint32_t peak = sheng_audio_take(&gAudio.volume, sharedVolume(), gAudio.out, n * kPeriodFrames, dst, kPeriodFrames);
+        // The plug-in wrote this period lead_frames and a little more before it plays.
+        const int64_t written = (int64_t)(n * kPeriodFrames) - (int64_t)framesNow() - (int64_t)gAudio.ctl->lead_frames;
+        sheng_audio_note_out(reinterpret_cast<ShengAudioVolume *>(reinterpret_cast<uint8_t *>(gAudio.ctl) + SHENG_AUDIO_VOLUME_OFFSET),
+                             (uint32_t)((int64_t)nowMs() + written * 1000 / kRate), peak, gAudio.volume.millidb);
         uint64_t recent = 0;
         nanoseconds_to_absolutetime(100000000ULL, &recent);
         if ((gAudio.want & ShengAudioOutputRunning) && mach_absolute_time() - gAudio.ctl->out_written_host < recent &&
@@ -591,8 +598,12 @@ void startOutput() {
     if (gAudio.running) return;
     if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) return;
     ShengAudioControl *c = gAudio.ctl;
-    if (!gAudio.tone) memset(gAudio.out, 0, kRingFrames * kChannels * 2);
     gAudio.next = gAudio.done = gAudio.first = (framesNow() + kPeriodFrames - 1) / kPeriodFrames;
+    // The ring is emptied when the path stops, not here: by now it may hold the start of the sound that started the path.
+    if (!gAudio.tone) {
+        sheng_audio_drop_overdue(gAudio.out, gAudio.first * kPeriodFrames);
+        sheng_audio_volume_begin(&gAudio.volume, sharedVolume(), gAudio.first * kPeriodFrames);
+    }
     c->out_frames = 0;
     gAudio.inFlight = 0;
     gAudio.statusRead = false;
@@ -607,6 +618,7 @@ void startOutput() {
 void stopOutput() {
     if (!gAudio.running) return;
     gAudio.running = false;
+    memset(gAudio.out, 0, kRingBytes);   // first: a sound that starts while the path goes down is kept for its next start
     powerDownAmps();
     graphs(AR_OP_GRAPH_STOP);
     __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
@@ -1303,16 +1315,15 @@ void serve(uint32_t ms) {
 
 void playTone() {
     const unsigned shift = gAudio.atten / 6 > 15 ? 15 : gAudio.atten / 6;
-    for (uint32_t i = 0; i < kRingFrames; ++i) gAudio.out[2 * i] = gAudio.out[2 * i + 1] = (int16_t)(kSine[i % 64] >> shift);
+    for (uint32_t i = 0; i < kRingFrames; ++i) gAudio.out[2 * i] = gAudio.out[2 * i + 1] = (kSine[i % 64] >> shift) * SHENG_AUDIO_RING_ONE;
     gAudio.tone = true;
     startOutput();
     serve(gAudio.toneMs);
     // Silence through the DSP's queue before the amplifiers power down, so the tone does not end in a click.
-    memset(gAudio.out, 0, kRingFrames * kChannels * 2);
+    memset(gAudio.out, 0, kRingBytes);
     serve(80);
     stopOutput();
     gAudio.tone = false;
-    memset(gAudio.out, 0, kRingFrames * kChannels * 2);
     native_audio_service[7] = 0;
     stage(57);
 }

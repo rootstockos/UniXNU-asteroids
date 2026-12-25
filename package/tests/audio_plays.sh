@@ -15,4 +15,6 @@ plant oldest-lost 's/plays - SHENG_AUDIO_VOLUME_PLAYS : 0/plays - SHENG_AUDIO_VO
 plant still-playing 's/end ? (int)(end - start) : -1/(int)(end - start)/'
 plant swapped 's/peak_mix, v->play\[s\].peak_out/peak_out, v->play[s].peak_mix/'
 plant past-the-end 's/size - (size_t)n,/size,/'
-echo "audio plays: four planted mistakes found"
+plant timing-of-another-play 's/t->loud\[s\].written_ms/t->loud[(s + 1) % 10].written_ms/'
+plant oldest-sets 's/sets > 4 ? sets - 4 : 0/sets > 4 ? sets - 8 : 0/'
+echo "audio plays: six planted mistakes found"
