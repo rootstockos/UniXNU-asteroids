@@ -51,3 +51,5 @@ zzzzzzzzzk-board-libexec-listing.patch
 zzzzzzzzzl-board-defaults-match.patch
 # Per-process memory limits up to 32 MB are doubled (kern.memlimit_small_factor, memlimit-small=1: off).
 zzzzzzzzzn-board-small-memlimits.patch
+# An RTC that was read wrongly once does not put the next start ahead of the time.
+zzzzzzzzzs-board-rtc-second-offset.patch

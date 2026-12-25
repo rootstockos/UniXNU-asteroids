@@ -1,0 +1,97 @@
+asteroids: a wrong reading of the PMIC's counter does not become the saved clock. In a start where the saved offset leads to a time before
+its file was written, a new offset goes into the file's second line; the next start takes the first that fits. Kernels without this read
+the first line only. ArmDTPlatform holds back an offset when the counter has not gone on with the uptime.
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9220,11 +9220,19 @@
+ 
+ /* The wall clock of a read-only RTC (the PMIC RTC of Qualcomm phones): the platform expert keeps it as counter + offset (ArmDTPlatform),
+  * and the offset lives on the Data volume, as Android's time_daemon keeps it under /data/vendor/time. It is read once the volume is
+- * mounted, before launchd starts, and written whenever a calendar set changes it: one decimal number of seconds and a newline. */
++ * mounted, before launchd starts, and written whenever a calendar set changes it: one decimal number of seconds and a newline.
++ *
++ * When the saved offset leads to a time before the file was written, the counter has started again or was read wrongly. An offset made
++ * from a wrong reading would put the next start ahead of the time by all the counter had counted, and dates stored then keep daemons
++ * busy or silent until the real time has passed them. So in such a start a new offset goes into a second line. The next start tells the
++ * two apart by the same rule: it takes the first line if that fits, and then drops the second, else the second if that one fits. */
+ #include <kern/clock.h>
+ static const char native_rtc_offset_path[] = "/private/var/db/unixnu-rtc-offset";
+-/* [0] restore: -1 not run, 0 applied, 1 nothing to apply, ENOENT none saved, other errno; [1] stores; [2] the last store's errno */
++/* [0] restore: -1 not run, 0 applied, -2 the second line applied, 1 nothing to apply, ENOENT none saved, other errno; [1] stores;
++ * [2] the last store's errno */
+ volatile int32_t native_rtc_offset_status[3] = {-1};
++static int64_t native_rtc_saved[2];     /* the file's lines */
++static bool native_rtc_doubted;         /* the counter does not fit the first one */
+ /* The platform expert's side. A static kernel link needs a definition; a platform without an RTC offset keeps this one. */
+ int armdt_rtc_restore(int found, int64_t offset, clock_sec_t *wall);
+ __attribute__((weak)) int
+@@ -9237,8 +9245,15 @@
+ int
+ native_rtc_offset_store(int64_t offset)
+ {
+-	char text[24];
+-	int length = scnprintf(text, sizeof(text), "%lld\n", (long long)offset);
++	char text[48];
++	int length;
++	if (native_rtc_doubted) {
++		length = scnprintf(text, sizeof(text), "%lld\n%lld\n", (long long)native_rtc_saved[0], (long long)offset);
++		printf("rtc offset: the counter does not fit %lld, %lld kept beside it until the next start\n",
++		    (long long)native_rtc_saved[0], (long long)offset);
++	} else {
++		length = scnprintf(text, sizeof(text), "%lld\n", (long long)offset);
++	}
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	vnode_t vp = NULLVP;
+ 	int error = vnode_open(native_rtc_offset_path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &vp, ctx);
+@@ -9281,8 +9296,8 @@
+ static void
+ native_rtc_offset_restore(void)
+ {
+-	char text[24] = {0};
+-	int64_t offset = 0;
++	char text[48] = {0};
++	bool two = false, second = false;
+ 	struct timespec saved = {0};
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	vnode_t vp = NULLVP;
+@@ -9298,20 +9313,35 @@
+ 		error = vn_rdwr(UIO_READ, vp, text, sizeof(text) - 1, 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
+ 		    vfs_context_proc(ctx));
+ 		vnode_close(vp, FREAD, ctx);
+-		if (!error && !native_rtc_offset_parse(text, &offset)) {
++		if (!error && !native_rtc_offset_parse(text, &native_rtc_saved[0])) {
+ 			error = EINVAL;
+ 		}
++		if (!error) {
++			const char *end = strnstr(text, "\n", sizeof(text));
++			two = end && native_rtc_offset_parse(end + 1, &native_rtc_saved[1]);
++		}
+ 	}
+ 	clock_sec_t wall = 0;
+-	int restored = armdt_rtc_restore(!error, offset, &wall);
++	int restored = armdt_rtc_restore(!error, native_rtc_saved[0], &wall);
+ 	/* The file was written when the clock was last set. An earlier time means that the counter has restarted (an empty battery) or cannot
+-	 * be read: go on from the file's time, so that the clock does not run backwards across a restart. */
++	 * be read: take the second offset if that one fits, else go on from the file's time, so that the clock does not run backwards across
++	 * a restart. */
+ 	if (!error && saved.tv_sec > 0 && wall < (clock_sec_t)saved.tv_sec) {
+-		wall = (clock_sec_t)saved.tv_sec;
++		second = two && armdt_rtc_restore(1, native_rtc_saved[1], &wall) && wall >= (clock_sec_t)saved.tv_sec;
++		if (!second) {
++			(void)armdt_rtc_restore(1, native_rtc_saved[0], &wall);
++			wall = (clock_sec_t)saved.tv_sec;
++		}
++		native_rtc_doubted = true;
+ 		restored = 1;
+ 	}
+ 	if (restored) {
+ 		clock_set_calendar_microtime(wall, 0);
++		if (second) {
++			error = -2;
++		} else if (two && !native_rtc_doubted) {        /* after the calendar, whose time the file gets */
++			(void)native_rtc_offset_store(native_rtc_saved[0]);
++		}
+ 	} else if (!error) {
+ 		error = 1;
+ 	}

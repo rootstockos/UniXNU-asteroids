@@ -14,6 +14,7 @@ ${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -fsanitize=undefined,address -o "$out
 ${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -fsanitize=undefined,address -o "$out/touch_log" touch_log_host.c
 "$out/touch_log"
 if command -v qemu-system-aarch64 > /dev/null && command -v ld.lld > /dev/null; then thread_counters_el1/run.sh; else echo "thread counters at EL1: not run here (needs qemu-system-aarch64, ld.lld)"; fi
+if [ -n "${XNU_SOURCE-}" ]; then clock/run.sh "$XNU_SOURCE/bsd/kern/kern_exec.c" "$PWD/../../../drivers/ArmDTPlatform/ArmDTPlatform.cpp"; else echo "saved clock: not run here (needs XNU_SOURCE, the patched kernel source)"; fi
 ${CXX:-c++} -std=c++17 -O1 -Wall -Wextra -fsanitize=undefined,address -o "$out/dcvs_host" dcvs_host.cpp
 "$out/dcvs_host"
 sed 's/volatile uint32_t \*/Reg */g' ../../BootResetCore.h > "$out/BootResetCoreModel.h"
