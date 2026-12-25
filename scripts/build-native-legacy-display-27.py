@@ -699,6 +699,11 @@ for name in ('QcomCamCci', 'CameraHw'):
     board_objects.append(board_dir / (name + '.board.o'))
 compile_cpp(KITS / 'CameraProbe.cpp', board_dir / 'CameraProbe.o', ('-I', str(KITS), '-I', str(smmu4k), '-Oz'))
 board_objects.append(board_dir / 'CameraProbe.o')
+# Its service for iOS's capture plug-in (camera=6), whose classes are registered late.
+compile_cpp(KITS / 'CameraService.cpp', board_dir / 'CameraService.o', ('-I', str(KITS), '-Oz'))
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_CameraService.cpp',
+     board_dir / 'CameraService.o', board_dir / 'CameraService.late.o'])
+board_objects.append(board_dir / 'CameraService.late.o')
 print(f'VPU (QcomIris): {len(iris_objects)} objects')
 # iOS's telephony over the modem (board variant "cellular"): the CommCenter bridge of QcomSdx70Baseband, whose owner is ModemBaseband.cpp here,
 # built from a copy with patches/QcomSdx70Baseband. QCOM_SDX70_DIR names another checkout, taken as it is. The chip is the one of the Apple
@@ -738,7 +743,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp', hid_source, hid_probe, *gmu_sources, *smmu_sources, *vote_sources,
            KITS / 'AsteroidsWifi.cpp', KITS / 'AsteroidsWifiFiles.c',
            KITS / 'ModemBaseband.cpp', KITS / 'ModemIpa.cpp', KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.c', KITS / 'BluetoothFirmware.h', KITS / 'WcnPower.h',
-           KITS / 'CameraProbe.cpp', KITS / 'CameraHw.c', KITS / 'CameraHw.h', KITS / 'QcomCamCci.c', KITS / 'QcomCamCci.h',
+           KITS / 'CameraProbe.cpp', KITS / 'CameraService.cpp', KITS / 'CameraService.h', KITS / 'CameraHw.c', KITS / 'CameraHw.h', KITS / 'QcomCamCci.c', KITS / 'QcomCamCci.h',
            KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', KITS / 'Sm7635VideoCc.c', KITS / 'Sm8550AppsSmmu.c', KITS / 'ShengScm.h',
            KITS / 'AppsSmmuLock.h', KITS / 'AsteroidsGeniUart.c', KITS / 'AsteroidsGeniUart.h',
            *kit_sources, *[KITS / (stem + '.cpp') for stem in ('CpuFreqProbe', 'CpuTopProbe', 'PanelProbe', 'AdspProbe', 'WpssProbe', 'ModemProbe', 'BatteryProbe', 'ButtonProbe',

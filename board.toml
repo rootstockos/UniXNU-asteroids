@@ -577,7 +577,7 @@ wifi_target = "ios27"
 wifi_launchd_cache = true
 wifi_bin_prefix = "wifi-bin"
 # The VPU firmware (proprietary-files.txt), staged as data under the add-on's firmware/ prefix for package/VideoProbe.cpp (video=3).
-firmware_tools = ["scripts/stage-video-firmware.py"]
+firmware_tools = ["scripts/stage-video-firmware.py", "scripts/build-camera-plugin.py"]
 # The audio server plug-in (hal/ShengAudioPlugIn.c) for 27's arm64e audio server, in the add-on's audio/, a union mount over
 # /System/Library/Audio/Plug-Ins/HAL (patches/xnu-12377/zzyd): the system's plug-ins stay listed (audio1 loaded OctaviaHalogen and the
 # others from /System), so none is carried, unlike sheng's board (BTAudioHALPlugin.driver). Its XPC listener failures ("Operation already
@@ -595,6 +595,13 @@ bluetooth_target = "ios27"
 # the old metal2vulkan translator did not expose them, and RenderBox aborted in RB::Device::make_index_buffer() compositing an icon
 # about 4 minutes into every boot (logs/data-sysmem3). In software the agent used more than one CPU core continuously (nm43
 # [cpu top]: 106% of one CPU over a minute, 99 s of CPU in the first three minutes).
+
+[os_overrides."ios-27.0.1-24A446".payload.runtime.launchd_job_environment."com.apple.cameracaptured"]
+# CoreImage on the CPU: it looks its built-in kernels up by name, which the GPU plug-in's translator does not expose; and no warm-up of the
+# portrait effect, which needs the neural engine. The job itself starts only without disable-jobs=com.apple.cameracaptured
+# (package/BootWatchdogPolicy.c).
+CI_ENABLE_METAL_GPU = "0"
+CI_SKIP_PREWARMING_SDOF_RENDERING = "1"
 
 [os_overrides."ios-27.0.1-24A446".payload.runtime.launchd_job_environment."com.apple.backboardd"]
 # The compositor's multi-tile passes in SYSMEM. Without VSC binning every GMEM tile replays every draw and loads/stores its slice; 96%
@@ -621,6 +628,9 @@ vmm-present = 1
 "kern.maxvnodes" = 78848
 
 [os_overrides."ios-27.0.1-24A446".adt.product.string]
+# As in the iPhone's own device tree. iOS's camera service takes the name of its settings' directory from it (CMCapture.framework/D48, through
+# MobileGestalt's HWModelDescriptionForCamera); without it it found no settings and so no camera (cap2, 2026-12-25).
+unique-model = "D48AP"
 # MobileGestalt builds ArtworkTraits from these (iPhone17,4: A18; gamut sRGB, see below). Without them it answered only ArtworkDeviceScaleFactor and
 # CoreUI faulted on every catalog ("couldn't get 'kMGArtworkGraphicsFeatureSetClass' ... DeviceIdiom ... DisplayGamut").
 artwork-device-idiom = "phone"
@@ -633,6 +643,20 @@ graphics-featureset-fallbacks = "APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE
 # Two u32, numerator and denominator, in points: 100 px at scale 3. Stock overlay FrameworksResCommon_Sys_Asteroids.apk, rounded_corner_radius
 # 100px; the outline in its config_mainDisplayShape fits a circle of 99.5 px at 45 degrees. Without it iOS takes square corners.
 display-corner-radius = "6400000003000000"
+
+# What the Camera app may offer (names as on the iPhone17,4, DeviceTree.d48ap). With this node the kernel also tells iOS that there are a rear and
+# a front camera (package/CameraProbe.cpp), and SpringBoard shows the app. The pictures need camera=6 (docs/camera.md).
+# Left out: 'flash', a button that would do nothing, and what needs Apple's image processor.
+[os_overrides."ios-27.0.1-24A446".adt.product.camera.u32]
+auto-focus = 1
+camera-ui-version = 2
+front-max-video-fps-720p = 30
+front-max-video-fps-1080p = 30
+rear-max-video-fps-720p = 30
+rear-max-video-fps-1080p = 30
+rear-max-video-frame_rate = 30
+video-cap = 2
+video-stills = 1
 
 [os_overrides."ios-27.0.1-24A446".adt.chosen.u32]
 # This SoC has no CTRR: kernel text stays writable by hardware.
@@ -838,4 +862,4 @@ ppm-idle-budget = 10
 ppm-low-budget = 1
 
 [variants."cellular".os_overrides."ios-27.0.1-24A446".payload.runtime]
-firmware_tools = ["scripts/stage-video-firmware.py", "scripts/stage-baseband-firmware.py"]
+firmware_tools = ["scripts/stage-video-firmware.py", "scripts/build-camera-plugin.py", "scripts/stage-baseband-firmware.py"]

@@ -102,6 +102,7 @@ WEAK char native_qrtr_text[96];
 WEAK volatile int32_t native_wpss_stats[16];
 WEAK int asteroids_modem_row(unsigned index, char *out, __SIZE_TYPE__ cap) {(void)index; (void)out; (void)cap; return 0;}
 WEAK int asteroids_camera_row(unsigned index, char *out, __SIZE_TYPE__ cap) {(void)index; (void)out; (void)cap; return 0;}
+WEAK int asteroids_camera_line(char *out, __SIZE_TYPE__ cap) {(void)out; (void)cap; return 0;}
 WEAK char native_wpss_text[96];
 WEAK char native_wpss_services[160];
 WEAK char native_wpss_files[256];

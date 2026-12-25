@@ -1,0 +1,893 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* iOS 27's capture plug-in for this phone: /System/Library/MediaCapture/ISP.mediacapture.
+ *
+ * cameracaptured (CMCapture) loads it when the kernel publishes the class "AppleCamera" (package/CameraService.cpp) and calls
+ * ISPCaptureDeviceCreate. It gets a FigCaptureDevice with one FigCaptureStream per camera of the iPhone this machine calls itself; the
+ * streams' formats come from that iPhone's own list (streams.plist beside this file, scripts/build-camera-plugin.py). All of them show
+ * the ultrawide camera, the only one with a driver: a thread takes its frames, converts them (CameraPicture.h) into the buffers
+ * CMCapture hands out, and calls the handlers. A stream with Picture = false gets a plain grey.
+ *
+ * The interface (the tables' layout and pointer authentication, the names and shapes of the properties CMCapture asks for) is from
+ * camera/FuxiIspCapture.m of https://github.com/Mrioosts/UniXNU-fuxi, which found it for the same build, 24A446. */
+#import <Foundation/Foundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#include <IOKit/IOKitLib.h>
+#include <dlfcn.h>
+#include <mach/mach_time.h>
+#include <os/lock.h>
+#include <os/log.h>
+#include <pthread.h>
+#include <ptrauth.h>
+#include "CameraPicture.h"
+#include "CameraPlugIn.h"
+#include "CameraService.h"
+
+#ifndef CAMERA_STREAMS
+#define CAMERA_STREAMS "/System/Library/MediaCapture/streams.plist"
+#endif
+
+enum { ErrorNotSupported = -12782, ErrorParameter = -12780, ErrorInvalidated = -12785 };
+
+/* --- CoreMedia's private object model --- */
+typedef CFTypeRef Object;
+#if __has_feature(ptrauth_calls)
+#define SIGNED_DATA(d) __ptrauth(ptrauth_key_process_independent_data, 1, d)
+#define SIGNED_CODE(d) __ptrauth(ptrauth_key_function_pointer, 1, d)
+#else   /* the test on the Mac */
+#define SIGNED_DATA(d)
+#define SIGNED_CODE(d)
+#endif
+typedef struct {
+    uint64_t version;
+    size_t storage;
+    void *reserved;
+    void (*SIGNED_CODE(0x3af8) invalidate)(Object);
+    void (*SIGNED_CODE(0x5680) finalize)(Object);
+    CFStringRef (*SIGNED_CODE(0xf18e) copyDebugDescription)(Object);
+    OSStatus (*SIGNED_CODE(0x9725) copyProperty)(Object, CFStringRef, CFAllocatorRef, void *);
+    OSStatus (*SIGNED_CODE(0x2724) setProperty)(Object, CFStringRef, CFTypeRef);
+} BaseClass;
+typedef struct {
+    uint64_t version;
+    OSStatus (*SIGNED_CODE(0x14b9) copySynchronizedStreamsGroup)(Object, CFArrayRef, CFTypeRef *);
+    OSStatus (*SIGNED_CODE(0x0d64) requestControl)(Object, CFArrayRef, CFDictionaryRef);
+    OSStatus (*SIGNED_CODE(0x8abf) relinquishControl)(Object, CFArrayRef, CFDictionaryRef);
+} DeviceClass;
+typedef struct {
+    uint64_t version;
+    OSStatus (*SIGNED_CODE(0x0d9f) start)(Object);
+    OSStatus (*SIGNED_CODE(0x82f5) stop)(Object);
+    OSStatus (*SIGNED_CODE(0xd980) addAttachments)(Object, CMSampleBufferRef, CFDictionaryRef);
+    OSStatus (*SIGNED_CODE(0x1c5f) prepare)(Object);
+} StreamClass;
+typedef struct { uint64_t version; const BaseClass *SIGNED_DATA(0xb911) base; const DeviceClass *SIGNED_DATA(0xe0cc) device; } DeviceTable;
+typedef struct { uint64_t version; const BaseClass *SIGNED_DATA(0xb911) base; const StreamClass *SIGNED_DATA(0x49c6) stream; } StreamTable;
+typedef void (^PixelHandler)(CVPixelBufferRef, CMTime);
+typedef void (^SampleHandler)(CMSampleBufferRef);
+
+static OSStatus (*object_create)(CFAllocatorRef, const void *, CFTypeID, CFTypeRef *);
+static void *(*object_storage)(CFTypeRef);
+static CFTypeRef (*notification_center)(void);
+static OSStatus (*notification_post)(CFTypeRef, CFStringRef, const void *, CFDictionaryRef);
+static CFTypeID (*device_class)(void), (*stream_class)(void);
+
+static bool resolve(void) {
+    static dispatch_once_t once;
+    static bool ok;
+    dispatch_once(&once, ^{
+        void *media = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_LAZY);
+        void *device = dlopen("/System/Library/PrivateFrameworks/CMCaptureDevice.framework/CMCaptureDevice", RTLD_LAZY);
+        object_create = (__typeof__(object_create))dlsym(media, "CMDerivedObjectCreate");
+        object_storage = (__typeof__(object_storage))dlsym(media, "CMBaseObjectGetDerivedStorage");
+        notification_center = (__typeof__(notification_center))dlsym(media, "CMNotificationCenterGetDefaultLocalCenter");
+        notification_post = (__typeof__(notification_post))dlsym(media, "CMNotificationCenterPostNotification");
+        device_class = (__typeof__(device_class))dlsym(device, "FigCaptureDeviceGetClassID");
+        stream_class = (__typeof__(stream_class))dlsym(device, "FigCaptureStreamGetClassID");
+        ok = object_create && object_storage && notification_center && notification_post && device_class && stream_class;
+        camera_log("system functions: %s", ok ? "found" : "missing");
+    });
+    return ok;
+}
+
+/* --- the kernel's service --- */
+static struct {
+    os_unfair_lock lock;
+    io_connect_t port;
+    const uint8_t *frames;
+    size_t size;
+} service = { .lock = OS_UNFAIR_LOCK_INIT };
+
+static io_connect_t service_port(void) {
+    os_unfair_lock_lock(&service.lock);
+    if (!service.port) {
+        io_service_t camera = IOServiceGetMatchingService(0, IOServiceMatching("AppleCamera"));
+        kern_return_t rc = camera ? IOServiceOpen(camera, mach_task_self(), 0, &service.port) : kIOReturnNoDevice;
+        mach_vm_address_t address = 0;
+        mach_vm_size_t size = 0;
+        if (!rc) rc = IOConnectMapMemory64(service.port, 0, mach_task_self(), &address, &size, kIOMapAnywhere | kIOMapReadOnly);
+        if (!rc) service.frames = (const uint8_t *)address, service.size = (size_t)size;
+        else if (service.port) IOServiceClose(service.port), service.port = 0;
+        if (camera) IOObjectRelease(camera);
+        if (rc) os_log_error(OS_LOG_DEFAULT, "[camera] service: 0x%x", rc);
+    }
+    io_connect_t port = service.port;
+    os_unfair_lock_unlock(&service.lock);
+    return port;
+}
+
+void camera_log(const char *format, ...) {
+    char text[900];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    if (n <= 0) return;
+    os_log_error(OS_LOG_DEFAULT, "[camera] %{public}s", text);
+    io_connect_t port = service_port();
+    size_t length = strlen(text);
+    for (size_t at = 0; port && at < length; at += ASTEROIDS_CAMERA_LOG_LINE) {
+        size_t part = length - at < ASTEROIDS_CAMERA_LOG_LINE ? length - at : ASTEROIDS_CAMERA_LOG_LINE;
+        IOConnectCallStructMethod(port, AppleCameraLog, text + at, part, NULL, NULL);
+    }
+}
+
+/* --- a camera --- */
+@interface CameraStream : NSObject {
+@public
+    NSDictionary *about;            /* its entry in streams.plist */
+    NSArray<NSDictionary *> *kinds; /* the formats there */
+    NSArray *formats;               /* the same for CMCapture */
+    os_unfair_lock lock;            /* for what follows */
+    bool invalid, running;
+    NSDictionary *outputs;          /* VideoOutputConfigurations */
+    NSMutableDictionary *values;    /* the other properties as they were set */
+    NSMutableArray<NSDictionary *> *stills;
+    CMTime last;
+    uint64_t sent, dropped, waited;
+}
+@end
+
+static NSString *text4(uint32_t v) {
+    char s[5] = { (char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v, 0 };
+    return [NSString stringWithFormat:@"%s", s];
+}
+static int number(id v, int otherwise) { return [v respondsToSelector:@selector(intValue)] ? [v intValue] : otherwise; }
+static NSDictionary *dictionary(id v) { return [v isKindOfClass:NSDictionary.class] ? v : nil; }
+
+#define ALIGNMENT @"BufferPoolBytesPerRowAlignmentRequirement": @64, @"BufferPoolPlaneAlignmentRequirement": @4096
+
+static NSArray<NSString *> *pixel_outputs(void) {
+    return @[ @"PrimaryScaler", @"SecondaryScaler", @"IntermediateTap", @"StillImage", @"StillImageIntermediateTap", @"HueMap", @"SynthRefFusMap" ];
+}
+static NSArray<NSString *> *raw_outputs(void) {
+    return @[ @"StillImageRaw", @"Raw", @"ProResRaw", @"SensorInterfaceRaw", @"SashimiRaw", @"SushiRaw", @"FocusPixelData" ];
+}
+#define RAW_BUFFER PICTURE_FOURCC('b', 'x', 'c', '8')
+
+/* CMCapture reads the settings of these outputs before it sets any. */
+static NSDictionary *metadata_default(uint32_t format) {
+    return @{ @"Width": @256, @"Height": @256, @"PixelFormat": @(format), @"BytesPerRow": @(format == PICTURE_BGRA ? 1024 : 256),
+              @"BufferPoolCountForCaptureStream": @4, ALIGNMENT };
+}
+static NSDictionary *default_outputs(void) {
+    static NSDictionary *all;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSDictionary *mask = metadata_default(PICTURE_FOURCC('L', '0', '0', '8')), *thumbnail = metadata_default(PICTURE_BGRA);
+        NSMutableDictionary *points = [mask mutableCopy], *tone = [thumbnail mutableCopy], *metadata = [@{ ALIGNMENT } mutableCopy];
+        points[@"DataBufferSize"] = @65536;
+        tone[@"PreLTMThumbnailEnabled"] = @NO;
+        tone[@"PostLTMThumbnailEnabled"] = @YES;
+        for (NSString *name in @[ @"HumanFullBodiesMask", @"HumanSkinsMask", @"HumanHairMask", @"SkyMask", @"FocusSegmentationMask", @"LightSourceMask", @"WeightSegmentMap" ])
+            metadata[[name stringByAppendingString:@"Configuration"]] = mask;
+        metadata[@"KeypointDescriptorDataConfiguration"] = points;
+        metadata[@"LTMThumbnailConfiguration"] = tone;
+        metadata[@"PreLTMThumbnailConfiguration"] = metadata[@"PostColorProcessingThumbnailConfiguration"] = thumbnail;
+        NSMutableDictionary *outputs = [@{ @"Metadata": metadata, @"Depth": @{ ALIGNMENT }, @"PointCloud": @{ ALIGNMENT } } mutableCopy];
+        for (NSString *name in [pixel_outputs() arrayByAddingObjectsFromArray:raw_outputs()]) outputs[name] = @{ ALIGNMENT };
+        all = [outputs copy];
+    });
+    return all;
+}
+
+/* What CMCapture sets is added to what is there; NSNull takes a key away. A pool of the old size does not outlive a change of size. */
+static NSDictionary *merged_outputs(NSDictionary *have, NSDictionary *set) {
+    NSMutableDictionary *result = [have mutableCopy];
+    [set enumerateKeysAndObjectsUsingBlock:^(NSString *name, id value, __unused BOOL *stop) {
+        NSDictionary *incoming = dictionary(value);
+        if (!incoming) {
+            result[name] = value == NSNull.null ? default_outputs()[name] ?: @{ ALIGNMENT } : value;
+            return;
+        }
+        NSMutableDictionary *output = [dictionary(result[name]) mutableCopy] ?: [@{ ALIGNMENT } mutableCopy];
+        bool metadata = [name isEqualToString:@"Metadata"];
+        if (!metadata && !incoming[@"BufferPool"])
+            for (NSString *key in @[ @"Width", @"Height", @"PixelFormat" ])
+                if (incoming[key] && ![incoming[key] isEqual:output[key]]) [output removeObjectForKey:@"BufferPool"];
+        [incoming enumerateKeysAndObjectsUsingBlock:^(NSString *key, id v, __unused BOOL *end) {
+            if (v == NSNull.null) [output removeObjectForKey:key];
+            else if (metadata && dictionary(v) && [key hasSuffix:@"Configuration"]) {
+                bool picture = [key containsString:@"Thumbnail"];
+                NSMutableDictionary *all = [metadata_default(picture ? PICTURE_BGRA : PICTURE_FOURCC('L', '0', '0', '8')) mutableCopy];
+                [all addEntriesFromDictionary:dictionary(output[key]) ?: @{}];
+                [all addEntriesFromDictionary:v];
+                output[key] = all;
+            } else output[key] = v;
+        }];
+        result[name] = output;
+    }];
+    return result;
+}
+
+/* A format of streams.plist as an entry of SupportedFormatsArray. CMCapture finds the entry for a name in the iPhone's list by the
+ * sensor's size, the frame rate, the binning and the front-end scaler: exact numbers. */
+static NSDictionary *format_entry(NSDictionary *kind, NSDictionary *about) {
+    int width = number(kind[@"FESWidth"], 0) ?: number(kind[@"SensorWidth"], 0), height = number(kind[@"FESHeight"], 0) ?: number(kind[@"SensorHeight"], 0);
+    CMVideoFormatDescriptionRef description = NULL;
+    if (CMVideoFormatDescriptionCreate(NULL, PICTURE_420F, width, height, NULL, &description)) return nil;
+    NSDictionary *largest = @{ @"Width": @(width), @"Height": @(height), @"width": @(width), @"height": @(height) };
+    NSMutableDictionary *output = [@{
+        @"NativeWidth": @(width), @"NativeHeight": @(height),
+        @"NativeWidthPostGeometricDistortionCorrection": @(width), @"NativeHeightPostGeometricDistortionCorrection": @(height),
+        @"OutputWidthMinimum": @160, @"OutputWidthMaximum": @(width), @"OutputHeightMinimum": @120, @"OutputHeightMaximum": @(height),
+        @"MaxOutputDimensions": largest, @"MinScaleFactor": @1.0, @"MaxScaleFactor": @16.0, @"MaxDownscaleFactor": @16.0,
+        @"SupportedPixelFormats": @[ @(PICTURE_420F), @(PICTURE_420V), @(PICTURE_BGRA) ],
+        @"StabilizationSupported": @NO, @"GeometricDistortionCorrectionSupported": @NO, @"StyleEngineSupported": @NO,
+        @"CompressedStillImageCaptureSupported": @YES, @"FaceTrackingSupported": @YES, @"StreamingForegroundSegmentationSupported": @YES,
+        @"VisionDataConfigurationSupported": @YES, ALIGNMENT } mutableCopy];
+    NSMutableDictionary *raw = [output mutableCopy];
+    raw[@"SupportedPixelFormats"] = @[ @(RAW_BUFFER), @(PICTURE_FOURCC('b', 'g', 'g', '4')), @(PICTURE_FOURCC('r', 'g', 'g', '4')),
+        @(PICTURE_FOURCC('g', 'r', 'b', '4')), @(PICTURE_FOURCC('g', 'b', 'r', '4')) ];
+    NSDictionary *(^part)(int, NSArray *) = ^NSDictionary *(int side, NSArray *pixels) {
+        return @{ @"Supported": @YES, @"PostLTMThumbnailSupported": @YES, @"SupportedPixelFormats": pixels, ALIGNMENT,
+                  @"MaxOutputDimensions": @{ @"width": @(side), @"height": @(side), @"Width": @(side), @"Height": @(side) } };
+    };
+    NSArray *pixels = @[ @(PICTURE_FOURCC('L', '0', '0', '8')), @(PICTURE_BGRA), @(PICTURE_420F) ];
+    NSMutableDictionary *metadata = [@{ ALIGNMENT } mutableCopy], *outputs = [NSMutableDictionary dictionary];
+    for (NSString *name in @[ @"HumanFullBodiesMask", @"HumanSkinsMask", @"HumanHairMask", @"SkyMask", @"FocusSegmentationMask", @"LightSourceMask", @"KeypointDescriptorData", @"WeightSegmentMap" ])
+        metadata[name] = part(1024, pixels);
+    for (NSString *name in @[ @"LTMThumbnail", @"PreLTMThumbnail", @"PostColorProcessingThumbnail" ]) metadata[name] = part(512, pixels);
+    for (NSString *name in pixel_outputs()) outputs[name] = output;
+    for (NSString *name in raw_outputs()) outputs[name] = raw;
+    outputs[@"Metadata"] = metadata;
+    bool binned = number(kind[@"Binned"], 0), sifr = number(kind[@"SIFREnabled"], 0);
+    int focus = number(kind[@"AutoFocusSystem"], 2);
+    NSMutableDictionary *entry = [@{
+        @"FormatDescription": (__bridge_transfer id)description, @"PixelFormat": @(PICTURE_420F), @"Experimental": @NO,
+        @"VideoMinFrameRate": @1.0, @"VideoMaxFrameRate": @(number(kind[@"MaxFrameRate"], 60) * 1.0), @"VideoFieldOfView": about[@"FieldOfView"],
+        @"VideoMinIntegrationTime": @0.00001, @"VideoMaxIntegrationTime": @1.0, @"ISOBase": @50.0, @"DefaultAEMaxGain": @16.0,
+        @"VideoScaleFactor": @1.0, @"VideoIsBinned": @(binned), @"VideoBinningFactorHorizontal": binned ? @2 : @1, @"VideoBinningFactorVertical": binned ? @2 : @1,
+        @"SensorWidth": kind[@"SensorWidth"], @"SensorHeight": kind[@"SensorHeight"], @"SensorHDRMode": @0, @"QuadraBinningFactor": @0,
+        @"SubBandSplitEnabled": @NO, @"FocusPixelDataSupported": @(focus == 2), @"AutoFocusSystem": @(focus), @"SIFREnabled": @(sifr),
+        @"OptimizedForMidFrameSynchronization": @NO, @"SensorSigningEnabled": @NO, @"SupportedOutputs": outputs } mutableCopy];
+    if (kind[@"FESWidth"]) entry[@"FrontEndScalerOutputWidth"] = kind[@"FESWidth"], entry[@"FrontEndScalerOutputHeight"] = kind[@"FESHeight"];
+    if (sifr) entry[@"SIFRBinningFactor"] = kind[@"SIFRBinningFactor"];
+    return entry;
+}
+
+/* CMCapture compares these with its own idea of them (+[BWVideoFormat colorSpacePropertiesWithSourceColorSpace:...]) and refuses others. */
+static NSDictionary *color_of(uint32_t format, int width, int height, int space) {
+    bool wide = space == 1 || space == 2 || space == 5, ten = format == PICTURE_X420 || format == PICTURE_XF20;
+    CFStringRef primaries = kCVImageBufferColorPrimaries_ITU_R_709_2, matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4, transfer = kCVImageBufferTransferFunction_ITU_R_709_2;
+    if (format == PICTURE_420V && MAX(width, height) >= 960) {
+        matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+        if (wide) primaries = kCVImageBufferColorPrimaries_P3_D65;
+    } else if (format == PICTURE_420F && wide) primaries = kCVImageBufferColorPrimaries_P3_D65;
+    else if (ten && space == 3) {
+        primaries = kCVImageBufferColorPrimaries_ITU_R_2020, matrix = kCVImageBufferYCbCrMatrix_ITU_R_2020, transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+    } else if (ten && wide) {
+        primaries = kCVImageBufferColorPrimaries_P3_D65, matrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2, transfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+    }
+    return @{ (__bridge id)kCVImageBufferColorPrimariesKey: (__bridge id)primaries, (__bridge id)kCVImageBufferYCbCrMatrixKey: (__bridge id)matrix,
+              (__bridge id)kCVImageBufferTransferFunctionKey: (__bridge id)transfer };
+}
+
+static CVPixelBufferPoolRef pool_of(id v) {
+    return v && CFGetTypeID((__bridge CFTypeRef)v) == CVPixelBufferPoolGetTypeID() ? (__bridge CVPixelBufferPoolRef)v : NULL;
+}
+
+/* name, type, access, value when nothing was set. "=": copyProperty has it from elsewhere. */
+typedef struct { NSString *__unsafe_unretained name, *__unsafe_unretained type, *__unsafe_unretained access; id __unsafe_unretained value; } Property;
+#define EVERY_STREAM_PROPERTY(P) \
+    P(@"PortType", @"String", @"ReadOnly", about[@"PortType"]) P(@"SupportedPropertiesDictionary", @"Collection", @"ReadOnly", nil) \
+    P(@"SupportedFormatsArray", @"Collection", @"ReadOnly", formats) P(@"FormatIndex", @"Number", @"ReadWrite", @0) \
+    P(@"MinimumFrameRate", @"Number", @"ReadWrite", @15.0) P(@"MaximumFrameRate", @"Number", @"ReadWrite", @30.0) \
+    P(@"MaximumAllowedFrameRate", @"Number", @"ReadWrite", @60.0) P(@"ModuleInfo", @"Collection", @"ReadOnly", [self module]) \
+    P(@"SensorID", @"Number", @"ReadOnly", about[@"SensorID"]) P(@"VideoOutputsEnabled", @"Collection", @"ReadWrite", @{}) \
+    P(@"VideoOutputConfigurations", @"Collection", @"ReadWrite", outputs) P(@"VideoOutputHandlers", @"Collection", @"ReadWrite", @{}) \
+    P(@"BufferPoolsByOutput", @"Collection", @"ReadWrite", @{}) P(@"StillImageCaptureNow", @"Collection", @"WriteOnly", nil) \
+    P(@"StillImageCaptureNowAfterAutofocusTimeout", @"Collection", @"WriteOnly", nil) P(@"StillImageBufferQueue", @"BufferQueue", @"ReadWrite", nil) \
+    P(@"VideoRecordingInProgress", @"Boolean", @"ReadWrite", @NO) P(@"MultipleOutputSupportEnabled", @"Boolean", @"ReadWrite", @YES) \
+    P(@"FocalLength", @"Number", @"ReadOnly", about[@"FocalLength"]) P(@"LensFNumber", @"Number", @"ReadOnly", about[@"FNumber"]) \
+    P(@"PixelSize", @"Number", @"ReadOnly", about[@"PixelSize"]) P(@"SensorDimensions", @"Collection", @"ReadOnly", [self dimensions]) \
+    P(@"AEMaxGain", @"Number", @"ReadWrite", @16.0f) P(@"MemoryPoolID", @"Number", @"ReadWrite", @0) \
+    P(@"WhiteBalanceGain", @"Collection", @"ReadOnly", (@{ @"Red": @1.0f, @"Green": @1.0f, @"Blue": @1.0f })) \
+    P(@"SupportedColorSpaces", @"Collection", @"ReadOnly", @[ @0 ]) P(@"VideoOutputsColorInfo", @"Collection", @"ReadOnly", [self colors]) \
+    P(@"GeometricDistortionCorrectedRects", @"Collection", @"ReadOnly", [self rectangles]) P(@"StyleEngineConfigurations", @"Collection", @"ReadWrite", @{}) \
+    P(@"SensorRawOutputBufferPoolRequirements", @"Collection", @"ReadOnly", [self rawPool]) \
+    P(@"ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements", @"Collection", @"ReadOnly", @[ [self rawPool] ]) \
+    P(@"SensorRawOutputBufferPool", @"BufferPool", @"ReadWrite", nil) P(@"SensorRawOutputBufferPools", @"Collection", @"ReadWrite", @{}) \
+    P(@"SensorRawOutputRetainedBufferCount", @"Number", @"ReadWrite", @0) P(@"SensorRawOutputRetainedBufferCounts", @"Collection", @"ReadWrite", @{}) \
+    P(@"MaximumFrameRateForSensorRawOutputBufferPoolRequirements", @"Number", @"ReadWrite", @30.0) P(@"SceneClassifierVersion", @"Number", @"ReadWrite", @0) \
+    P(@"ColorSpace", @"Number", @"ReadWrite", @0) P(@"Streaming_YCbCrMatrix", @"String", @"ReadWrite", (__bridge id)kCVImageBufferYCbCrMatrix_ITU_R_709_2) \
+    P(@"ZoomFactor", @"Number", @"ReadWrite", @1.0) P(@"MaxZoomFactor", @"Number", @"ReadOnly", @16.0) \
+    P(@"MaxExposureDuration", @"Number", @"ReadWrite", @(1.0 / 30.0)) P(@"ExposureMode", @"Number", @"ReadWrite", @2) \
+    P(@"FocusMode", @"Number", @"ReadWrite", @2) P(@"WhiteBalanceMode", @"Number", @"ReadWrite", @2) P(@"FlashMode", @"String", @"ReadWrite", @"ForceFlashOff") \
+    P(@"AEStability", @"Number", @"ReadWrite", @0) P(@"AEConvergenceSpeed", @"Number", @"ReadWrite", @0) P(@"ExposureBias", @"Number", @"ReadWrite", @0) \
+    P(@"HistogramParams", @"Collection", @"ReadWrite", @{}) P(@"VideoStabilizationStrength", @"Number", @"ReadWrite", @0) \
+    P(@"FrameMetadataEnabled", @"Boolean", @"ReadWrite", @YES) P(@"CameraChannelIndex", @"Number", @"ReadOnly", about[@"Channel"]) \
+    P(@"ClientPriority", @"Number", @"ReadWrite", @0) P(@"Clock", @"Clock", @"ReadOnly", (__bridge id)CMClockGetHostTimeClock())
+
+static NSDictionary *described(NSString *type, NSString *access) { return @{ @"PropertyType": type, @"ReadWriteStatus": access }; }
+static NSDictionary *stream_properties(void) {
+    static NSDictionary *all;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+#define DESCRIBE(name, type, access, value) name: described(type, access),
+        all = @{ EVERY_STREAM_PROPERTY(DESCRIBE) };
+#undef DESCRIBE
+    });
+    return all;
+}
+
+/* One line for each property that nobody expected. */
+static void unexpected(const char *who, NSString *key) {
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static NSMutableSet *seen;
+    os_unfair_lock_lock(&lock);
+    NSString *line = [NSString stringWithFormat:@"%s %@", who, key];
+    bool first = ![seen containsObject:line];
+    if (!seen) seen = [NSMutableSet set];
+    [seen addObject:line];
+    os_unfair_lock_unlock(&lock);
+    if (first) camera_log("property not known: %s", line.UTF8String);
+}
+
+@implementation CameraStream
+- (NSDictionary *)kind {   /* locked, like all of these */
+    NSUInteger i = (NSUInteger)number(values[@"FormatIndex"], 0);
+    return kinds[i < kinds.count ? i : 0];
+}
+- (NSDictionary *)module {
+    NSString *name = about[@"Name"];
+    return @{ @"ModuleManufacturer": @"Asteroids", @"sensorID": about[@"SensorID"], @"SensorID": about[@"SensorID"], @"ModuleActuatorID": @0, @"ModuleLensID": @0,
+              @"ModuleIntegratorID": @0, @"ModuleFocusID": @0, @"ModuleIRFilterID": @0, @"ModuleBuildNumberString": @"1",
+              @"ModuleSerialNumberString": name, @"SensorSerialNumberString": name, @"SensorDieSerialNumberString": name,
+              @"SensorWidth": about[@"SensorWidth"], @"SensorHeight": about[@"SensorHeight"] };
+}
+- (NSDictionary *)dimensions { return @{ @"width": about[@"SensorWidth"], @"height": about[@"SensorHeight"] }; }
+- (NSDictionary *)rawPool {
+    NSDictionary *kind = self.kind;
+    return @{ @"MinimumBufferCount": @4, @"Width": kind[@"SensorWidth"], @"Height": kind[@"SensorHeight"], @"BytesPerRowAlignment": @64, @"PlaneAlignment": @4096,
+              @"PixelFormatType": @(RAW_BUFFER) };
+}
+- (NSDictionary *)colors {
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    for (NSString *name in @[ @"PrimaryScaler", @"SecondaryScaler", @"IntermediateTap", @"StillImage", @"StillImageIntermediateTap", @"StillImageRaw", @"Raw", @"ProResRaw", @"HueMap" ]) {
+        NSDictionary *output = dictionary(outputs[name]);
+        all[name] = color_of((uint32_t)number(output[@"PixelFormat"], PICTURE_420F), number(output[@"Width"], 1280), number(output[@"Height"], 720),
+                             number(output[@"ColorSpace"] ?: values[@"ColorSpace"], 0));
+    }
+    return all;
+}
+- (NSDictionary *)rectangles {   /* in the pixels of the output; an empty answer costs the stream all its formats */
+    NSDictionary *kind = self.kind, *output = dictionary(outputs[@"PrimaryScaler"]);
+    int width = number(output[@"Width"], 0), height = number(output[@"Height"], 0);
+    if (width <= 0 || height <= 0) width = number(kind[@"FESWidth"] ?: kind[@"SensorWidth"], 0), height = number(kind[@"FESHeight"] ?: kind[@"SensorHeight"], 0);
+    NSDictionary *all = @{ @"X": @0.0, @"Y": @0.0, @"Width": @(width * 1.0), @"Height": @(height * 1.0) };
+    return @{ @"PrimaryScaler": all, @"SecondaryScaler": all, @"StillImage": all, @"IntermediateTap": all };
+}
+- (OSStatus)copy:(NSString *)key to:(CFTypeRef *)out {
+    os_unfair_lock_lock(&lock);
+    OSStatus rc = invalid ? ErrorInvalidated : noErr;
+    id value = nil;
+    if (!rc) {
+        NSDictionary *known = stream_properties()[key];
+        value = [known[@"ReadWriteStatus"] isEqualToString:@"ReadOnly"] || [key isEqualToString:@"VideoOutputConfigurations"] ? nil : values[key];
+        if ([key isEqualToString:@"SupportedPropertiesDictionary"]) value = stream_properties();
+        else if (!value && known) {
+#define ANSWER(name, type, access, answer) if (!value && [key isEqualToString:name]) value = answer;
+            EVERY_STREAM_PROPERTY(ANSWER)
+#undef ANSWER
+        } else if (!value) rc = ErrorNotSupported;
+    }
+    os_unfair_lock_unlock(&lock);
+    if (rc == ErrorNotSupported) unexpected("stream, read", key);
+    if (!rc) *out = value ? CFBridgingRetain(value) : NULL;
+    return rc;
+}
+- (OSStatus)set:(NSString *)key to:(id)value {
+    NSString *line = nil;
+    __attribute__((objc_precise_lifetime, unused)) id old;   /* let go of after the lock: a handler's block may hold anything */
+    os_unfair_lock_lock(&lock);
+    if (invalid) {
+        os_unfair_lock_unlock(&lock);
+        return ErrorInvalidated;
+    }
+    if ([key isEqualToString:@"VideoOutputConfigurations"]) {
+        old = outputs;
+        outputs = dictionary(value) ? merged_outputs(outputs, value) : default_outputs();
+        NSMutableString *all = [NSMutableString string];
+        for (NSString *name in pixel_outputs()) {
+            NSDictionary *o = dictionary(outputs[name]);
+            if (o[@"Width"]) [all appendFormat:@" %@ %@x%@ %@%s", name, o[@"Width"], o[@"Height"], text4((uint32_t)number(o[@"PixelFormat"], 0)), pool_of(o[@"BufferPool"]) ? " pool" : ""];
+        }
+        line = all;
+    } else if ([key hasPrefix:@"StillImageCaptureNow"]) {
+        [stills addObject:dictionary(value) ?: @{}];
+        line = [value description];
+    } else {
+        old = values[key];
+        values[key] = value;
+        if ([key isEqualToString:@"FormatIndex"]) line = [NSString stringWithFormat:@"%@ %@", value, [[self.kind description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
+        else if ([key hasSuffix:@"FrameRate"] || [key isEqualToString:@"ZoomFactor"] || [key isEqualToString:@"VideoRecordingInProgress"]) line = [value description];
+        else if ([key isEqualToString:@"VideoOutputsEnabled"]) line = [[value description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        else if ([key isEqualToString:@"VideoOutputHandlers"] || [key isEqualToString:@"BufferPoolsByOutput"]) line = [[dictionary(value) allKeys] componentsJoinedByString:@" "];
+    }
+    os_unfair_lock_unlock(&lock);
+    if (line) camera_log("%s: %s = %s", [about[@"Name"] UTF8String], key.UTF8String, line.UTF8String);
+    else if (!stream_properties()[key]) unexpected("stream, set", key);
+    return noErr;
+}
+@end
+
+/* --- frames --- */
+/* CMCapture adds to this dictionary in place, so it has to be a mutable one. */
+static NSMutableDictionary *frame_metadata(CameraStream *s, NSDictionary *kind, double rate, CMTime time, uint64_t n, uint64_t exposure, CVPixelBufferRef buffer) {
+    NSMutableDictionary *(^whole)(void) = ^{ return [@{ @"X": @0.0, @"Y": @0.0, @"Width": @1.0, @"Height": @1.0 } mutableCopy]; };
+    double lines = MIN(exposure / 16., 5214.), gain = exposure ? exposure / 16. / lines : 1;
+    return [@{ @"PortType": s->about[@"PortType"], @"SensorID": s->about[@"SensorID"], @"RawSensorWidth": kind[@"SensorWidth"], @"RawSensorHeight": kind[@"SensorHeight"],
+               @"QuadraBinningFactor": @1, @"FinalCropRect": whole(), @"TotalSensorCropRect": whole(),
+               @"ValidBufferRect": [@{ @"X": @0, @"Y": @0, @"Width": @(CVPixelBufferGetWidth(buffer)), @"Height": @(CVPixelBufferGetHeight(buffer)) } mutableCopy],
+               @"ExposureTime": @(exposure ? lines * 6.4e-6 : 1 / 30.), @"CurrentFrameRate": @(rate), @"Gain": @(gain), @"NormalizedSNR": @25.0, @"LuxLevel": @500,
+               @"FocalLenIn35mmFilm": s->about[@"Focal35"], @"Timestamp": @((int64_t)(CMTimeGetSeconds(time) * 1e9)), @"FrameCount": @(n), @"FocusPosition": @128,
+               @"CurrentFocusPosition": @128, @"AEStable": @YES, @"AFStable": @YES, @"AWBStable": @YES } mutableCopy];
+}
+
+typedef struct { PictureSource picture; bool there; uint64_t exposure; CMTime time; PictureLook look; } Frame;
+
+static bool draw(CVPixelBufferRef buffer, const Frame *frame, bool picture, uint32_t zoom) {
+    static uint16_t curve[1024];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ picture_curve(curve); });
+    PictureTarget t = { .format = CVPixelBufferGetPixelFormatType(buffer), .width = (uint32_t)CVPixelBufferGetWidth(buffer), .height = (uint32_t)CVPixelBufferGetHeight(buffer) };
+    bool bgra = t.format == PICTURE_BGRA, ten = t.format == PICTURE_X420 || t.format == PICTURE_XF20;
+    if (!picture_supported(t.format) || t.width > PICTURE_MAX_WIDTH || CVPixelBufferGetPlaneCount(buffer) != (bgra ? 0 : 2) || CVPixelBufferLockBaseAddress(buffer, 0)) return false;
+    t.matrix709 = t.format == PICTURE_420V && MAX(t.width, t.height) >= 960;
+    if (bgra) t.plane[0] = CVPixelBufferGetBaseAddress(buffer), t.stride[0] = CVPixelBufferGetBytesPerRow(buffer);
+    else for (size_t i = 0; i < 2; i++) t.plane[i] = CVPixelBufferGetBaseAddressOfPlane(buffer, i), t.stride[i] = CVPixelBufferGetBytesPerRowOfPlane(buffer, i);
+    bool ok = t.plane[0] && (bgra || t.plane[1]) && t.stride[0] >= (size_t)t.width * (bgra ? 4 : ten ? 2 : 1);
+    if (ok && picture && frame->there) {
+        const PictureTarget *target = &t;
+        uint32_t parts = 8, step = (t.height / parts + 2) & ~1u;
+        dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) {
+            uint32_t from = (uint32_t)i * step;
+            if (from < target->height) picture_rows(&frame->picture, &frame->look, zoom, curve, target, from, MIN(from + step, target->height));
+        });
+    } else if (ok) picture_plain(&t);
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    return ok;
+}
+
+static CMSampleBufferRef sample_of(CVPixelBufferRef buffer, CMTime time, double rate, NSDictionary *metadata) CF_RETURNS_RETAINED;
+static CMSampleBufferRef sample_of(CVPixelBufferRef buffer, CMTime time, double rate, NSDictionary *metadata) {
+    CMVideoFormatDescriptionRef format = NULL;
+    CMSampleBufferRef sample = NULL;
+    if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, buffer, &format)) return NULL;
+    CMSampleTimingInfo timing = { CMTimeMakeWithSeconds(1 / rate, 60000), time, kCMTimeInvalid };
+    CMSampleBufferCreateForImageBuffer(NULL, buffer, true, NULL, NULL, format, &timing, &sample);
+    CFRelease(format);
+    if (sample) CMSetAttachment(sample, CFSTR("MetadataDictionary"), (__bridge CFTypeRef)metadata, kCMAttachmentMode_ShouldPropagate);
+    return sample;
+}
+
+/* For one output of one stream. still: the options of StillImageCaptureNow. */
+static bool deliver(CameraStream *s, NSString *name, NSDictionary *handlers, NSDictionary *output, CVPixelBufferPoolRef pool, CMBufferQueueRef queue,
+                    NSDictionary *kind, double rate, const Frame *frame, NSDictionary *still) {
+    CVPixelBufferRef buffer = NULL;
+    CVReturn rc = kCVReturnError;
+    if (pool && still) rc = CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &buffer);
+    else if (pool) {
+        /* A slow receiver gets fewer frames, not more memory: cameracaptured has a limit. */
+        int most = MIN(MAX(number(((__bridge NSDictionary *)CVPixelBufferPoolGetAttributes(pool))[(__bridge id)kCVPixelBufferPoolMinimumBufferCountKey], 0), 4), 6);
+        rc = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, pool, (__bridge CFDictionaryRef)@{ (__bridge id)kCVPixelBufferPoolAllocationThresholdKey: @(most) }, &buffer);
+        if (rc && (s->dropped++ % 300) == 0) camera_log("%s: no buffer for %s: %d, %llu so far", [s->about[@"Name"] UTF8String], name.UTF8String, rc, s->dropped);
+    } else if (!still && (s->waited++ % 300) == 0) camera_log("%s: %s has no pool yet", [s->about[@"Name"] UTF8String], name.UTF8String);
+    if (rc && still) {
+        int format = number(output[@"PixelFormat"], PICTURE_420F), width = number(output[@"Width"], 4032), height = number(output[@"Height"], 3024);
+        NSDictionary *attributes = @{ (__bridge id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (__bridge id)kCVPixelBufferMetalCompatibilityKey: @YES };
+        rc = CVPixelBufferCreate(NULL, (size_t)width, (size_t)height, picture_supported((uint32_t)format) ? (uint32_t)format : PICTURE_420F, (__bridge CFDictionaryRef)attributes, &buffer);
+    }
+    if (rc || !buffer) return false;
+    uint64_t began = mach_absolute_time();
+    uint32_t format = CVPixelBufferGetPixelFormatType(buffer);
+    int width = (int)CVPixelBufferGetWidth(buffer), height = (int)CVPixelBufferGetHeight(buffer);
+    bool ok = draw(buffer, frame, number(s->about[@"Picture"], 0), (uint32_t)([s->about[@"Zoom"] doubleValue] * 256));
+    if (!ok) {
+        static bool said;
+        if (!said) said = true, camera_log("%s: %s wants %s %dx%d", [s->about[@"Name"] UTF8String], name.UTF8String, text4(format).UTF8String, width, height);
+        CVPixelBufferRelease(buffer);
+        return false;
+    }
+    uint64_t drawn = mach_absolute_time();
+    CVBufferSetAttachments(buffer, (__bridge CFDictionaryRef)color_of(format, width, height, number(output[@"ColorSpace"], 0)), kCVAttachmentMode_ShouldPropagate);
+    NSMutableDictionary *metadata = frame_metadata(s, kind, rate, frame->time, s->sent + 1, frame->there ? frame->exposure : 0, buffer);
+    for (NSString *key in @[ @"SettingsID", @"CaptureSettingsID", @"StillImageCaptureType", @"CaptureType" ]) if (still[key]) metadata[key] = still[key];
+    CVBufferSetAttachment(buffer, CFSTR("MetadataDictionary"), (__bridge CFTypeRef)metadata, kCVAttachmentMode_ShouldPropagate);
+    PixelHandler pixels = handlers[@"PixelBufferHandler"];
+    SampleHandler samples = handlers[@"SampleBufferHandler"] ?: handlers[@"DataBufferHandler"];
+    if (pixels) pixels(buffer, frame->time);
+    else {
+        CMSampleBufferRef sample = sample_of(buffer, frame->time, rate, metadata);
+        if (sample && samples) samples(sample);
+        else if (sample && queue) CMBufferQueueEnqueue(queue, sample);
+        if (sample) CFRelease(sample);
+    }
+    uint64_t n = ++s->sent;
+    if (still || n < 4 || n % 150 == 0) {
+        mach_timebase_info_data_t base;
+        mach_timebase_info(&base);
+        double ms = (double)base.numer / base.denom / 1e6;
+        camera_log("%s: frame %llu to %s, %s %dx%d%s, drawn in %.1f ms, taken in %.1f ms, exposure %llu, gains %u %u", [s->about[@"Name"] UTF8String], n, name.UTF8String,
+                   text4(format).UTF8String, width, height, still ? ", still" : "", (drawn - began) * ms, (mach_absolute_time() - drawn) * ms, frame->exposure, frame->look.red, frame->look.blue);
+    }
+    CVPixelBufferRelease(buffer);
+    return true;
+}
+
+static void deliver_all(CameraStream *s, const Frame *frame) {
+    os_unfair_lock_lock(&s->lock);
+    bool active = s->running && !s->invalid;
+    NSDictionary *outputs = s->outputs, *handlers = dictionary(s->values[@"VideoOutputHandlers"]), *enabled = dictionary(s->values[@"VideoOutputsEnabled"]);
+    NSDictionary *pools = dictionary(s->values[@"BufferPoolsByOutput"]), *kind = s.kind;
+    id queue = s->values[@"StillImageBufferQueue"];
+    double rate = MIN([s->values[@"MaximumFrameRate"] ?: @30 doubleValue], [s->values[@"MaximumAllowedFrameRate"] ?: @60 doubleValue]);
+    rate = MIN(MAX(rate, 1), 30);
+    NSArray *stills = active ? [s->stills copy] : @[];
+    if (active) [s->stills removeAllObjects];
+    /* The camera gives 30 frames a second; a stream with a lower rate gets those that keep to it. */
+    bool due = !CMTIME_IS_VALID(s->last) || CMTimeGetSeconds(CMTimeSubtract(frame->time, s->last)) > .95 / rate - .005;
+    if (active && due) s->last = frame->time;
+    os_unfair_lock_unlock(&s->lock);
+    if (!active) return;
+    CVPixelBufferPoolRef (^pool)(NSString *) = ^(NSString *name) { return pool_of(pools[name]) ?: pool_of(dictionary(outputs[name])[@"BufferPool"]); };
+    if (due) for (NSString *name in @[ @"PrimaryScaler", @"SecondaryScaler", @"IntermediateTap" ]) {
+        NSDictionary *h = dictionary(handlers[name]);
+        if (!h.count || (enabled.count && !number(enabled[name], 0))) continue;
+        os_unfair_lock_lock(&s->lock);
+        active = s->running && !s->invalid;
+        os_unfair_lock_unlock(&s->lock);
+        if (active) deliver(s, name, h, dictionary(outputs[name]), pool(name), NULL, kind, rate, frame, nil);
+    }
+    for (NSDictionary *options in stills) {
+        NSDictionary *h = dictionary(handlers[@"StillImage"]);
+        if (!deliver(s, @"StillImage", h, dictionary(outputs[@"StillImage"]), pool(@"StillImage"), (__bridge CMBufferQueueRef)queue, kind, rate, frame, options))
+            camera_log("%s: a still was lost", [s->about[@"Name"] UTF8String]);
+    }
+}
+
+/* One thread for all streams: a frame, then everyone who wants it. It ends when no stream runs. */
+static struct {
+    os_unfair_lock lock;
+    NSHashTable<CameraStream *> *streams;   /* the running ones */
+    bool thread;
+} pump = { .lock = OS_UNFAIR_LOCK_INIT };
+
+#ifdef CAMERA_DEBUG
+/* What the camera does, in numbers: every 60th frame, and how long a preview picture of it takes to make. */
+static void report(const Frame *frame, uint64_t number_now, uint32_t mean) {
+    static uint64_t number_then;
+    static CMTime then;
+    if (number_now < number_then) number_then = 0;
+    if (number_then && number_now < number_then + 60) return;
+    double seconds = number_then ? CMTimeGetSeconds(CMTimeSubtract(frame->time, then)) : 0, took = 0;
+    CVPixelBufferRef buffer = NULL;
+    if (!CVPixelBufferCreate(NULL, 1440, 1080, PICTURE_420F, NULL, &buffer)) {
+        CFTimeInterval before = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
+        bool ok = draw(buffer, frame, true, 256);
+        took = ok ? CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) - before : -1;
+        CVPixelBufferRelease(buffer);
+    }
+    camera_log("frame %llu: %.1f a second, brightness %u, exposure %llu, red %u, blue %u, a picture in %.1f ms", number_now,
+               seconds > 0 ? (double)(number_now - number_then) / seconds : 0, mean, frame->exposure, (unsigned)frame->look.red, (unsigned)frame->look.blue, took * 1000);
+    number_then = number_now, then = frame->time;
+}
+#endif
+
+static void *pump_thread(__unused void *context) {
+    pthread_setname_np("asteroids.camera");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    PictureLook look = PICTURE_LOOK_FIRST;
+    uint64_t start[4] = { 0 }, last = 0, judged = 0, failures = 0;
+    __unused uint32_t mean = 0;
+    uint16_t *calm = NULL, grain[64];       /* the frames' running average, without most of the grain */
+    uint32_t averaged = 0;
+    uint64_t exposed = 0;
+    bool started = false;
+    for (;;) @autoreleasepool {
+        os_unfair_lock_lock(&pump.lock);
+        NSArray<CameraStream *> *streams = pump.streams.allObjects;
+        if (!streams.count) {
+            pump.thread = false;
+            /* Under the lock: the next thread starts the camera after this one has stopped it. */
+            if (started) IOConnectCallScalarMethod(service.port, AppleCameraStop, NULL, 0, NULL, NULL);
+            os_unfair_lock_unlock(&pump.lock);
+            free(calm);
+            camera_log("camera off");
+            return NULL;
+        }
+        os_unfair_lock_unlock(&pump.lock);
+        bool wanted = false;
+        for (CameraStream *s in streams) wanted |= number(s->about[@"Picture"], 0) != 0;
+        Frame frame = { .look = look };
+        if (wanted && !started && failures < 5) {
+            uint32_t count = 4;
+            kern_return_t rc = service_port() ? IOConnectCallScalarMethod(service.port, AppleCameraStart, NULL, 0, start, &count) : kIOReturnNoDevice;
+            bool fits = !rc && count == 4 && start[0] <= PICTURE_MAX_SENSOR && start[0] >= 64 && start[1] >= 64 && start[1] <= 4096 && start[2] >= start[0] * 5 / 4 &&
+                start[3] >= start[1] * start[2] && start[3] <= service.size;
+            camera_log("camera on: 0x%x, %llux%llu, %llu bytes a line, step 0x%llx of 0x%zx", rc, start[0], start[1], start[2], start[3], service.size);
+            if (fits) started = true; else failures++;
+            free(calm);
+            calm = fits ? malloc((size_t)(start[0] * start[1]) * sizeof(*calm)) : NULL, averaged = 0;
+        }
+        if (wanted && started) {
+            uint64_t in[2] = { last, 200 }, out[4] = { 0 };
+            uint32_t count = 4;
+            kern_return_t rc = IOConnectCallScalarMethod(service.port, AppleCameraNext, in, 2, out, &count);
+            if (rc == kIOReturnTimeout) continue;
+            if (rc || count != 4 || (out[0] + 1) * start[3] > service.size) {
+                camera_log("next frame: 0x%x", rc);
+                IOConnectCallScalarMethod(service.port, AppleCameraStop, NULL, 0, NULL, NULL);
+                started = false;
+                if (++failures >= 5) camera_log("the camera stays off");
+                usleep(100000);
+                continue;
+            }
+            last = out[1];
+            failures = 0;
+            frame.there = true;
+            frame.picture = (PictureSource){ service.frames + out[0] * start[3], (uint32_t)start[0], (uint32_t)start[1], (uint32_t)start[2], NULL };
+            if (calm) {
+                uint64_t scale = exposed ? out[3] * 256 / exposed : 256;
+                if (!exposed || out[3] != exposed) picture_grain(out[3], grain);
+                /* Four times as bright or dark is another picture. */
+                if (scale < 64 || scale > 1024) averaged = 0;
+                const PictureSource *in = &frame.picture;
+                const uint16_t *g = grain;
+                uint32_t parts = 8, step = (in->height / parts + 2) & ~1u, done = averaged, by = (uint32_t)scale;
+                uint16_t *to = calm;
+                dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) {
+                    uint32_t from = (uint32_t)i * step;
+                    if (from < in->height) picture_calm(in, to, g, done, by, from, MIN(from + step, in->height));
+                });
+                if (averaged < 100) averaged++;
+                exposed = out[3], frame.picture.calm = calm;
+            }
+            frame.exposure = out[3];
+            frame.time = CMClockMakeHostTimeFromSystemUnits(out[2]);
+            if (last >= judged + 3) {
+                uint64_t before = look.exposure;
+                picture_judge(&frame.picture, frame.exposure, &look, &mean);
+                if (look.exposure != before) IOConnectCallScalarMethod(service.port, AppleCameraExpose, &look.exposure, 1, NULL, NULL);
+                judged = last;
+                frame.look = look;
+            }
+#ifdef CAMERA_DEBUG
+            report(&frame, last, mean);
+#endif
+        } else {
+            usleep(33000);
+            frame.time = CMClockGetTime(CMClockGetHostTimeClock());
+        }
+        for (CameraStream *s in streams) deliver_all(s, &frame);
+    }
+}
+
+static void pump_set(CameraStream *s, bool on) {
+    os_unfair_lock_lock(&pump.lock);
+    if (!pump.streams) pump.streams = [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality];
+    if (on) [pump.streams addObject:s]; else [pump.streams removeObject:s];
+    if (on && !pump.thread) {
+        pthread_t thread;
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attributes, 1 << 20);
+        pump.thread = !pthread_create(&thread, &attributes, pump_thread, NULL);
+        pthread_attr_destroy(&attributes);
+    }
+    os_unfair_lock_unlock(&pump.lock);
+}
+
+#ifdef CAMERA_DEBUG
+/* Ten seconds of the camera a minute and a half after the start, without an app: only numbers go to the log. The stream belongs to nobody
+ * and does not run, so no frame leaves the plug-in. */
+static void test_alone(NSDictionary *about) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CameraStream *s = [CameraStream new];
+        s->lock = OS_UNFAIR_LOCK_INIT, s->about = about, s->kinds = about[@"Formats"], s->outputs = default_outputs(), s->last = kCMTimeInvalid;
+        s->values = [NSMutableDictionary dictionary], s->stills = [NSMutableArray array];
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90 * (int64_t)NSEC_PER_SEC), queue, ^{
+            camera_log("test without an app: ten seconds");
+            pump_set(s, true);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC), queue, ^{ pump_set(s, false); camera_log("test without an app: over"); });
+        });
+    });
+}
+#endif
+
+/* --- the stream's table --- */
+typedef struct { void *mine; } Storage;      /* a retained CameraStream or CameraDevice */
+static id mine(Object object) {
+    Storage *s = object ? object_storage(object) : NULL;
+    return s && s->mine ? (__bridge id)s->mine : nil;
+}
+static void gone(Object object) {
+    Storage *s = object_storage(object);
+    if (s && s->mine) CFRelease(s->mine), s->mine = NULL;
+}
+static OSStatus stream_run(Object object, bool on) {
+    CameraStream *s = mine(object);
+    if (!s) return ErrorParameter;
+    os_unfair_lock_lock(&s->lock);
+    bool invalid = s->invalid, change = s->running != on;
+    if (!invalid || !on) s->running = on;
+    if (on) s->last = kCMTimeInvalid;
+    else [s->stills removeAllObjects];
+    os_unfair_lock_unlock(&s->lock);
+    if (invalid && on) return ErrorInvalidated;
+    if (!change) return noErr;
+    camera_log("%s: %s after %llu frames", [s->about[@"Name"] UTF8String], on ? "start" : "stop", s->sent);
+    pump_set(s, on);
+    if (!invalid) notification_post(notification_center(), on ? CFSTR("StreamStarted") : CFSTR("StreamStopped"), object, NULL);
+    return noErr;
+}
+static OSStatus stream_start(Object object) { return stream_run(object, true); }
+static OSStatus stream_stop(Object object) { return stream_run(object, false); }
+static void stream_invalidate(Object object) {
+    CameraStream *s = mine(object);
+    if (!s) return;
+    os_unfair_lock_lock(&s->lock);
+    s->invalid = true;
+    os_unfair_lock_unlock(&s->lock);
+    stream_run(object, false);
+}
+static void stream_finalize(Object object) { stream_invalidate(object); gone(object); }
+static CFStringRef stream_describe(Object object) {
+    CameraStream *s = mine(object);
+    return CFStringCreateWithFormat(NULL, NULL, CFSTR("<AsteroidsCameraStream %p %@>"), object, (__bridge CFStringRef)(s ? s->about[@"Name"] : @"-"));
+}
+static OSStatus stream_copy(Object object, CFStringRef key, __unused CFAllocatorRef allocator, void *out) {
+    CameraStream *s = mine(object);
+    return s && key && out ? [s copy:(__bridge NSString *)key to:out] : ErrorParameter;
+}
+static OSStatus stream_set(Object object, CFStringRef key, CFTypeRef value) {
+    CameraStream *s = mine(object);
+    return s && key ? [s set:(__bridge NSString *)key to:(__bridge id)value] : ErrorParameter;
+}
+static OSStatus stream_attach(Object object, CMSampleBufferRef sample, __unused CFDictionaryRef options) {
+    CameraStream *s = mine(object);
+    CVPixelBufferRef buffer = sample ? CMSampleBufferGetImageBuffer(sample) : NULL;
+    if (!s || !buffer || CMGetAttachment(sample, CFSTR("MetadataDictionary"), NULL)) return noErr;
+    os_unfair_lock_lock(&s->lock);
+    NSDictionary *kind = s.kind;
+    os_unfair_lock_unlock(&s->lock);
+    CMTime time = CMSampleBufferGetPresentationTimeStamp(sample);
+    if (!CMTIME_IS_NUMERIC(time)) time = CMClockGetTime(CMClockGetHostTimeClock());
+    CMSetAttachment(sample, CFSTR("MetadataDictionary"), (__bridge CFTypeRef)frame_metadata(s, kind, 30, time, s->sent, 0, buffer), kCMAttachmentMode_ShouldPropagate);
+    return noErr;
+}
+static OSStatus stream_prepare(__unused Object object) { return noErr; }
+
+static const BaseClass stream_base = { 1, sizeof(Storage), NULL, stream_invalidate, stream_finalize, stream_describe, stream_copy, stream_set };
+static const StreamClass stream_calls = { 3, stream_start, stream_stop, stream_attach, stream_prepare };
+static const StreamTable stream_table = { 0, &stream_base, &stream_calls };
+
+/* --- the device --- */
+@interface CameraDevice : NSObject {
+@public
+    os_unfair_lock lock;
+    bool invalid;
+    NSArray *streams;
+    NSMutableDictionary *values;
+}
+@end
+@implementation CameraDevice
+@end
+
+static NSDictionary *device_properties(void) {
+    static NSDictionary *all;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        all = @{ @"SupportedPropertiesDictionary": described(@"Collection", @"ReadOnly"), @"StreamArray": described(@"Collection", @"ReadOnly"),
+                 @"Clock": described(@"Clock", @"ReadOnly"), @"FirmwareLoaded": described(@"Boolean", @"ReadOnly"), @"Hidden": described(@"Boolean", @"ReadOnly"),
+                 @"UniqueID": described(@"String", @"ReadOnly"), @"LocalizedName": described(@"String", @"ReadOnly"), @"NonLocalizedName": described(@"String", @"ReadOnly"),
+                 @"SupportedISPProcessionSessionTypes": described(@"Collection", @"ReadOnly"), @"MemoryPoolID": described(@"Number", @"ReadWrite"),
+                 @"ClientPriority": described(@"Number", @"ReadWrite") };
+    });
+    return all;
+}
+static void device_invalidate(Object object) {
+    CameraDevice *d = mine(object);
+    if (!d) return;
+    os_unfair_lock_lock(&d->lock);
+    d->invalid = true;
+    os_unfair_lock_unlock(&d->lock);
+}
+static void device_finalize(Object object) { device_invalidate(object); gone(object); }
+static CFStringRef device_describe(Object object) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("<AsteroidsCameraDevice %p>"), object); }
+static OSStatus device_copy(Object object, CFStringRef name, __unused CFAllocatorRef allocator, void *out) {
+    CameraDevice *d = mine(object);
+    if (!d || !name || !out) return ErrorParameter;
+    NSString *key = (__bridge NSString *)name;
+    os_unfair_lock_lock(&d->lock);
+    OSStatus rc = d->invalid ? ErrorInvalidated : noErr;
+    id value = d->values[key];
+    if (!value) value = @{ @"SupportedPropertiesDictionary": device_properties(), @"StreamArray": d->streams, @"Clock": (__bridge id)CMClockGetHostTimeClock(), @"FirmwareLoaded": @YES,
+                           @"Hidden": @NO, @"UniqueID": @"AsteroidsCamera", @"LocalizedName": @"Camera", @"NonLocalizedName": @"Camera", @"SupportedISPProcessionSessionTypes": @[],
+                           @"MemoryPoolID": @0, @"ClientPriority": @0 }[key];
+    os_unfair_lock_unlock(&d->lock);
+    if (!rc && !value) rc = ErrorNotSupported, unexpected("device, read", key);
+    if (!rc) *(CFTypeRef *)out = CFBridgingRetain(value);
+    return rc;
+}
+static OSStatus device_set(Object object, CFStringRef name, CFTypeRef value) {
+    CameraDevice *d = mine(object);
+    if (!d || !name) return ErrorParameter;
+    NSString *key = (__bridge NSString *)name;
+    os_unfair_lock_lock(&d->lock);
+    OSStatus rc = d->invalid ? ErrorInvalidated : noErr;
+    if (!rc) d->values[key] = (__bridge id)value;
+    os_unfair_lock_unlock(&d->lock);
+    if (!device_properties()[key]) unexpected("device, set", key);
+    return rc;
+}
+static OSStatus device_control(__unused Object object, __unused CFArrayRef streams, __unused CFDictionaryRef options) { return noErr; }
+
+static const BaseClass device_base = { 1, sizeof(Storage), NULL, device_invalidate, device_finalize, device_describe, device_copy, device_set };
+static const DeviceClass device_calls = { 1, NULL, device_control, device_control };
+static const DeviceTable device_table = { 0, &device_base, &device_calls };
+
+static id make(CFAllocatorRef allocator, const void *table, CFTypeID type, id content) {
+    Object object = NULL;
+    if (object_create(allocator, table, type, &object) || !object) return nil;
+    ((Storage *)object_storage(object))->mine = (void *)CFBridgingRetain(content);
+    return CFBridgingRelease(object);
+}
+
+__attribute__((visibility("default")))
+OSStatus ISPCaptureDeviceCreate(CFAllocatorRef allocator, __unused CFDictionaryRef options, CFTypeRef *out) {
+    if (!out) return ErrorParameter;
+    *out = NULL;
+    if (!resolve()) return ErrorNotSupported;
+    @autoreleasepool {
+        camera_install_hooks();
+        NSArray *cameras = [NSDictionary dictionaryWithContentsOfFile:@CAMERA_STREAMS][@"Streams"];
+        NSMutableArray *streams = [NSMutableArray array];
+        for (NSDictionary *about in cameras) {
+            CameraStream *s = [CameraStream new];
+            s->lock = OS_UNFAIR_LOCK_INIT;
+            s->about = about, s->kinds = about[@"Formats"], s->outputs = default_outputs(), s->last = kCMTimeInvalid;
+            s->values = [NSMutableDictionary dictionary], s->stills = [NSMutableArray array];
+            NSMutableArray *formats = [NSMutableArray array];
+            for (NSDictionary *kind in s->kinds) [formats addObject:format_entry(kind, about) ?: @{}];
+            s->formats = formats;
+            id stream = make(allocator, &stream_table, stream_class(), s);
+            if (stream) [streams addObject:stream];
+        }
+        CameraDevice *d = [CameraDevice new];
+        d->lock = OS_UNFAIR_LOCK_INIT;
+        d->streams = streams, d->values = [NSMutableDictionary dictionary];
+        id device = streams.count ? make(allocator, &device_table, device_class(), d) : nil;
+        camera_log("device: %lu of %lu cameras", (unsigned long)streams.count, (unsigned long)cameras.count);
+        if (!device) return ErrorParameter;
+        *out = CFBridgingRetain(device);
+#ifdef CAMERA_DEBUG
+        test_alone(cameras[0]);
+#endif
+    }
+    return noErr;
+}

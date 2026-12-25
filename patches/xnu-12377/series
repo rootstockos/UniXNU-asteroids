@@ -57,3 +57,7 @@ zzzzzzzzzo-board-baseband-firmware-mount.patch
 zzzzzzzzzp-board-drop-kernel-tests.patch
 # CommCenter and its helpers see hardware, not a virtual device (board variant "cellular" only).
 zzzzzzzzzq-board-telephony-not-virtual.patch
+# The capture plug-in and its settings (camera=6).
+zzzzzzzzzr-board-camera-plugin-mount.patch
+# iOS's camera service sees hardware, not a virtual machine (camera=6).
+zzzzzzzzzs-board-camera-not-virtual.patch

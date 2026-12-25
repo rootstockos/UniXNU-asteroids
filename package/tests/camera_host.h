@@ -31,6 +31,18 @@ static inline void thread_terminate(thread_t) {}
 static inline void thread_deallocate(thread_t) {}
 static inline kern_return_t kernel_thread_start(void (*f)(void *, wait_result_t), void *p, thread_t *) {f(p, 0); return 0;}
 
+// One thread is enough here: whoever sleeps on the lock runs the service's thread meanwhile (camera_host.cpp).
+struct IOLock {int held;};
+enum {THREAD_UNINT = 0, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1};
+IOLock *IOLockAlloc();
+void IOLockLock(IOLock *lock);
+void IOLockUnlock(IOLock *lock);
+static inline void IOLockWakeup(IOLock *lock, void *, bool) {if (!lock->held) abort();}
+int IOLockSleepDeadline(IOLock *lock, void *event, uint64_t deadline, int);
+uint64_t mach_absolute_time();
+static inline void clock_interval_to_deadline(uint32_t n, uint32_t unit, uint64_t *end) {*end = mach_absolute_time() + (uint64_t)n * unit / 1000;}
+#define IONewZero(type, count) static_cast<type *>(calloc(count, sizeof(type)))
+
 typedef uint32_t IOOptionBits;
 typedef uint64_t IOByteCount;
 typedef int IOReturn;

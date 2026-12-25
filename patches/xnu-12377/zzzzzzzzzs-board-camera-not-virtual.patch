@@ -1,0 +1,28 @@
+asteroids: iOS's camera service is told that it runs on hardware (camera=6 only). On a virtual machine, which vmm-present=1 (for AMFI) makes of
+this board, an external camera replaces the built-in ones: CMCapture drops the rear cameras as soon as the plug-in has listed them
+(FigCaptureExternalCameraReplacesBuiltIn, from kern.hv_vmm_present).
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -33,6 +33,7 @@
+ #include <sys/param.h>
+ #include <sys/proc.h>
+ #include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
+ 
+ /* Translate hypercall error code to syscall error code */
+ static int
+@@ -169,6 +170,14 @@
+ 			}
+ 		}
+ 	}
++	if (vmm_present) {
++		char name[MAXCOMLEN + 1];
++		uint32_t camera = 0;
++		proc_selfname(name, sizeof(name));
++		if (!strncmp(name, "cameracaptured", sizeof(name)) && PE_parse_boot_argn("camera", &camera, sizeof(camera)) && camera == 6) {
++			vmm_present = 0;
++		}
++	}
+ #endif
+ 	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
+ }
