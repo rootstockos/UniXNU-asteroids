@@ -649,6 +649,7 @@ extern uint64_t armcpu_spi_count(uint32_t intid) __attribute__((weak_import));
 extern volatile uint32_t armcpu_core_timer[8] __attribute__((weak_import)), armcpu_core_sgi[8] __attribute__((weak_import));
 extern uint64_t sheng_cpu_idle_mach(int cpu) __attribute__((weak_import));
 extern volatile int32_t native_battery_stats[16] __attribute__((weak_import)), native_charger_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile uint64_t native_battery_refreshed __attribute__((weak_import));
 static uint64_t wakeups_us(uint64_t mach) {
 	uint64_t ns = 0;
@@ -670,13 +671,17 @@ static int wakeups_sysctl SYSCTL_HANDLER_ARGS {
 	if (!text) {
 		return ENOMEM;
 	}
-	struct wake_ups w = {.battery = {-1, -1, 0, 0}, .usb = {-1, -1, -1}};
+	struct wake_ups w = {.battery = {-1, -1, 0, 0}, .charge = {-999999, 0}, .usb = {-1, -1, -1}};
 	if (&native_battery_stats) {
 		for (int i = 0; i < 3; i++) {
 			w.battery[i] = native_battery_stats[1 + i];
 		}
 		w.battery[3] = native_battery_stats[5] & 15;
+		w.charge[1] = native_battery_stats[4];
 		w.refreshes = native_battery_stats[6];
+	}
+	if (&native_battery_raw && w.refreshes) {
+		w.charge[0] = native_battery_raw[9];
 	}
 	if (&native_charger_stats) {
 		w.usb[0] = native_charger_stats[6];
