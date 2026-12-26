@@ -20,6 +20,7 @@
 #include <os/log.h>
 #include <pthread.h>
 #include <ptrauth.h>
+#include "CameraAlign.h"
 #include "CameraFocus.h"
 #include "CameraPicture.h"
 #include "CameraPlugIn.h"
@@ -450,8 +451,8 @@ static void unexpected(const char *who, NSString *key) {
 @end
 
 /* --- frames --- */
-/* busy: the search for the focus goes on; place, sharp: where the lens is, 0 to 255, and what it sees there. */
-typedef struct { PictureSource picture; bool there; int camera; uint64_t exposure; CMTime time; PictureLook look; bool busy; uint32_t place; float sharp; } Frame;
+/* busy: the search for the focus goes on; place, sharp: where the lens is, 0 to 255, and what it sees there. beside: where the tele camera looks; scale 0: not known. */
+typedef struct { PictureSource picture; bool there; int camera; uint64_t exposure; CMTime time; PictureLook look; bool busy; uint32_t place; float sharp; AlignPlace beside; } Frame;
 
 /* CMCapture adds to this dictionary in place, so it has to be a mutable one. */
 static NSMutableDictionary *frame_metadata(CameraStream *s, NSDictionary *kind, double rate, CMTime time, uint64_t n, const Frame *frame, CVPixelBufferRef buffer, bool near) {
@@ -478,11 +479,16 @@ static NSMutableDictionary *frame_metadata(CameraStream *s, NSDictionary *kind, 
 
 /* The phone's cameras, as the kernel counts them (package/CameraHw.h), and which one a stream should show now. */
 enum { Ultrawide, Tele, Main, Front, Cameras, NoCamera = -1 };
+#define TELE_WIDTH 2048u      /* of its picture at half the size */
 static NSArray *cameras_of(CameraStream *s) { NSArray *a = s->about[@"Cameras"]; return [a isKindOfClass:NSArray.class] ? a : @[]; }
-static int camera_for(CameraStream *s, int now, const bool broken[Cameras]) {
+static double zoom_of(CameraStream *s) {
     os_unfair_lock_lock(&s->lock);
     double zoom = [s->values[@"ZoomFactor"] ?: @1 doubleValue];
     os_unfair_lock_unlock(&s->lock);
+    return zoom;
+}
+static int camera_for(CameraStream *s, int now, const bool broken[Cameras]) {
+    const double zoom = zoom_of(s);
     /* The app comes to 2 slowly at the end: the last steps are the time the other camera needs to start. */
     if (number(s->about[@"Tele"], 0) && !broken[Tele] && zoom >= (now == Tele ? 1.9 : 1.95)) return Tele;
     for (id c in cameras_of(s)) if (number(c, NoCamera) >= 0 && number(c, NoCamera) < Cameras && !broken[number(c, 0)]) return number(c, 0);
@@ -490,7 +496,7 @@ static int camera_for(CameraStream *s, int now, const bool broken[Cameras]) {
 }
 
 
-static bool draw(CVPixelBufferRef buffer, const Frame *frame, bool picture, uint32_t zoom) {
+static bool draw(CVPixelBufferRef buffer, const Frame *frame, bool picture, PictureView view) {
     static uint16_t curve[1024];
     static dispatch_once_t once;
     dispatch_once(&once, ^{ picture_curve(curve); });
@@ -506,7 +512,7 @@ static bool draw(CVPixelBufferRef buffer, const Frame *frame, bool picture, uint
         uint32_t parts = 8, step = (t.height / parts + 2) & ~1u;
         dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) {
             uint32_t from = (uint32_t)i * step;
-            if (from < target->height) picture_rows(&frame->picture, &frame->look, zoom, curve, target, from, MIN(from + step, target->height));
+            if (from < target->height) picture_rows(&frame->picture, &frame->look, view, curve, target, from, MIN(from + step, target->height));
         });
     } else if (ok) picture_plain(&t);
     CVPixelBufferUnlockBaseAddress(buffer, 0);
@@ -569,8 +575,10 @@ static bool deliver(CameraStream *s, NSString *name, NSDictionary *handlers, NSD
     uint32_t format = CVPixelBufferGetPixelFormatType(buffer);
     int width = (int)CVPixelBufferGetWidth(buffer), height = (int)CVPixelBufferGetHeight(buffer);
     bool again = *made && copied(*made, buffer);
-    bool ok = again || draw(buffer, frame, cameras_of(s).count && (number(cameras_of(s)[0], 0) == Front) == (frame->camera == Front),
-                            frame->camera == Ultrawide ? (uint32_t)([s->about[@"Zoom"] doubleValue] * 256) : 256);
+    PictureView view = PICTURE_ALL;
+    if (frame->camera == Ultrawide) view.zoom = (float)[s->about[@"Zoom"] doubleValue];
+    else if (frame->camera == Main && frame->beside.scale > 0 && s->about[@"Tele"]) view = align_view(frame->beside, (float)zoom_of(s), frame->picture.width, TELE_WIDTH);
+    bool ok = again || draw(buffer, frame, cameras_of(s).count && (number(cameras_of(s)[0], 0) == Front) == (frame->camera == Front), view);
     if (!ok) {
         static bool said;
         if (!said) said = true, camera_log("%s: %s wants %s %dx%d", [s->about[@"Name"] UTF8String], name.UTF8String, text4(format).UTF8String, width, height);
@@ -709,7 +717,7 @@ static void report(const Frame *frame, uint64_t number_now, uint32_t mean, const
     CVPixelBufferRef buffer = NULL;
     if (!CVPixelBufferCreate(NULL, 1440, 1080, PICTURE_420F, NULL, &buffer)) {
         CFTimeInterval before = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
-        bool ok = draw(buffer, frame, true, 256);
+        bool ok = draw(buffer, frame, true, PICTURE_ALL);
         took = ok ? CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) - before : -1;
         CVPixelBufferRelease(buffer);
     }
@@ -732,6 +740,7 @@ typedef struct {
     uint32_t asked;             /* but only so many frames, counted here from the one it was asked for */
     uint32_t frames;
     uint32_t aimed;             /* where the lens was sent last */
+    FocusWindow window;         /* what is to be sharp */
     bool begun;
 } Running;
 static void running_end(Running *r) {
@@ -754,7 +763,7 @@ static bool running_start(Running *r, int camera, uint64_t exposure, uint32_t fo
         return false;
     }
     *r = (Running){ .camera = camera, .width = (uint32_t)width, .height = (uint32_t)height, .line = (uint32_t)line, .step = (uint32_t)step, .order = start[4] & 255, .turned = start[4] >> 8 & 1,
-        .large = large, .since = mach_absolute_time(), .stride = large ? 0 : (uint32_t)line, .aimed = focus };
+        .large = large, .since = mach_absolute_time(), .stride = large ? 0 : (uint32_t)line, .aimed = focus, .window = FOCUS_MIDDLE };
     if (large) r->half = malloc((size_t)picture_half_line(r->width) * (r->height / 2));
     r->calm = large ? calm_new(r->width / 2, r->height / 2) : calm_new(r->width, r->height);
     return true;
@@ -818,7 +827,7 @@ static void focus_turn(Focus *f, Running *run, Frame *frame, uint64_t lens, NSAr
     /* Once every other frame is enough to watch. */
     if (run->begun && (focus_busy(f) || (run->frames & 1))) {
         const bool moved = lens & ASTEROIDS_CAMERA_LENS_MOVED;
-        const FocusWindow w = window_of(window, frame->camera == Tele);
+        const FocusWindow w = run->window = window_of(window, frame->camera == Tele);
         const FocusSharp sharp = moved ? (FocusSharp){ 0, 0, 0 } : focus_sharp(&frame->picture, w);
         __unused const FocusStep step = f->step;
         __unused const bool ended = focus_frame(f, (uint32_t)lens & 0xffff, moved, sharp);
@@ -840,6 +849,95 @@ static void focus_turn(Focus *f, Running *run, Frame *frame, uint64_t lens, NSAr
     frame->busy = focus_busy(f) || run->asked, frame->place = focus_told((uint32_t)lens & 0xffff);
 }
 
+/* --- the tele camera's place in the main camera's picture (CameraAlign.h) --- */
+/* It is kept from one start of cameracaptured to the next, if its sandbox lets it. */
+#define ALIGN_KEY CFSTR("AsteroidsCameraAlign")
+static struct {
+    os_unfair_lock lock;
+    AlignModel model;
+    AlignPlace now;             /* what the pictures are shown with; scale 0: nothing is known yet */
+    uint64_t turn;              /* counts the comparisons that were begun */
+    bool busy;
+} align = { .lock = OS_UNFAIR_LOCK_INIT, .model = { .unsure = { .04f * .04f, 0, .05f * .05f }, .scale = 2 } };
+/* The last picture of the main camera, for the first good one of the tele camera. */
+typedef struct { uint16_t *cells; uint32_t width, height, lens; FocusWindow window; } AlignLeft;
+
+static void align_load(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSArray *kept = CFBridgingRelease(CFPreferencesCopyAppValue(ALIGN_KEY, kCFPreferencesCurrentApplication));
+        double all[ALIGN_KEPT];
+        bool ok = [kept isKindOfClass:NSArray.class] && kept.count == ALIGN_KEPT;
+        for (NSUInteger i = 0; ok && i < ALIGN_KEPT; i++) if ((ok = [kept[i] isKindOfClass:NSNumber.class])) all[i] = [kept[i] doubleValue];
+        os_unfair_lock_lock(&align.lock);
+        ok = ok && align_again(&align.model, all);
+        if (ok) align.now = align_expect(&align.model, FOCUS_REST);
+        const uint32_t seen = align.model.seen;
+        os_unfair_lock_unlock(&align.lock);
+        camera_log("1x beside 2x: %s, %u switches", ok ? "kept" : kept ? "kept, but not usable" : "nothing kept", seen);
+    });
+}
+static void align_save(const AlignModel *m) {
+    double all[ALIGN_KEPT];
+    align_kept(m, all);
+    NSMutableArray *kept = [NSMutableArray array];
+    for (int i = 0; i < ALIGN_KEPT; i++) [kept addObject:@(all[i])];
+    CFPreferencesSetAppValue(ALIGN_KEY, (__bridge CFTypeRef)kept, kCFPreferencesCurrentApplication);
+    static bool said;
+    if (!CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication) && !said) said = true, camera_log("1x beside 2x: cannot be kept");
+}
+static uint16_t *align_copy(const Calm *c, uint32_t width, uint32_t height) {
+    const size_t bytes = picture_small_values(width, height) * sizeof(uint16_t);
+    uint16_t *to = malloc(bytes);
+    if (to) memcpy(to, c->small[c->now].cells[0], bytes);
+    return to;
+}
+/* Between the two pictures is a tenth of a second or two: only when the phone is held still is what they differ by the cameras' doing. */
+static bool align_still(const Calm *c) { return abs(c->moved[0]) <= 4 && abs(c->moved[1]) <= 4; }
+static AlignLeft align_leave(const Running *r) {
+    AlignLeft l = { .width = r->width / 2, .height = r->height / 2, .lens = r->aimed, .window = r->window };
+    if (r->camera == Main && r->calm.room && r->calm.frames >= 3 && align_still(&r->calm)) l.cells = align_copy(&r->calm, l.width, l.height);
+    return l;
+}
+/* Takes l.cells. */
+static void align_compare(AlignLeft l, const Running *r) {
+    const uint32_t width = r->width / 2, height = r->height / 2;
+    os_unfair_lock_lock(&align.lock);
+    const bool free_now = !align.busy;
+    if (free_now) align.busy = true;
+    const uint64_t turn = ++align.turn;
+    os_unfair_lock_unlock(&align.lock);
+    uint16_t *cells = free_now ? align_copy(&r->calm, width, height) : NULL;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (cells) {
+            PictureSmall main, tele;
+            picture_small_at(&main, l.cells, l.width, l.height), picture_small_at(&tele, cells, width, height);
+            const uint64_t began = mach_absolute_time();
+            const AlignMatch m = align_match(&main, &tele, l.window);
+            os_unfair_lock_lock(&align.lock);
+            const AlignPlace e = align_expect(&align.model, l.lens);
+            const bool taken = m.good && align_learn(&align.model, m.place, l.lens), right = turn == align.turn;
+            /* The way back starts where the tele camera really looks. */
+            if (taken && right) align.now = m.place;
+            const AlignModel model = align.model;
+            os_unfair_lock_unlock(&align.lock);
+            camera_log("1x beside 2x: %s, x%.3f turned %.2f, right %.2f%% down %.2f%%, expected x%.3f %.2f%% %.2f%%, lens %u, like %.2f and %.2f elsewhere, switch %u, %.0f ms", taken ? "learned" : m.good ? "left out" : "not found", m.place.scale,
+                       m.place.turn * 57.2958, m.place.right * 100, m.place.down * 100, e.scale, e.right * 100, e.down * 100, l.lens, m.like, m.rival, model.seen, seconds_since(began) * 1000);
+            if (taken) align_save(&model);
+        }
+        free(l.cells), free(cells);
+        if (free_now) { os_unfair_lock_lock(&align.lock); align.busy = false; os_unfair_lock_unlock(&align.lock); }
+    });
+}
+/* For a picture of the main camera. Where it is shown as it is, the place for the next switch is taken from where the lens is now. */
+static AlignPlace align_place(double zoom, const Focus *f) {
+    os_unfair_lock_lock(&align.lock);
+    if (zoom <= ALIGN_FROM && align.model.seen && !focus_busy(f)) align.now = align_expect(&align.model, f->want);
+    const AlignPlace p = align.now;
+    os_unfair_lock_unlock(&align.lock);
+    return p;
+}
+
 static void *pump_thread(__unused void *context) {
     pthread_setname_np("asteroids.camera");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -852,6 +950,8 @@ static void *pump_thread(__unused void *context) {
     uint64_t last = 0, judged = 0;
     __unused uint32_t mean = 0;
     Running run = { .camera = NoCamera };
+    AlignLeft left = { .cells = NULL };
+    align_load();
     for (int i = 0; i < Cameras; i++) if (lost[i] >= most[i]) lost[i] = most[i] - 1;
     for (;;) @autoreleasepool {
         os_unfair_lock_lock(&pump.lock);
@@ -864,6 +964,7 @@ static void *pump_thread(__unused void *context) {
             if (run.camera != NoCamera) IOConnectCallScalarMethod(service.port, AppleCameraStop, NULL, 0, NULL, NULL);
             running_end(&run);
             os_unfair_lock_unlock(&pump.lock);
+            free(left.cells);
             camera_log("camera off");
             return NULL;
         }
@@ -882,6 +983,8 @@ static void *pump_thread(__unused void *context) {
         }
         if (camera != run.camera && camera != NoCamera) {
             focus[camera].step = FocusWatches;
+            free(left.cells), left.cells = NULL;
+            if (camera == Tele) left = align_leave(&run);
             /* The rear cameras see the same light: the last one's exposure is a better start than this one's own of long ago. */
             if (camera != Front) {
                 if (rear != NoCamera) looks[camera].exposure = looks[rear].exposure;
@@ -921,6 +1024,13 @@ static void *pump_thread(__unused void *context) {
             focus_turn(&focus[camera], &run, &frame, out[4], streams, chosen);
             if (run.calm.room) calm_frame(&run.calm, &frame.picture, out[3]);
             __unused uint64_t work = mach_absolute_time() - began;
+            /* How far a picture moved since the one before says whether the phone is held still. */
+            if (camera == Tele && left.cells && run.calm.frames >= 2) {
+                const bool still = align_still(&run.calm);
+                if (still) align_compare(left, &run); else if (run.calm.frames >= 6) free(left.cells);
+                if (still || run.calm.frames >= 6) left.cells = NULL;
+            }
+            if (camera == Main) frame.beside = align_place(chosen ? zoom_of(chosen) : 1, &focus[Main]);
             frame.time = CMClockMakeHostTimeFromSystemUnits(out[2]);
             /* The exposure stays during a search: a brighter picture is a sharper one, by the numbers. */
             if (last >= judged + 3 && !focus_busy(&focus[camera])) {
