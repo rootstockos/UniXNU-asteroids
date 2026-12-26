@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// asteroids: the cameras' bring-up (camera=N, off by default): the kernel's side of CameraHw.c, which has the steps. 1 looks and changes nothing,
+// asteroids: the cameras' bring-up (camera=N; board.toml has 6 for iOS): the kernel's side of CameraHw.c, which has the steps. 1 looks and changes nothing,
 // 2 wakes the two regulator chips, 3 asks the cameras for their IDs, 4 takes the ultrawide camera's test picture, 5 a real one.
 // It runs once, camera-delay=N seconds (60) after the GPU, on a thread of its own, and then everything is off again. A small copy of the last
 // picture goes to the log (scripts/camera-picture.py makes an image of it).

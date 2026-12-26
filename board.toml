@@ -551,6 +551,10 @@ kernel_args = ["offline-legacy-unit-scale=3", "debug=0x14e", "kt_fixed_zones=120
                # The video processor (drivers/QcomIris): VideoToolbox decodes H.264, HEVC and VP9 on it, and the Camera app's HEIC photos are coded
                # by it (vt-encode=0 leaves those to iOS's software encoder; porting.toml video).
                "video=5",
+               # The cameras (docs/camera.md): the driver for iOS's Camera app, and its service, cameracaptured, which the kernel's own arguments
+               # keep off (disable-jobs in package/BootWatchdogPolicy.c; com.apple.none is no job, so nothing else changes).
+               # Without them: camera=0 disable-jobs=com.apple.cameracaptured.
+               "camera=6", "disable-jobs=com.apple.none",
                # wpa_supplicant (an owner-trusted binary at /usr/libexec) fails AMFI's launch constraints, which only platform binaries
                # meet; UniXNU's zzyc-owner-skip-launch-constraints patch skips the check with this (sheng's board runs with it too).
                "no-lc=1"]
@@ -650,7 +654,7 @@ graphics-featureset-fallbacks = "APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE
 display-corner-radius = "6400000003000000"
 
 # What the Camera app may offer (names as on the iPhone17,4, DeviceTree.d48ap). With this node the kernel also tells iOS that there are a rear and
-# a front camera (package/CameraProbe.cpp), and SpringBoard shows the app. The pictures need camera=6 (docs/camera.md).
+# a front camera (package/CameraProbe.cpp), and SpringBoard shows the app. The pictures need camera=6 (kernel_args above, docs/camera.md).
 # Left out: 'flash', a button that would do nothing, and what needs Apple's image processor.
 [os_overrides."ios-27.0.1-24A446".adt.product.camera.u32]
 auto-focus = 1

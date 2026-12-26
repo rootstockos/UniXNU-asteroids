@@ -1,9 +1,9 @@
 # Cameras
 
-State of 2026-12-25. **iOS's Camera app shows live pictures from all four cameras** (`camera=6`, see "The Camera app"): ultrawide, main, tele and
-front, at 20 to 30 frames a second. **Recording a video does not work yet.**
+State of 2026-12-26. **iOS's Camera app shows live pictures from all four cameras** (see "The Camera app"): ultrawide, main, tele and front, at 20 to 30 frames a second. **Recording a video does not work yet.**
 
-It is off without `camera=N`. Levels 1 to 5 run once, `camera-delay` seconds (60) after the GPU, and switches everything off again:
+On iOS 27 the cameras are on: `board.toml` sets `camera=6 disable-jobs=com.apple.none`. To turn them off, add
+`camera=0 disable-jobs=com.apple.cameracaptured`. Without `camera=N`, as on iPadOS, nothing touches the hardware. Levels 1 to 5 are for the bring-up; they run once, `camera-delay` seconds (60) after the GPU, and switches everything off again:
 
 | Boot argument | |
 | --- | --- |
@@ -75,7 +75,7 @@ iOS shows the app only on a phone that says it has a camera. `board.toml` descri
 `/arm-io/isp` with a rear and a front camera (`describe()` in `package/CameraProbe.cpp`). This is on by default and touches no hardware.
 
 Without `camera=6` the app opens black. With it, and with `disable-jobs=com.apple.none` (iOS's camera service, cameracaptured, is off
-otherwise: `package/BootWatchdogPolicy.c`), these parts work together:
+otherwise: `package/BootWatchdogPolicy.c`), both the default for iOS 27, these parts work together:
 
 1. The kernel has a service named `AppleCamera` (`package/CameraService.cpp`), for cameracaptured only. A thread in `package/CameraProbe.cpp`
    keeps the camera that is wanted running, with three buffers: one is written, one is the latest, one is being read.
@@ -232,7 +232,7 @@ system's paths. The settings are Apple's and not in this repository. Copy them o
 
     python3 scripts/build-camera-plugin.py --take /path/to/the/mounted/system
 
-Without that copy the image is built without the plug-in, and `camera=6` does nothing for iOS.
+Without that copy the image is built without the plug-in, `camera=6` does nothing for iOS, and the app opens black.
 
 What the plug-in says is in the kernel log (`[camera-log]`), and the `[camera] service` rows count frames and errors. Built with
 `CAMERA_DEBUG=1`, the plug-in also writes cameracaptured's own errors there, and from 90 seconds after its start on it runs every camera for eight seconds.

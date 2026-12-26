@@ -61,7 +61,8 @@ volatile int sheng_watchdog_policy_status=-1;
 //   marks the first-boot migration done, so nothing installs them and only Settings was on the home screen.
 // - owner-dataprotect=1: the unencrypted Data volume keeps the protection class a caller sets; PosterBoard found its store's class
 //   missing, judged it not viable and showed no wallpaper.
-// - disable-jobs=com.apple.cameracaptured: the camera capture daemon has no camera here and its Metal client failed in every boot.
+// - disable-jobs=com.apple.cameracaptured: the camera capture daemon, which is of use only with camera=6. iOS 27's profile in board.toml sets
+//   that and disable-jobs=com.apple.none in place of this.
 // - sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x311ec: the DEVELOPMENT kernel's
 //   preemption-disabled and interrupt-masked timing checks (their iPhone limits are 24 MHz tick counts: 625 us and 6.25 ms on this
 //   19.2 MHz timer; the GPU and display paths exceed them) and madvise's free-page zero filling, off as on a release kernel. Also

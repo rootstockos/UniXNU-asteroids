@@ -703,7 +703,7 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      board_dir / 'VtParavirt.o', board_dir / 'VtParavirt.late.o'])
 board_objects.append(board_dir / 'VtParavirt.late.o')
 board_objects += iris_objects
-# The cameras' bring-up (camera=N, off by default): steps in CameraHw.c, the kernel's side in CameraProbe.cpp, the camera's I2C from QcomCamera.
+# The cameras' bring-up (camera=N, board.toml has 6 for iOS): steps in CameraHw.c, the kernel's side in CameraProbe.cpp, the camera's I2C from QcomCamera.
 for name in ('QcomCamCci', 'CameraHw'):
     compile_c(KITS / (name + '.c'), board_dir / (name + '.board.o'), extra=('-I', str(KITS), '-Oz'))
     board_objects.append(board_dir / (name + '.board.o'))
