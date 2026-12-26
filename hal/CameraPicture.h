@@ -29,12 +29,20 @@ enum {
 /* calm: the same picture after picture_calm(), in sixteenths, width values a line; NULL: the raw one is used. */
 typedef struct { const uint8_t *raw; uint32_t width, height, stride; const uint16_t *calm; } PictureSource;
 
-/* What the next frames are shown with. gain: 256 is 1. */
-typedef struct { uint32_t red, blue; uint64_t exposure; } PictureLook;
-#define PICTURE_LOOK_FIRST (PictureLook){ 480, 420, 2000 * 16 * 4 }
+/* What the next frames are shown with. gain: 256 is 1. judged: how often picture_judge() saw colours, up to 8; 0: what it sees is right at once. held: the
+ * gains are another camera's, made fit for this one (CameraTint.h), and right for what is seen now, whatever that averages to. So the average
+ * only says how the light changes from here on, and by, the difference between the two, fades: half of it in some 15 seconds. 0 is no difference.
+ * exposure may be more than the sensor can do, up to `most` times that (0: not): the rest is lift, what the picture is made brighter by; 0 is 1. */
+typedef struct { float red, blue; uint64_t exposure; uint32_t judged; bool held; float by[2], most, lift; } PictureLook;
+#define PICTURE_LOOK_FIRST (PictureLook){ .red = 480, .blue = 420, .exposure = 2000 * 16 * 4 }
 /* CameraHw.c: lines of 6.4 us in sixteenths of the gain; past 5214 lines (a 30th of a second) the gain grows, up to 16. */
 #define PICTURE_EXPOSURE_MIN (16u * 16u)
 #define PICTURE_EXPOSURE_MAX (5214u * 16u * 16u)
+/* What the sensor does of it, and the lift of a frame that was taken with `exposure`: on the way there none, or it would be too bright for a moment. */
+static inline uint64_t picture_exposure(const PictureLook *l) { return l->exposure < PICTURE_EXPOSURE_MAX ? l->exposure : PICTURE_EXPOSURE_MAX; }
+static inline float picture_lift(const PictureLook *l, uint64_t exposure) {
+    return exposure >= PICTURE_EXPOSURE_MAX && l->exposure > PICTURE_EXPOSURE_MAX ? (float)l->exposure / (float)PICTURE_EXPOSURE_MAX : 1;
+}
 
 typedef struct {
     uint32_t format, width, height;
@@ -363,11 +371,13 @@ static void picture_line_of(const PictureSource *in, const PictureLook *look, co
     picture_line(in->raw, in->stride, in->calm, row + 1, lines[1], in->width);
     /* The line with red in the window, and the one with blue. */
     const uint16_t *rl = lines[row & 1], *bl = lines[~row & 1];
+    const float lift = look->lift > 0 ? look->lift : 1;
+    const int red = (int)(look->red * lift + .5f), blue = (int)(look->blue * lift + .5f), green = (int)(256 * lift + .5f);
     for (uint32_t x = 0; x < count; x++) {
         uint32_t c = left + x, odd = c & 1, rc = c + odd, gc = c + 1 - odd;
         int r = rl[rc] - PICTURE_BLACK, b = bl[gc] - PICTURE_BLACK, g = ((rl[gc] + bl[rc]) >> 1) - PICTURE_BLACK;
         /* A clipped green with gains on the others would turn highlights pink: white stays white. */
-        r = picture_clip((int)(r * (int)look->red) >> 8, 959), b = picture_clip((int)(b * (int)look->blue) >> 8, 959), g = picture_clip(g, 959);
+        r = picture_clip((r * red) >> 8, 959), b = picture_clip((b * blue) >> 8, 959), g = picture_clip((g * green) >> 8, 959);
         /* The sensor's colours overlap; this pulls them apart. The rows add up to 1, so grey stays grey. */
         int r1 = (r * 410 - g * 118 - b * 36) >> 8, g1 = (g * 384 - r * 74 - b * 54) >> 8, b1 = (b * 420 - g * 138 - r * 26) >> 8;
         r = curve[picture_clip(r1 * 273 >> 8, 1023)], g = curve[picture_clip(g1 * 273 >> 8, 1023)], b = curve[picture_clip(b1 * 273 >> 8, 1023)];
@@ -462,11 +472,13 @@ static inline void picture_plain(const PictureTarget *out) {
     }
 }
 
+static inline float picture_within(float v, float most) { return v < -most ? -most : v > most ? most : v; }
 /* Looks at 64x48 places of a frame taken with `exposure` and moves the look towards a middle grey and a neutral average. The driver's
  * frames say what they were exposed with, so the two frames a change takes do not make it swing. *mean: green above black, 0..959. */
 static inline void picture_judge(const PictureSource *in, uint64_t exposure, PictureLook *look, uint32_t *mean) {
     uint64_t light = 0, red = 0, green = 0, blue = 0;
     uint32_t places = 0, clipped = 0, coloured = 0;
+    const float lift = picture_lift(look, exposure);
     for (uint32_t j = 0; j < 48; j++)
         for (uint32_t i = 0; i < 64; i++) {
             uint32_t x = ((2 * i + 1) * in->width / 128) & ~3u, y = ((2 * j + 1) * in->height / 96) & ~1u;
@@ -476,10 +488,10 @@ static inline void picture_judge(const PictureSource *in, uint64_t exposure, Pic
             /* The middle counts twice. */
             uint32_t weight = i >= 16 && i < 48 && j >= 12 && j < 36 ? 2 : 1;
             light += (uint64_t)g * weight, places += weight;
-            if (g > 900) clipped += weight;
+            if ((float)g * lift > 900) clipped += weight;
             if (g > 24 && g < 800 && r < 900 && u < 900) red += (uint64_t)r, green += (uint64_t)g, blue += (uint64_t)u, coloured++;
         }
-    uint32_t now = (uint32_t)(light / places);
+    uint32_t now = (uint32_t)((float)light * lift / (float)places);
     if (mean) *mean = now;
     if (exposure) {
         /* 150 of 959 is what a picture of ordinary things averages to with 18% grey in the middle of the curve. */
@@ -487,14 +499,22 @@ static inline void picture_judge(const PictureSource *in, uint64_t exposure, Pic
         if (ratio > 1024) ratio = 1024;
         if (ratio < 64) ratio = 64;
         if (ratio < 236 || ratio > 279) {
-            uint64_t next = exposure * (ratio + 256) / 512;
-            look->exposure = next < PICTURE_EXPOSURE_MIN ? PICTURE_EXPOSURE_MIN : next > PICTURE_EXPOSURE_MAX ? PICTURE_EXPOSURE_MAX : next;
-        } else look->exposure = exposure;
+            const uint64_t most = look->most > 1 ? (uint64_t)((float)PICTURE_EXPOSURE_MAX * look->most) : PICTURE_EXPOSURE_MAX, next = (lift > 1 ? look->exposure : exposure) * (ratio + 256) / 512;
+            look->exposure = next < PICTURE_EXPOSURE_MIN ? PICTURE_EXPOSURE_MIN : next > most ? most : next;
+        } else if (!(lift > 1)) look->exposure = exposure;
     }
     if (coloured > 200 && red && blue) {
-        int r = picture_clip((int)(green * 256 / red), 1024), b = picture_clip((int)(green * 256 / blue), 1024);
-        r = r < 256 ? 256 : r, b = b < 256 ? 256 : b;
-        look->red = (uint32_t)((int)look->red + (r - (int)look->red) / 8), look->blue = (uint32_t)((int)look->blue + (b - (int)look->blue) / 8);
+        const float seen[2] = { logf((float)green / (float)red), logf((float)green / (float)blue) };
+        float *gain[2] = { &look->red, &look->blue };
+        if (!look->judged) look->held = false, look->by[0] = look->by[1] = 0;
+        if (look->judged < 8) look->judged++;
+        for (int i = 0; i < 2; i++) {
+            if (look->held) look->by[i] = picture_within(logf(*gain[i] / 256) - seen[i], .7f);
+            else look->by[i] *= .9955f;
+            const float to = fminf(fmaxf(256 * expf(seen[i] + look->by[i]), 256), 1024);
+            *gain[i] += (to - *gain[i]) / (float)look->judged;
+        }
+        look->held = false;
     }
 }
 #endif

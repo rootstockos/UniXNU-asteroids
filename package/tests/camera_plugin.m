@@ -57,6 +57,8 @@ static float detail(float x, float y) {
     }
     return fminf(fmaxf(sum, .05f), 1);
 }
+/* What each sensor makes of red and blue, as parts of green; 1 and 1: every value is the same, as elsewhere here. */
+static const struct { float red, blue; } cast_[3] = { { .60f, .62f }, { .77f, .58f }, { .72f, .51f } };
 static void furnish(int which) {
     const int w = (int)shape[which].width / 4, h = (int)shape[which].height / 4;
     dispatch_apply((size_t)h, dispatch_get_global_queue(0, 0), ^(size_t y) {
@@ -64,13 +66,34 @@ static void furnish(int which) {
         for (int x = 0; x < w; x++) {
             float dx = 2 * (float)x + 1 - (float)w, dy = 2 * (float)y + 1 - (float)h;
             if (which == 1) dx = dx / beside_.scale + beside_.right * 2040, dy = dy / beside_.scale + beside_.down * 2040;
-            memset(f + 5 * x, 16 + (int)((which == 1 ? 70 : 110) * detail(dx, dy)), 4);
+            if (!which) dx *= 5.1f, dy *= 5.1f;      /* its half is as wide as all of the main one's */
+            const float light = (which == 1 ? 70 : 110) * detail(dx, dy);
+            /* What is in the middle is redder than the rest: the tele camera's average is another one. */
+            const float redder = fabsf(dx) < 480 && fabsf(dy) < 360 ? 1.2f : .95f;
+            for (int i = 0; i < 4; i++) for (int k = 0; k < 4; k++) {
+                /* shape[].colours: 0 red green, 1 green red, 2 green blue. */
+                const int row = i & 1, odd = k & 1, green = which ? row == odd : row != odd, red = which == 1 ? row : which == 2 ? !row : !row;
+                f[(size_t)i * shape[which].line + (size_t)(5 * x + k)] = (uint8_t)(16.5f + light * (green ? 1 : red ? cast_[which].red * redder : cast_[which].blue));
+            }
         }
-        for (int i = 1; i < 4; i++) memcpy(f + (size_t)i * shape[which].line, f, shape[which].line);
+    });
+}
+/* With lamp_ the picture is as bright as the exposure makes it: 1 is scene[] as it is at the longest one of the main camera. The others get less light. */
+static float lamp_; static const float gets_[4] = { .87f, 110 / 70.f / 2.4f /* furnish() has it darker already */, 1, 1 };
+static void expose(int buffer) {
+    static float made[3]; static int of[3]; static uint32_t starts_[3];
+    const int which = camera_; const float by = lamp_ * gets_[which] * (float)exposure_ / (float)PICTURE_EXPOSURE_MAX;
+    if (!(lamp_ > 0) || (made[buffer] == by && of[buffer] == which && starts_[buffer] == (uint32_t)used[which])) return;
+    made[buffer] = by, of[buffer] = which, starts_[buffer] = (uint32_t)used[which];
+    uint8_t to[256]; for (int i = 0; i < 256; i++) to[i] = (uint8_t)(i <= 16 ? i : fminf(255, 16.5f + (float)(i - 16) * by));
+    const uint8_t *table = to; const size_t line = shape[which].line;
+    dispatch_apply(shape[which].height / 8, dispatch_get_global_queue(0, 0), ^(size_t y) {
+        const uint8_t *from = scene[which] + 8 * y * line; uint8_t *f = frames + (size_t)buffer * STEP + 8 * y * line;
+        for (size_t i = 0; i < 8 * line; i++) f[i] = table[from[i]];
     });
 }
 /* What the app shows at a zoom of 2, 480x360, from the middle half of the main camera's picture or from all of the tele camera's. */
-static uint8_t shown[2][360][480]; static _Atomic int wanted = -1;
+static uint8_t shown[2][360][480]; static double tone_[2][2], bright_[2]; static _Atomic int wanted = -1;
 static void show(CVPixelBufferRef b, bool near) {
     const int which = wanted;
     if (which < 0 || CVPixelBufferGetPlaneCount(b) != 2 || which != near) return;
@@ -81,6 +104,12 @@ static void show(CVPixelBufferRef b, bool near) {
         shown[which][y][x] = (uint8_t)((from[(size_t)k * row + (size_t)i] * (1 - u + i) + from[(size_t)k * row + (size_t)i + 1] * (u - i)) * (1 - v + k) +
                                        (from[(size_t)(k + 1) * row + (size_t)i] * (1 - u + i) + from[(size_t)(k + 1) * row + (size_t)i + 1] * (u - i)) * (v - k));
     }
+    /* Its colours, of the middle: Cb and Cr, as they are where the brightness is 128. */
+    const uint8_t *tones = CVPixelBufferGetBaseAddressOfPlane(b, 1); const size_t line = CVPixelBufferGetBytesPerRowOfPlane(b, 1), far = near ? 2 : 1;
+    double sum[2] = { 0, 0 }, bright = 0;
+    for (size_t y = 0; y < 200; y++) for (size_t x = 0; x < 240; x++) bright += from[2 * (270 + y * far - 100 * far) * row + 2 * (360 + x * far - 120 * far)] / 48000.; for (size_t y = 0; y < 200; y++) for (size_t x = 0; x < 240; x++) for (size_t k = 0; k < 2; k++) sum[k] += tones[(270 + y * far - 100 * far) * line + 2 * (360 + x * far - 120 * far) + k];
+    bright_[which] = bright;
+    for (int k = 0; k < 2; k++) tone_[which][k] = 128 + (sum[k] / 48000 - 128) * 128 / bright;
     CVPixelBufferUnlockBaseAddress(b, 1);
     wanted = -1;
 }
@@ -97,10 +126,14 @@ static double jump(int left, int top) {
     return hypot(to[0], to[1]);
 }
 static double jumps(void) { double most = 0; for (int i = 0; i < 4; i++) most = fmax(most, jump(i & 1 ? 330 : 30, i & 2 ? 240 : 30)); return most; }
-static NSArray *kept_ = nil; static _Atomic int keeps;
+static NSArray *kept_ = nil, *tint_ = nil; static _Atomic int keeps, tinted;
 CFPropertyListRef test_kept(CFStringRef k, CFStringRef a) { (void)k; (void)a; return CFBridgingRetain(@[ @1, @"no number" ]); }
-void test_keep(CFStringRef k, CFPropertyListRef v, CFStringRef a) { (void)a; CHECK(CFEqual(k, CFSTR("AsteroidsCameraAlign")), "another key"); kept_ = (__bridge NSArray *)v; }
-Boolean test_kept_now(CFStringRef a) { (void)a; keeps++; return true; }
+void test_keep(CFStringRef k, CFPropertyListRef v, CFStringRef a) {
+    (void)a;
+    if (CFEqual(k, CFSTR("AsteroidsCameraTint"))) { tint_ = (__bridge NSArray *)v, tinted++; return; }
+    CHECK(CFEqual(k, CFSTR("AsteroidsCameraAlign")), "another key"); kept_ = (__bridge NSArray *)v, keeps++;
+}
+Boolean test_kept_now(CFStringRef a) { (void)a; return true; }
 io_service_t test_get(mach_port_t m, CFDictionaryRef d) { (void)m; CFRelease(d); return 77; }
 kern_return_t test_open(io_service_t s, task_port_t t, uint32_t k, io_connect_t *c) { (void)s; (void)t; (void)k; *c = 78; return 0; }
 kern_return_t test_release(io_object_t o) { (void)o; return 0; }
@@ -122,7 +155,7 @@ kern_return_t test_scalar(mach_port_t c, uint32_t sel, const uint64_t *in, uint3
         int which = (int)in[0];
         CHECK(n == 3 && *m == 5 && which < 4 && which != camera_, "started twice");
         CHECK(in[1] >= PICTURE_EXPOSURE_MIN && in[1] <= PICTURE_EXPOSURE_MAX && in[2] <= 1023, "started with %llu, %llu", in[1], in[2]);
-        if (which != 3) {CHECK(!rear_ || in[1] == rear_, "camera %d starts with the exposure %llu, not %llu", which, in[1], rear_); rear_ = in[1];}
+        if (which != 3) {CHECK(!rear_ || (in[1] <= rear_ * 8 && rear_ <= in[1] * 8), "camera %d starts with the exposure %llu, not %llu", which, in[1], rear_); rear_ = in[1];}
         if (which == dead) return kIOReturnError;
         starts += !on, on = true, camera_ = which, lens_ = 512, aim_ = (int)in[2], used[which]++, exposure_ = in[1], lit_ = 0, begun_ = number_, sought_ = false;
         for (int i = 0; i < 3; i++) memcpy(frames + i * STEP, scene[which], (size_t)shape[which].line * shape[which].height);
@@ -142,6 +175,7 @@ kern_return_t test_scalar(mach_port_t c, uint32_t sel, const uint64_t *in, uint3
             lens_ = aim_ > lens_ + 128 ? lens_ + 128 : aim_ < lens_ - 128 ? lens_ - 128 : aim_;
             out[4] = camera_ == 1 || camera_ == 2 ? (uint64_t)lens_ | (lens_ != was ? ASTEROIDS_CAMERA_LENS_MOVED : 0) : ASTEROIDS_CAMERA_NO_LENS;
             if (depth_ && camera_ == 2) sharpen(frames + (number_ + 1) % 3 * STEP);
+            expose((int)((number_ + 1) % 3));
         }
         number_++; out[0] = number_ % 3, out[1] = number_, out[2] = mach_absolute_time(), out[3] = exposure_; return 0;
     }
@@ -332,22 +366,33 @@ int main(int argc, char **argv) {
         RUN(front, start); SHOWS(3, "front for the focus"); set(front, @"FocusNow", @{ @"CommandID": @5 }); UNTIL(ended[2] == 5); CHECK(place[2] == 128, "%d", place[2]); RUN(front, stop);
         depth_ = 0; usleep(100000);
         /* From 1x to 2x without a jump: the first switch shows how far the two are apart, and the next ones start from there, there and back. */
-        RUN(a, stop); usleep(100000); furnish(1), furnish(2);
-        set(a, @"ZoomFactor", @1); RUN(a, start); SHOWS(2, "1x for the switch"); FRAMES(12);
+        RUN(a, stop); usleep(100000); furnish(1), furnish(2), furnish(0); lamp_ = .8f;
+        set(a, @"ZoomFactor", @1); RUN(a, start); SHOWS(2, "1x for the switch"); FRAMES(60);
 #define SHOWN(w) do { wanted = (w); int left = 1000; while (wanted >= 0 && left--) usleep(5000); CHECK(wanted < 0, "no picture"); } while (0)
-        double jumped[4];
+        double jumped[4], toned[4], lit[4]; int learned = tinted;
+#define TONES hypot(tone_[0][0] - tone_[1][0], tone_[0][1] - tone_[1][1])
         for (int i = 0; i < 4; i++) {
             const int before = keeps;
-            if (i == 3) { SHOWN(1); set(a, @"ZoomFactor", @1.88); SHOWS(2, "back to 1.88x"); FRAMES(3); SHOWN(0); jumped[i] = jumps(); break; }
+            if (i == 3) { SHOWN(1); set(a, @"ZoomFactor", @1.88); SHOWS(2, "back to 1.88x"); FRAMES(3); SHOWN(0); jumped[i] = jumps(), toned[i] = TONES, lit[i] = bright_[0] / bright_[1]; break; }
             set(a, @"ZoomFactor", @1); SHOWS(2, "1x again for the switch"); FRAMES(8);
             set(a, @"ZoomFactor", @1.945); FRAMES(3); SHOWN(0);
-            set(a, @"ZoomFactor", @2); SHOWS(1, "2x for the switch"); FRAMES(3); SHOWN(1); jumped[i] = jumps();
+            set(a, @"ZoomFactor", @2); SHOWS(1, "2x for the switch"); FRAMES(3); SHOWN(1); jumped[i] = jumps(), toned[i] = TONES, lit[i] = bright_[1] / bright_[0];
             int left = 1000; while (keeps == before && left--) usleep(10000);
             CHECK(keeps == before + 1 && kept_.count == 14 && [kept_[1] intValue] == i + 1, "learned %d", keeps - before);
         }
         CHECK(jumped[0] > 10 && jumped[1] < 1.5 && jumped[2] < 1.5 && jumped[3] < 3 /* at 1.88 it is a sixteenth of the way back */, "the picture jumps by %.1f, %.1f, %.1f, and back by %.1f of 480", jumped[0], jumped[1], jumped[2], jumped[3]);
+        CHECK(tone_[0][1] > 131 && toned[0] < 4.5 /* only the maker's numbers so far */ && toned[1] < 1.5 && toned[2] < 1.5 && toned[3] < 1.5, "the colours jump by %.1f, %.1f, %.1f, and back by %.1f of 255; %.1f %.1f", toned[0], toned[1], toned[2], toned[3], tone_[0][0], tone_[0][1]);
+        CHECK(tinted >= learned + 3 && tint_.count == 17 && [tint_[5] intValue] >= 3 && fabs([tint_[6] doubleValue]) < .2, "colours learned %d", tinted - learned);
+        printf("the colours by %.1f of 255, then %.1f and %.1f; back %.1f\n", toned[0], toned[1], toned[2], toned[3]);
+        printf("the brightness x%.2f, then x%.2f and x%.2f; back x%.2f; of %.0f\n", lit[0], lit[1], lit[2], lit[3], bright_[0]);
+        CHECK(fabs(lit[0] - 1) < .2 && fabs(lit[1] - 1) < .06 && fabs(lit[2] - 1) < .06 && fabs(lit[3] - 1) < .06, "the brightness jumps");
+        CHECK(fabs(exp(1 + [tint_[8] doubleValue]) - 2.4) < .25, "the light the tele camera needs: x%.2f", exp(1 + [tint_[8] doubleValue]));
+        /* To 0.5x and back, each with a stream of its own. */
+        FRAMES(8); learned = tinted;
+        for (int i = 0; i < 2; i++) { RUN(a, stop); RUN(b, start); SHOWS(0, "0.5x for the colours"); usleep(200000); RUN(b, stop); RUN(a, start); SHOWS(2, "1x for the colours"); FRAMES(12); }
+        CHECK(tinted >= learned + 3 && [tint_[1] intValue] >= 3, "0.5x: colours learned %d", tinted - learned);
         printf("from 1x to 2x the picture jumped by %.1f%%, then %.1f%% and %.1f%%; back %.1f%%\n", jumped[0] / 4.8, jumped[1] / 4.8, jumped[2] / 4.8, jumped[3] / 4.8);
-        RUN(a, stop); usleep(100000); fill(scene[1], 1, 60), fill(scene[2], 2, 60); RUN(a, start);
+        RUN(a, stop); usleep(100000); lamp_ = 0; fill(scene[0], 0, 60), fill(scene[1], 1, 60), fill(scene[2], 2, 60); RUN(a, start);
         /* A tele camera that does not work, then no main one: the next best. */
         dead = 1; set(a, @"ZoomFactor", @3); SHOWS(2, "3x without the tele camera"); CHECK(!zoomed[0], "a label for the main one"); RUN(a, stop); usleep(200000);
         set(a, @"ZoomFactor", @1); silent = 2; RUN(a, start); usleep(7000000); SHOWS(0, "1x without the main camera");

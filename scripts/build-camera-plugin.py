@@ -6,7 +6,7 @@
   build-camera-plugin.py --take SYSTEM   once: copy the iPhone's camera settings out of its system image into .cache/camera-settings/
 
   MediaCapture/ISP.mediacapture   the plug-in, signed ad hoc
-  MediaCapture/streams.plist      the cameras it offers, with the stream formats of the iPhone's own list
+  MediaCapture/streams.plist      the cameras it offers, with the stream formats of the iPhone's own list, and how the sensors see white (camera_tuning.py)
   sensors.bin                     the settings of the main, the tele and the front camera's sensors for the kernel (camera_sensors.py)
   D48/*.plist                     CMCapture's settings for this iPhone without what needs Apple's image processor or neural engine; the
                                   app and cameracaptured both read them and have to agree
@@ -24,6 +24,7 @@ import sys
 from pathlib import Path
 
 import camera_sensors
+import camera_tuning
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / '.cache/camera-settings'
@@ -217,7 +218,10 @@ def main():
         print(f'Skipped the camera plug-in, camera=6 will not work: {CACHE} is empty (docs/camera.md, build-camera-plugin.py --take)')
         return
     streams = settings_to(out / 'camera' / MODEL)
-    (media / 'streams.plist').write_bytes(plistlib.dumps({'Streams': streams}))
+    white = camera_tuning.build()
+    if not white:
+        print(f'The cameras have to learn how their colours differ: {camera_tuning.CACHE} lacks the tuning files (scripts/extract-files.py --section Cameras)')
+    (media / 'streams.plist').write_bytes(plistlib.dumps({'Streams': streams, **({'White': white} if white else {})}))
     sensors = camera_sensors.build()
     if sensors:
         (out / 'camera/sensors.bin').write_bytes(sensors)
