@@ -243,7 +243,8 @@ The plug-in's interface and what iOS expects of it are from [Mrioosts/UniXNU-fux
 
 ### Photos
 
-CMCapture's `BWPhotoEncoderNode` writes the file, HEIC with iOS's software encoder (VCPHEVC). On the phone (2026-12-26) photos were very slow: the pictures of
+CMCapture's `BWPhotoEncoderNode` writes the file. Its HEIC pictures are coded by the VPU now (see the end of this list), and before by iOS's software encoder (VCPHEVC).
+What follows was measured with the software encoder. On the phone (2026-12-26) photos were very slow: the pictures of
 three came 16 and 18 seconds apart, and another one was followed by none until cameracaptured was started again. The preview, 12 megapixels drawn 25 times a
 second, took three of the eight cores at the highest priority. Since then from a photo's picture until its file is closed the preview gets every third
 frame, for eight seconds at most. In the next run the steps were timed, and no photo got stuck:
@@ -258,9 +259,9 @@ frame, for eight seconds at most. In the next run the steps were timed, and no p
   five photos of a run were saved in 1.4 to 3.1 seconds, also the one right after the app was opened.
 - Settings, Camera, Formats, "Most Compatible" makes the app ask for JPEG. On a Mac a picture of this size took 0.03 to 0.06 s as JPEG and 0.3 to 0.5 s with
   VCPHEVC.
-- A build with `UNIXNU_VIDEO_ENCODER=1` and `video=5` has the VPU code the photos instead (see `README.md`). Seven of seven were saved in the last run, in
-  0.5 to 0.6 seconds from the picture to the closed file, but the first three took 2 to 4.4. In three runs the slow ones came while iOS was still
-  making its app icons after the start; what the closing of the file waits for is not known.
+- With `video=5`, the default for iOS, the VPU codes the photos instead (see `README.md`; `vt-encode=0` goes back). Without `armcpu-edge=1` seven of seven were saved,
+  in 0.5 to 0.6 seconds from the picture to the closed file, but the first three took 2 to 4.4. With it all six of a run took 0.4 to 0.85 seconds, also
+  right after the start.
 
 ## Missing
 

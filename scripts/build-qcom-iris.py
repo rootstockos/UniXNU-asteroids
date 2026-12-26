@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the C parts of QcomIris (the iris core, sessions and buffers, the VPU SMMU domain, the VideoToolbox paravirtualized codec
 host) for the selected native kernel, with the flags of one osfmk file. The ArmSmmu4K kit itself comes from the GPU kit archive.
-UNIXNU_VIDEO_ENCODER=1 or UNIXNU_VIDEO_ENCODE_TEST=1 (build-native-legacy-display-27.py) builds the encoder sessions too.
+UNIXNU_VIDEO_ENCODER=1 (set by build-native-legacy-display-27.py) or UNIXNU_VIDEO_ENCODE_TEST=1 builds the encoder sessions too.
 Prints OBJ lines for the board build."""
 import argparse, hashlib, json, os, subprocess, sys
 from pathlib import Path
