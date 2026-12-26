@@ -226,6 +226,9 @@ frame, for eight seconds at most. In the next run the steps were timed, and no p
 - How much the slower preview helps was not measured on its own.
 - The rows `[camera-log] photo:` say when iOS brings the picture to the encoder, opens the file, hands the picture over and closes the file, in seconds from
   the picture.
+- That was not the end of it: in the next runs the first photo was not saved for ten seconds and more, or never. The encoder's threads were ready to run but got no
+  time: the preview kept the four fast cores busy, and without `armcpu-edge=1` no thread ever moves to the slow ones. With it (now in `board.toml`) all
+  five photos of a run were saved in 1.4 to 3.1 seconds, also the one right after the app was opened.
 - Settings, Camera, Formats, "Most Compatible" makes the app ask for JPEG. On a Mac a picture of this size took 0.03 to 0.06 s as JPEG and 0.3 to 0.5 s with
   VCPHEVC.
 - A build with `UNIXNU_VIDEO_ENCODER=1` and `video=5` has the VPU code the photos instead (see `README.md`). Seven of seven were saved in the last run, in
