@@ -1,0 +1,30 @@
+asteroids: iOS's capture plug-in and the camera settings that go with it, from the add-on (scripts/build-camera-plugin.py), with camera=6
+only: the plug-in's directory over the system's empty /System/Library/MediaCapture, and the settings over CMCapture's for this iPhone, so
+that the Camera app and cameracaptured read the same ones. Binds and not links: both processes' sandboxes allow these paths and not the
+add-on's. Without the directories in the add-on nothing mounts.
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8887,6 +8887,23 @@
+ 		printf("[bluetooth-runtime] library=%d/%d executables=%d/%d\n", bt_lib_stage, bt_lib_status, bt_bin_stage, bt_bin_status);
+ 	}
+ 	native_cryptex_os_view(p, scratch);
++	uint32_t camera_level = 0;
++	if (PE_parse_boot_argn("camera", &camera_level, sizeof(camera_level)) && camera_level == 6) {
++		static const char *const camera_mounts[][3] = {
++			{ "/private/var/ngpu/firmware/camera/MediaCapture", "/System/Library/MediaCapture", "/System/Library/MediaCapture/ISP.mediacapture" },
++			{ "/private/var/ngpu/firmware/camera/D48", "/System/Library/PrivateFrameworks/CMCapture.framework/D48",
++			  "/System/Library/PrivateFrameworks/CMCapture.framework/D48/CameraSetup.plist" },
++		};
++		for (size_t i = 0; i < sizeof(camera_mounts) / sizeof(camera_mounts[0]); i++) {
++			vnode_t probe = NULLVP;
++			int error = native_cryptex_os_bind(p, scratch, camera_mounts[i][0], camera_mounts[i][1], 0);
++			int seen = error ? error : vnode_lookup(camera_mounts[i][2], 0, &probe, vfs_context_current());
++			if (probe) {
++				vnode_put(probe);
++			}
++			printf("[camera-files] %s: mount %d, there %d\n", camera_mounts[i][1], error, seen);
++		}
++	}
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
+ }
