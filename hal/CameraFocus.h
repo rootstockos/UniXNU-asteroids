@@ -63,14 +63,18 @@ typedef enum { FocusWatches, FocusWide, FocusNarrow, FocusGoes } FocusStep;
 typedef struct {
     FocusStep step;
     bool whole, found, held;            /* found: the last search had a result; held: no search but when asked */
+    bool sure;                          /* the lens is where the last search found something, and no other one has begun */
+    bool close;                         /* the last search was left when only the narrow steps were missing */
     uint32_t want, from, next, last, count, frames, odd, still;
     uint32_t at[FOCUS_MOST];
     float sharp[FOCUS_MOST];
     FocusSharp kept, before;            /* where the last search ended; the frame before */
     float top;                          /* the best of the narrow steps */
     uint32_t searches, again;
+    uint32_t quiet, pause;              /* looks since the last search; how many it takes for the next one */
 } Focus;
-#define FOCUS_NEW (Focus){ .step = FocusWatches, .want = FOCUS_REST }
+enum { FOCUS_PAUSE = 8, FOCUS_PAUSE_MOST = 48 };
+#define FOCUS_NEW (Focus){ .step = FocusWatches, .want = FOCUS_REST, .pause = FOCUS_PAUSE }
 
 /* As iOS counts: 0 to 255, near things at the end. */
 static inline uint32_t focus_told(uint32_t place) { return place <= FOCUS_LOW ? 0 : place >= FOCUS_HIGH ? 255 : (place - FOCUS_LOW) * 255 / (FOCUS_HIGH - FOCUS_LOW); }
@@ -82,16 +86,31 @@ static inline void focus_pass(Focus *f, FocusStep step, uint32_t from, uint32_t 
 }
 static inline void focus_search(Focus *f, bool whole) {
     if (!focus_busy(f)) f->from = f->want, f->searches++, f->top = 0;
-    f->whole = whole, f->frames = f->odd = f->still = 0;
+    f->whole = whole, f->sure = false, f->frames = f->odd = f->still = 0;
     const uint32_t from = focus_place((int64_t)f->from - FOCUS_AROUND), to = focus_place((int64_t)f->from + FOCUS_AROUND);
-    if (whole) focus_pass(f, FocusWide, FOCUS_LOW, FOCUS_HIGH); else focus_pass(f, FocusWide, from, to);
+    if (whole) focus_pass(f, FocusWide, FOCUS_LOW, FOCUS_HIGH);
+    else if (f->close) focus_pass(f, FocusNarrow, focus_place((int64_t)f->from - 3 * FOCUS_NARROW), focus_place((int64_t)f->from + 3 * FOCUS_NARROW));
+    else focus_pass(f, FocusWide, from, to);
+    f->close = false;
 }
 /* Straight to a place, as somebody asked for. */
-static inline void focus_go(Focus *f, uint32_t place) { f->want = focus_place(place), f->step = FocusGoes, f->found = true, f->frames = 0, f->top = 0; }
+static inline void focus_go(Focus *f, uint32_t place) { f->want = focus_place(place), f->step = FocusGoes, f->found = true, f->sure = false, f->frames = 0, f->top = 0; }
 static inline uint32_t focus_best(const Focus *f) {
     uint32_t best = 0;
     for (uint32_t i = 1; i < f->count; i++) if (f->sharp[i] > f->sharp[best]) best = i;
     return best;
+}
+/* The camera goes off, maybe in the middle of a search: what that one saw already is the start of the next one, which need not go the whole way then. */
+static inline void focus_leave(Focus *f) {
+    if (f->step == FocusNarrow) f->want = f->count > 2 ? f->at[focus_best(f)] : focus_place((int64_t)f->last - 3 * FOCUS_NARROW), f->found = f->close = true;
+    if (f->step == FocusGoes && f->top > 0) f->close = true;
+    if (f->step == FocusWide) {
+        const uint32_t best = f->count ? focus_best(f) : 0;
+        bool before = false, after = false;
+        for (uint32_t i = 0; i < f->count; i++) if (f->sharp[i] < f->sharp[best] * .8f) { if (f->at[i] < f->at[best]) before = true; else after = true; }
+        if (before && after) f->want = f->at[best], f->found = true; else f->want = f->from;
+    }
+    f->step = FocusWatches;
 }
 /* The top of the parabola through the best place and the ones next to it. */
 static inline uint32_t focus_top(const Focus *f, uint32_t step) {
@@ -115,19 +134,25 @@ static inline bool focus_frame(Focus *f, uint32_t lens, bool moved, FocusSharp n
         const bool odd = by < .6f || by > 1.7f || light < .5f || light > 2, still = change > .9f && change < 1.1f && flash > .9f && flash < 1.1f;
         f->before = now;
         f->odd = odd ? f->odd + 1 : 0, f->still = still ? f->still + 1 : 0;
-        if (!f->held && f->odd >= FOCUS_PATIENCE && f->still >= FOCUS_PATIENCE) focus_search(f, !f->found);
+        /* One search after the other, before something that does not stay as it is, helps nobody: each one waits longer. */
+        f->quiet++;
+        if (!f->held && f->odd >= FOCUS_PATIENCE && f->still >= FOCUS_PATIENCE && f->quiet >= f->pause) {
+            f->pause = f->quiet >= 3 * f->pause ? FOCUS_PAUSE : focus_least(2 * f->pause, FOCUS_PAUSE_MOST);
+            focus_search(f, !f->found);
+        }
         return false;
     }
     /* A lens that does not arrive does not hold up anything for ever. */
     if (moved || lens != f->want) {
         if (f->frames < 200) return false;
-        f->step = FocusWatches, f->found = false, f->kept = f->before = now, f->odd = 0;
+        f->step = FocusWatches, f->found = false, f->kept = f->before = now, f->odd = f->quiet = 0;
         return true;
     }
     if (f->step == FocusGoes) {
-        f->step = FocusWatches, f->kept = f->before = now, f->odd = f->still = 0;
-        /* Less sharp than on the way: the camera moved. Twice at most, as soon as it is still. */
-        if (f->top > 0 && now.fine < f->top * .6f && f->again < 2) f->again++, f->kept.coarse = now.coarse * 4 + 1, f->found = false; else f->again = 0;
+        f->step = FocusWatches, f->kept = f->before = now, f->odd = f->still = f->quiet = 0;
+        /* Less sharp than on the way: the camera moved. Once more, as soon as it is still. */
+        if (f->top > 0 && now.fine < f->top * .6f && f->again < 1) f->again++, f->kept.coarse = now.coarse * 4 + 1, f->found = false; else f->again = 0;
+        f->sure = f->found && f->top > 0;
         return true;
     }
     const uint32_t step = f->step == FocusWide ? FOCUS_WIDE : FOCUS_NARROW;
