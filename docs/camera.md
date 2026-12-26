@@ -125,22 +125,48 @@ pictures were dark, since every start had the same short exposure. Now:
 - A camera that was ready and then sends nothing is started once more from the beginning, and from then on none is kept ready.
 
 On the phone (cap11, 2026-12-25) nine switches between 1x and 2x took 0.14 to 0.16 s, from the start to the first picture; a switch right after the app
-opened, before the tele camera was ready, took 0.64 s. `camera N: first frame after` in the log tells. **Not tried on the phone yet**: 0.5x and the front
-camera beside ready ones, and a ready camera that sends nothing.
+opened, before the tele camera was ready, took 0.64 s. `camera N: first frame after` in the log tells. 0.5x took 0.09 s and the front camera
+0.07 to 0.26 s (2026-12-26). **Not seen on the phone yet**: a ready camera that sends nothing.
 
-**The jump at the switch.** The tele camera enlarges by a little more than 2 (50 mm beside 24 mm, by the maker's list), looks in a slightly different
+**The jump at the switch.** The tele camera enlarges by not quite 2 (1.95 to 1.99 with far things on the phone, less with near ones), looks in a slightly different
 direction, and sits beside the main one, so near things are at another place than far ones. The plug-in (`hal/CameraAlign.h`) evens that out:
 
-- At a switch from 1x to 2x it compares the last picture of the main camera with one of the first of the tele camera: size, turn and place. What is to be
-  sharp counts four times. When the phone moves, or there is nothing to recognise, it leaves it.
-- From these it learns a place and how that changes with the main lens's position, which stands for the distance. It keeps eleven numbers in
-  cameracaptured's preferences (`AsteroidsCameraAlign`); whether its sandbox lets it is not known yet.
-- Between a zoom of 1.3 and 1.85 the main camera's picture goes over into the part the tele camera will show. The tele camera's picture has nothing to spare
-  at its edges and stays as it is, and so does 1x.
+- At a switch from 1x to 2x it compares the last picture of the main camera with one of the first of the tele camera: size, turn and place. The
+  middle of what the tele camera sees, or the part of a tap, counts eight times. When the phone moves, or there is nothing to recognise, it leaves it.
+- From these it learns a place and how that changes with the main lens's position, which stands for the distance, but only where a search for the focus has
+  ended. During one the place of the last switch counts, for some ten seconds; it also counts beside what is learned. It does not go far beyond the
+  lens positions it has seen.
+- It keeps fourteen numbers in cameracaptured's preferences (`AsteroidsCameraAlign`). They are still there after a restart of the phone (2026-12-26).
+- From 1x to 2x the main camera's picture goes over into the part the tele camera will show, evenly with the width of what is seen: one point of the picture
+  stays where it is on the screen. Before, it did so between 1.3x and 1.85x only. For a tap on 2x iOS goes there in some ten steps, one of them from 1.25x
+  to 1.67x, and with something near that was seen as a jump to the side (2026-12-26). On the phone (cap17, 2026-12-26) nine
+  switches: 3.0% off at the first, 2.4% at the first after cameracaptured had crashed and started again, 0.1 to 0.6% at the other seven.
+  Three later runs of that day had 15 more: 3.0% and 1.5% at the first ones after a change, 1.1% and 0.8% at two others, 0.04 to 0.6% at the rest; one found nothing.
+  By eye the zoom from 1x to 2x is smooth now (2026-12-26).
+- The tele camera's picture has nothing to spare at its edges and stays as it is, and so does 1x. A comparison that ends after the app is back on the main
+  camera's picture changes that over some ten pictures.
 
 What stays: the first switch, things at another distance than what is sharp, the turn, and the way back when the app is at 1x before the main camera's
-first picture comes. In the test on the Mac the picture jumps by 6.5% of its width at the first switch and by nearly nothing after it. On the phone (2026-12-26) the jump
-is smaller after the first switch, by eye; the lines `1x beside 2x` in the log have the numbers, which are not looked at yet.
+first picture comes. In the test on the Mac the picture jumps by 6.5% of its width at the first switch and by nearly nothing after it.
+
+On the phone (2026-12-26, 14 switches) the pictures were 2% of the 1x picture's width apart with something some metres away, and 4 to 4.5% with something
+half a metre away. The first version told the far ones to 0.4%, but was wrong with the near ones: three of their five lens positions were steps of a search
+that was not done yet. With the second version what was shown was right to 0.5% of what was measured then, and near things still jumped: the
+part that counted was nearly all the tele camera sees, so what was measured was the background. On the Mac a thing smaller than 45% of the picture's height
+was missed by all of its shift, and is now met to 0.05%. On the phone (2026-12-26) this version showed near things to 0.5% of what it measured then, after
+the first switch and also after cameracaptured was started again. In the run after that it was wrong after a change of the distance: with the lens at nearly
+the same place (390 and 376) the pictures were 6.6% and 1.3% apart. What was shown was off by 2.9% at one switch to the near thing, and by about 5% at
+three on the way back, because a switch that was left out of the learning was not remembered as the last one either. Now every comparison that found something
+is, and how wrong the lens was before decides how much it counts. With the switches of that run the test on the Mac is off by up to 5.7% at the first switch
+after another distance, which nothing can foretell, and by at most 0.7% after it. On the phone (2026-12-26) the next run had 18 switches at two
+distances, 3.8% and 5.6% apart: after the first one, what was shown was right to 0.51% of what was measured then, but for the 2.9% where the distance changed.
+The lines
+`1x beside 2x` in the log have what was measured, what was shown and whether the lens was sure.
+
+Once a stream has stopped, iOS puts away what its pictures go to. The plug-in handed over a picture that was still being drawn then; in a test on the Mac 9
+of 66 came after the stop. That is probably why cameracaptured crashed once in cap17 (a message to an object that was gone, right after the ultrawide
+stream had stopped). Now a picture is handed over only in the run it was drawn for, and the stop waits for one that is just being taken, for a second at most.
+On the phone (2026-12-26) the ultrawide stream was then left four times without a crash.
 
 ### Focus
 
@@ -159,6 +185,11 @@ search at first (see below); since the correction tap to focus works on the phon
   (`AFWindowParams`). `LockAFNow`, `ContinuousAutoFocusNow` and `ManualFocusNow` work too.
 - For a tap CMCapture sends `LockAFNow`, the window and then `FocusNow`, the last only when the camera also has the property `AutoFocusNow`. Without it
   a tap locks the focus and is reported as done.
+- A search that is left in the middle, by a switch to another camera, goes on from what it saw; back within ten seconds, a camera whose lens was right does
+  not search at all. Searches that nobody asked for wait longer each time before something that does not stay the same (up to three seconds), and the light
+  is counted without the exposure, whose change after a search was a reason for the next one. On the phone (2026-12-26) the tele camera searched for 17
+  seconds nearly without a pause, started anew at every switch, and no photo could be taken. With the correction the log of a later run has no such chain.
+- iOS seems to take no photo while `AFStatus` is 2. A search it did not ask for says so for 30 frames at most.
 - CMCapture's own search is not used. It takes a search as ended when a frame's metadata has `FocusPeakSumArray`, an `AFStatus` other than 2, `AFStable`
   and the request's number as `FocusNowCommandID`. iOS counts lens positions from 0 (far) to 255 (near); that the motor's higher numbers are the
   near ones is an assumption.
@@ -183,9 +214,27 @@ What the plug-in says is in the kernel log (`[camera-log]`), and the `[camera] s
 The plug-in's interface and what iOS expects of it are from [Mrioosts/UniXNU-fuxi](https://github.com/Mrioosts/UniXNU-fuxi)
 (`camera/FuxiIspCapture.m`, BSD-2-Clause-Patent).
 
+### Photos
+
+CMCapture's `BWPhotoEncoderNode` writes the file, HEIC with iOS's software encoder (VCPHEVC). On the phone (2026-12-26) photos were very slow: the pictures of
+three came 16 and 18 seconds apart, and another one was followed by none until cameracaptured was started again. The preview, 12 megapixels drawn 25 times a
+second, took three of the eight cores at the highest priority. Since then from a photo's picture until its file is closed the preview gets every third
+frame, for eight seconds at most. In the next run the steps were timed, and no photo got stuck:
+
+- 11 photos took 2.6 to 3.3 seconds from the picture to the closed file, nearly all of it in the encoder; the next photo waited for the one before.
+- After a visit to the settings 11 more took 0.2 to 0.4 seconds. The files were also larger (410 to 840 KB instead of 90 to 210), so these were JPEG.
+- How much the slower preview helps was not measured on its own.
+- The rows `[camera-log] photo:` say when iOS brings the picture to the encoder, opens the file, hands the picture over and closes the file, in seconds from
+  the picture.
+- Settings, Camera, Formats, "Most Compatible" makes the app ask for JPEG. On a Mac a picture of this size took 0.03 to 0.06 s as JPEG and 0.3 to 0.5 s with
+  VCPHEVC.
+- A build with `UNIXNU_VIDEO_ENCODER=1` and `video=5` has the VPU code the photos instead (see `README.md`). Seven of seven were saved in the last run, in
+  0.5 to 0.6 seconds from the picture to the closed file, but the first three took 2 to 4.4. In three runs the slow ones came while iOS was still
+  making its app icons after the start; what the closing of the file waits for is not known.
+
 ## Missing
 
-Video: the only encoder is iOS's software one (VCPHEVC), which is far too slow for these pictures on all cores. When a recording ends it has more than
+Video: the encoder in use is iOS's software one (VCPHEVC), which is far too slow for these pictures on all cores. When a recording ends it has more than
 ten seconds of work left, and iOS starts cameracaptured again; the video is lost.
 
 The microphones, the flash, the sensors' full

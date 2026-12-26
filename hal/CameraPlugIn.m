@@ -142,10 +142,12 @@ void camera_log(const char *format, ...) {
     NSArray<NSDictionary *> *kinds; /* the formats there */
     NSArray *formats;               /* the same for CMCapture */
     os_unfair_lock lock;            /* for what follows */
-    bool invalid, running;
+    bool invalid, running, giving;  /* giving: a picture is just being handed to iOS */
+    uint32_t runs;                  /* how often it was started */
     NSDictionary *outputs;          /* VideoOutputConfigurations */
     NSMutableDictionary *values;    /* the other properties as they were set */
     NSMutableArray<NSDictionary *> *stills;
+    uint32_t spared;            /* frames, while a photo is being finished */
     CMTime last;
     /* What iOS wants of the focus, until the thread takes it: a search, or a place (0 to 255, else -1); and whether it stays there then. */
     bool search, held;
@@ -425,16 +427,14 @@ static void unexpected(const char *who, NSString *key) {
         line = all;
     } else if ([key hasPrefix:@"StillImageCaptureNow"]) {
         [stills addObject:dictionary(value) ?: @{}];
-        line = [value description];
+        line = [value description] ?: @"";
     } else if ([key isEqualToString:@"FocusNow"] || [key isEqualToString:@"AutoFocusNow"] || [key isEqualToString:@"ContinuousAutoFocusNow"] || [key isEqualToString:@"LockAFNow"] || [key isEqualToString:@"ManualFocusNow"]) {
         NSDictionary *how = dictionary(value);
         /* A tap: CMCapture sends LockAFNow, the window, and FocusNow, the last only when the camera also has AutoFocusNow, which it does not use then. */
         if ([key isEqualToString:@"FocusNow"] || [key isEqualToString:@"AutoFocusNow"]) search = true, place = -1, held = number(how[@"LockAfterFocus"], 0), command = number(how[@"CommandID"], 0);
         else if ([key isEqualToString:@"ManualFocusNow"]) search = false, held = true, place = number(value, -1);
         else held = [key isEqualToString:@"LockAFNow"];
-#ifdef CAMERA_DEBUG
         line = [[value description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "] ?: @"";
-#endif
     } else {
         old = values[key];
         values[key] = value;
@@ -553,8 +553,35 @@ static bool copied(CVPixelBufferRef from, CVPixelBufferRef to) {
     return ok;
 }
 
+/* Once a stream has stopped, iOS puts away what its pictures go to, and a late one ends cameracaptured. So a picture is handed over only in the run it
+ * was drawn for, and the stop waits for one that is on its way. */
+static _Thread_local bool giving_here;
+static bool give(CameraStream *s, uint32_t run) {
+    os_unfair_lock_lock(&s->lock);
+    const bool ok = s->running && !s->invalid && s->runs == run;
+    s->giving = giving_here = ok;
+    os_unfair_lock_unlock(&s->lock);
+    return ok;
+}
+static void given(CameraStream *s) {
+    os_unfair_lock_lock(&s->lock);
+    s->giving = giving_here = false;
+    os_unfair_lock_unlock(&s->lock);
+}
+static void wait_for_given(CameraStream *s) {
+    /* It takes less than a millisecond. A receiver that waits for whoever stops the stream must not keep both here for ever. */
+    for (int left = giving_here ? 0 : 2000; left > 0; left--) {
+        os_unfair_lock_lock(&s->lock);
+        const bool still = s->giving;
+        os_unfair_lock_unlock(&s->lock);
+        if (!still) return;
+        if (left == 1) camera_log("%s: stopped while a picture is still being taken", [s->about[@"Name"] UTF8String]);
+        usleep(500);
+    }
+}
+
 /* For one output of one stream. still: the options of StillImageCaptureNow; *made: this frame's last picture for this stream, retained. */
-static bool deliver(CameraStream *s, NSString *name, NSDictionary *handlers, NSDictionary *output, CVPixelBufferPoolRef pool, CMBufferQueueRef queue,
+static bool deliver(CameraStream *s, uint32_t run, NSString *name, NSDictionary *handlers, NSDictionary *output, CVPixelBufferPoolRef pool, CMBufferQueueRef queue,
                     NSDictionary *kind, double rate, const Frame *frame, NSDictionary *still, CVPixelBufferRef *made) {
     CVPixelBufferRef buffer = NULL;
     CVReturn rc = kCVReturnError;
@@ -592,6 +619,10 @@ static bool deliver(CameraStream *s, NSString *name, NSDictionary *handlers, NSD
     CVBufferSetAttachment(buffer, CFSTR("MetadataDictionary"), (__bridge CFTypeRef)metadata, kCVAttachmentMode_ShouldPropagate);
     PixelHandler pixels = handlers[@"PixelBufferHandler"];
     SampleHandler samples = handlers[@"SampleBufferHandler"] ?: handlers[@"DataBufferHandler"];
+    if (!give(s, run)) {
+        CVPixelBufferRelease(buffer);
+        return false;
+    }
     if (pixels) pixels(buffer, frame->time);
     else {
         CMSampleBufferRef sample = sample_of(buffer, frame->time, rate, metadata);
@@ -599,6 +630,7 @@ static bool deliver(CameraStream *s, NSString *name, NSDictionary *handlers, NSD
         else if (sample && queue) CMBufferQueueEnqueue(queue, sample);
         if (sample) CFRelease(sample);
     }
+    given(s);
     uint64_t n = ++s->sent;
     if (still || n < 4 || n % 150 == 0) {
         mach_timebase_info_data_t base;
@@ -612,9 +644,46 @@ static bool deliver(CameraStream *s, NSString *name, NSDictionary *handlers, NSD
     return true;
 }
 
+/* Drawing the preview takes all the processor's cores at the highest priority for half of the time, and the software that compresses a photo only gets
+ * the rest: until the file is finished, the preview gets every third frame. Not for longer than this: a photo can fail. */
+#ifndef PHOTO_MOST
+#define PHOTO_MOST 8.0
+#endif
+static double seconds_since(uint64_t then);
+static struct {
+    os_unfair_lock lock;
+    unsigned waiting;
+    uint64_t last;
+} photos = { .lock = OS_UNFAIR_LOCK_INIT };
+static bool photo_waits(void) {
+    os_unfair_lock_lock(&photos.lock);
+    if (photos.waiting && seconds_since(photos.last) > PHOTO_MOST) photos.waiting = 0;
+    const bool waits = photos.waiting;
+    os_unfair_lock_unlock(&photos.lock);
+    return waits;
+}
+static void photo_begun(void) {
+    os_unfair_lock_lock(&photos.lock);
+    photos.waiting++, photos.last = mach_absolute_time();
+    os_unfair_lock_unlock(&photos.lock);
+}
+void camera_photo_done(void) {
+    os_unfair_lock_lock(&photos.lock);
+    if (photos.waiting) photos.waiting--;
+    os_unfair_lock_unlock(&photos.lock);
+}
+double camera_photo_age(void) {
+    os_unfair_lock_lock(&photos.lock);
+    const uint64_t last = photos.last;
+    os_unfair_lock_unlock(&photos.lock);
+    return last ? seconds_since(last) : 0;
+}
+
 static void deliver_all(CameraStream *s, const Frame *frame) {
+    const bool waits = photo_waits();
     os_unfair_lock_lock(&s->lock);
     bool active = s->running && !s->invalid;
+    const uint32_t run = s->runs;
     NSDictionary *outputs = s->outputs, *handlers = dictionary(s->values[@"VideoOutputHandlers"]), *enabled = dictionary(s->values[@"VideoOutputsEnabled"]);
     NSDictionary *pools = dictionary(s->values[@"BufferPoolsByOutput"]), *kind = s.kind;
     id queue = s->values[@"StillImageBufferQueue"];
@@ -624,6 +693,7 @@ static void deliver_all(CameraStream *s, const Frame *frame) {
     if (active) [s->stills removeAllObjects];
     /* The camera gives 30 frames a second; a stream with a lower rate gets those that keep to it. */
     bool due = !CMTIME_IS_VALID(s->last) || CMTimeGetSeconds(CMTimeSubtract(frame->time, s->last)) > .95 / rate - .005;
+    if (due && !stills.count && waits && ++s->spared % 3) due = false;
     if (active && due) s->last = frame->time;
     os_unfair_lock_unlock(&s->lock);
     if (!active) return;
@@ -635,12 +705,13 @@ static void deliver_all(CameraStream *s, const Frame *frame) {
         os_unfair_lock_lock(&s->lock);
         active = s->running && !s->invalid;
         os_unfair_lock_unlock(&s->lock);
-        if (active) deliver(s, name, h, dictionary(outputs[name]), pool(name), NULL, kind, rate, frame, nil, &made);
+        if (active) deliver(s, run, name, h, dictionary(outputs[name]), pool(name), NULL, kind, rate, frame, nil, &made);
     }
     for (NSDictionary *options in stills) {
         NSDictionary *h = dictionary(handlers[@"StillImage"]);
-        if (!deliver(s, @"StillImage", h, dictionary(outputs[@"StillImage"]), pool(@"StillImage"), (__bridge CMBufferQueueRef)queue, kind, rate, frame, options, &made))
-            camera_log("%s: a still was lost", [s->about[@"Name"] UTF8String]);
+        photo_begun();      /* before iOS has it */
+        if (!deliver(s, run, @"StillImage", h, dictionary(outputs[@"StillImage"]), pool(@"StillImage"), (__bridge CMBufferQueueRef)queue, kind, rate, frame, options, &made))
+            camera_photo_done(), camera_log("%s: a still was lost", [s->about[@"Name"] UTF8String]);
     }
     if (made) CVPixelBufferRelease(made);
 }
@@ -740,6 +811,8 @@ typedef struct {
     uint32_t asked;             /* but only so many frames, counted here from the one it was asked for */
     uint32_t frames;
     uint32_t aimed;             /* where the lens was sent last */
+    bool wanted;                /* iOS asked for this search, */
+    uint32_t waits;             /* or for how many frames one has gone on that nobody asked for */
     FocusWindow window;         /* what is to be sharp */
     bool begun;
 } Running;
@@ -818,6 +891,7 @@ static void focus_turn(Focus *f, Running *run, Frame *frame, uint64_t lens, NSAr
     run->frames++;
     frame->place = 128;
     if (!there) return;
+    if (search || place >= 0) run->wanted = true, f->pause = FOCUS_PAUSE;
     if (place >= 0) focus_go(f, focus_of_told(place)), run->begun = true, run->asked = 0;
     else if (search || !run->begun || run->asked) {
         run->asked++;
@@ -828,25 +902,32 @@ static void focus_turn(Focus *f, Running *run, Frame *frame, uint64_t lens, NSAr
     if (run->begun && (focus_busy(f) || (run->frames & 1))) {
         const bool moved = lens & ASTEROIDS_CAMERA_LENS_MOVED;
         const FocusWindow w = run->window = window_of(window, frame->camera == Tele);
-        const FocusSharp sharp = moved ? (FocusSharp){ 0, 0, 0 } : focus_sharp(&frame->picture, w);
+        FocusSharp sharp = moved ? (FocusSharp){ 0, 0, 0 } : focus_sharp(&frame->picture, w);
+        /* What is there, and not the exposure, which changes as soon as a search is over: that is no reason for the next one. */
+        __unused const float light = sharp.light;
+        if (frame->exposure) sharp.light *= 256000.f / (float)frame->exposure;
         __unused const FocusStep step = f->step;
-        __unused const bool ended = focus_frame(f, (uint32_t)lens & 0xffff, moved, sharp);
+        const bool ended = focus_frame(f, (uint32_t)lens & 0xffff, moved, sharp);
 #ifdef CAMERA_DEBUG
         static NSMutableString *way;
         if (!way) way = [NSMutableString string];
         if (step != FocusWatches && !moved) [way appendFormat:@" %s%u:%.0f/%.0f", step == FocusWide ? "" : step == FocusNarrow ? "n" : "g", (unsigned)lens & 0xffff, sharp.coarse, sharp.fine];
         if (ended) {
-            camera_log("camera %d, focus %s at %u, search %u, part %u %u %u %u, light %.0f, exposure %llu:%s", frame->camera, f->found ? "found" : "not found", f->want, f->searches, w.left, w.top, w.right, w.bottom, sharp.light, frame->exposure, way.UTF8String);
+            camera_log("part %u %u %u %u, light %.0f, exposure %llu:%s", w.left, w.top, w.right, w.bottom, light, frame->exposure, way.UTF8String);
             [way setString:@""];
         }
 #endif
+        if (ended) camera_log("camera %d, focus %s at %u, search %u%s, %u frames", frame->camera, f->sure ? "found" : "not found", f->want, f->searches, run->wanted ? " (asked for)" : "", f->frames), run->wanted = false;
         if (!moved) frame->sharp = sharp.fine;
     }
     if (run->begun && f->want != run->aimed) {
         const uint64_t to = run->aimed = f->want;
         IOConnectCallScalarMethod(service.port, AppleCameraFocus, &to, 1, NULL, NULL);
     }
-    frame->busy = focus_busy(f) || run->asked, frame->place = focus_told((uint32_t)lens & 0xffff);
+    /* iOS takes no photo while a search goes on: for one it did not ask for, a second is enough. */
+    const bool busy = focus_busy(f) || run->asked;
+    run->waits = busy ? run->waits + 1 : 0;
+    frame->busy = busy && (run->wanted || run->waits <= 30), frame->place = focus_told((uint32_t)lens & 0xffff);
 }
 
 /* --- the tele camera's place in the main camera's picture (CameraAlign.h) --- */
@@ -855,12 +936,14 @@ static void focus_turn(Focus *f, Running *run, Frame *frame, uint64_t lens, NSAr
 static struct {
     os_unfair_lock lock;
     AlignModel model;
-    AlignPlace now;             /* what the pictures are shown with; scale 0: nothing is known yet */
+    AlignPlace now, to;         /* what the pictures are shown with, and what they are to be shown with; scale 0: nothing is known yet */
+    bool shown;                 /* the main camera's pictures are */
     uint64_t turn;              /* counts the comparisons that were begun */
     bool busy;
-} align = { .lock = OS_UNFAIR_LOCK_INIT, .model = { .unsure = { .04f * .04f, 0, .05f * .05f }, .scale = 2 } };
+} align = { .lock = OS_UNFAIR_LOCK_INIT, .model = { .unsure = { .05f * .05f, 0, .1f * .1f }, .scale = 2 } };
 /* The last picture of the main camera, for the first good one of the tele camera. */
-typedef struct { uint16_t *cells; uint32_t width, height, lens; FocusWindow window; } AlignLeft;
+typedef struct { uint16_t *cells; uint32_t width, height; AlignWhen when; FocusWindow window; } AlignLeft;
+static AlignWhen align_when(const Focus *f) { return (AlignWhen){ f->want, f->sure && !focus_busy(f), CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) }; }
 
 static void align_load(void) {
     static dispatch_once_t once;
@@ -871,7 +954,7 @@ static void align_load(void) {
         for (NSUInteger i = 0; ok && i < ALIGN_KEPT; i++) if ((ok = [kept[i] isKindOfClass:NSNumber.class])) all[i] = [kept[i] doubleValue];
         os_unfair_lock_lock(&align.lock);
         ok = ok && align_again(&align.model, all);
-        if (ok) align.now = align_expect(&align.model, FOCUS_REST);
+        if (ok) align.now = align.to = align_expect(&align.model, (AlignWhen){ .sure = false });
         const uint32_t seen = align.model.seen;
         os_unfair_lock_unlock(&align.lock);
         camera_log("1x beside 2x: %s, %u switches", ok ? "kept" : kept ? "kept, but not usable" : "nothing kept", seen);
@@ -894,8 +977,8 @@ static uint16_t *align_copy(const Calm *c, uint32_t width, uint32_t height) {
 }
 /* Between the two pictures is a tenth of a second or two: only when the phone is held still is what they differ by the cameras' doing. */
 static bool align_still(const Calm *c) { return abs(c->moved[0]) <= 4 && abs(c->moved[1]) <= 4; }
-static AlignLeft align_leave(const Running *r) {
-    AlignLeft l = { .width = r->width / 2, .height = r->height / 2, .lens = r->aimed, .window = r->window };
+static AlignLeft align_leave(const Running *r, const Focus *f) {
+    AlignLeft l = { .width = r->width / 2, .height = r->height / 2, .when = align_when(f), .window = align_window(r->window) };
     if (r->camera == Main && r->calm.room && r->calm.frames >= 3 && align_still(&r->calm)) l.cells = align_copy(&r->calm, l.width, l.height);
     return l;
 }
@@ -906,6 +989,7 @@ static void align_compare(AlignLeft l, const Running *r) {
     const bool free_now = !align.busy;
     if (free_now) align.busy = true;
     const uint64_t turn = ++align.turn;
+    align.shown = false;
     os_unfair_lock_unlock(&align.lock);
     uint16_t *cells = free_now ? align_copy(&r->calm, width, height) : NULL;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -915,24 +999,31 @@ static void align_compare(AlignLeft l, const Running *r) {
             const uint64_t began = mach_absolute_time();
             const AlignMatch m = align_match(&main, &tele, l.window);
             os_unfair_lock_lock(&align.lock);
-            const AlignPlace e = align_expect(&align.model, l.lens);
-            const bool taken = m.good && align_learn(&align.model, m.place, l.lens), right = turn == align.turn;
+            const AlignPlace e = align.now;     /* what the picture was shown with */
+            const bool taken = m.good && align_learn(&align.model, m.place, l.when), right = turn == align.turn;
             /* The way back starts where the tele camera really looks. */
-            if (taken && right) align.now = m.place;
+            if (right && align.model.last.scale > 0 && m.good) {
+                align.to = align.model.last;
+                if (!align.shown) align.now = align.to;
+            }
             const AlignModel model = align.model;
             os_unfair_lock_unlock(&align.lock);
-            camera_log("1x beside 2x: %s, x%.3f turned %.2f, right %.2f%% down %.2f%%, expected x%.3f %.2f%% %.2f%%, lens %u, like %.2f and %.2f elsewhere, switch %u, %.0f ms", taken ? "learned" : m.good ? "left out" : "not found", m.place.scale,
-                       m.place.turn * 57.2958, m.place.right * 100, m.place.down * 100, e.scale, e.right * 100, e.down * 100, l.lens, m.like, m.rival, model.seen, seconds_since(began) * 1000);
-            if (taken) align_save(&model);
+            camera_log("1x beside 2x: %s, x%.3f turned %.2f, right %.2f%% down %.2f%%, shown x%.3f %.2f%% %.2f%%, lens %u%s, like %.2f and %.2f elsewhere, switch %u, %.0f ms", taken ? "learned" : m.good ? "left out" : "not found", m.place.scale,
+                       m.place.turn * 57.2958, m.place.right * 100, m.place.down * 100, e.scale, e.right * 100, e.down * 100, l.when.lens, l.when.sure ? "" : " (not sure)", m.like, m.rival, model.seen, seconds_since(began) * 1000);
+            if (m.good) align_save(&model);
         }
         free(l.cells), free(cells);
         if (free_now) { os_unfair_lock_lock(&align.lock); align.busy = false; os_unfair_lock_unlock(&align.lock); }
     });
 }
-/* For a picture of the main camera. Where it is shown as it is, the place for the next switch is taken from where the lens is now. */
+/* For a picture of the main camera. While it is shown as it is, the place for the next switch follows the lens. */
 static AlignPlace align_place(double zoom, const Focus *f) {
     os_unfair_lock_lock(&align.lock);
-    if (zoom <= ALIGN_FROM && align.model.seen && !focus_busy(f)) align.now = align_expect(&align.model, f->want);
+    align.shown = true;
+    if (zoom <= ALIGN_FROM) {
+        if (align.model.seen) align.to = align_expect(&align.model, align_when(f));
+        align.now = align.to;
+    } else align.now = align_ease(align.now, align.to);
     const AlignPlace p = align.now;
     os_unfair_lock_unlock(&align.lock);
     return p;
@@ -947,6 +1038,7 @@ static void *pump_thread(__unused void *context) {
     static PictureLook looks[Cameras] = { PICTURE_LOOK_FIRST, PICTURE_LOOK_FIRST, PICTURE_LOOK_FIRST, PICTURE_LOOK_FIRST };
     static Focus focus[Cameras] = { [0 ... Cameras - 1] = { .step = FocusWatches, .want = FOCUS_REST } };
     static int rear = NoCamera;     /* the last one of them */
+    static uint64_t gone[Cameras];  /* when each was left */
     uint64_t last = 0, judged = 0;
     __unused uint32_t mean = 0;
     Running run = { .camera = NoCamera };
@@ -982,9 +1074,10 @@ static void *pump_thread(__unused void *context) {
             camera_log("camera off: only grey pictures wanted");
         }
         if (camera != run.camera && camera != NoCamera) {
-            focus[camera].step = FocusWatches;
             free(left.cells), left.cells = NULL;
-            if (camera == Tele) left = align_leave(&run);
+            if (camera == Tele) left = align_leave(&run, &focus[Main]);
+            if (run.camera != NoCamera) focus_leave(&focus[run.camera]), gone[run.camera] = mach_absolute_time();
+            focus_leave(&focus[camera]);
             /* The rear cameras see the same light: the last one's exposure is a better start than this one's own of long ago. */
             if (camera != Front) {
                 if (rear != NoCamera) looks[camera].exposure = looks[rear].exposure;
@@ -995,6 +1088,8 @@ static void *pump_thread(__unused void *context) {
             lost[camera]++;
             continue;
         }
+        /* There and back before the same thing: the lens is right already, and if not, it will be seen. */
+        if (camera != NoCamera && gone[camera]) run.begun = focus[camera].sure && seconds_since(gone[camera]) < 10, gone[camera] = 0;
         if (camera != NoCamera) {
             PictureLook *look = &looks[camera];
             uint64_t in[2] = { last, 200 }, out[5] = { 0 };
@@ -1120,14 +1215,14 @@ static OSStatus stream_run(Object object, bool on) {
     os_unfair_lock_lock(&s->lock);
     bool invalid = s->invalid, change = s->running != on;
     if (!invalid || !on) s->running = on;
-    if (on) s->last = kCMTimeInvalid;
+    if (on) s->last = kCMTimeInvalid, s->runs += change;
     else [s->stills removeAllObjects];
     os_unfair_lock_unlock(&s->lock);
     if (invalid && on) return ErrorInvalidated;
     if (!change) return noErr;
     camera_log("%s: %s after %llu frames", [s->about[@"Name"] UTF8String], on ? "start" : "stop", s->sent);
     pump_set(s, on);
-    if (!on) pools_later(s);
+    if (!on) wait_for_given(s), pools_later(s);
     if (!invalid) notification_post(notification_center(), on ? CFSTR("StreamStarted") : CFSTR("StreamStopped"), object, NULL);
     return noErr;
 }

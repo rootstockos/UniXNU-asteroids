@@ -92,8 +92,19 @@ static void others(int *near_, int *far_) {
     f = FOCUS_NEW; lens = 512; focus_search(&f, true); run(&f, &v, FOCUS_MIDDLE, 25, false);
     v.left = v.right = 650; place_make(52, 1.2f); run(&f, &v, FOCUS_MIDDLE, 220, false);
     CHECK(!focus_busy(&f) && abs((int)f.want - 650) < 8, "after a change %u, %u searches", f.want, f.searches);
+    /* Off and on again after a second each time, as from 1x to 2x and back: each search goes on from what the last one saw, and is done soon. */
+    place_make(61, 1.2f); v = (View){ 700, 700, 200, .3f, .1f }; f = FOCUS_NEW; lens = 512;
+    int visits = 0;
+    for (; visits < 6 && !f.sure; visits++) { focus_search(&f, !f.found); run(&f, &v, FOCUS_MIDDLE, 30, true); if (f.sure) break; focus_leave(&f); CHECK(!focus_busy(&f) && !f.sure, "goes on"); lens = 512; }
+    CHECK(f.sure && visits <= 3 && abs((int)f.want - 700) < 8, "after %d visits at %u", visits, f.want);
+    /* Before something that never stays the same it does not search on and on. */
+    f = FOCUS_NEW; lens = 512; focus_search(&f, true); run(&f, &v, FOCUS_MIDDLE, 200, true);
+    int busy = 0; const uint32_t searches = f.searches;
+    for (int i = 0; i < 600; i++) { if (i % 24 == 0) { place_make(70 + (uint32_t)(i / 24 % 5), i / 24 & 1 ? .3f : 1.2f); v.left = v.right = 300 + (float)(i / 24 * 137 % 500); } run(&f, &v, FOCUS_MIDDLE, 1, false); busy += focus_busy(&f); }
+    printf("camera focus: before something that changes all the time %u searches in 600 frames, busy for %d\n", f.searches - searches, busy);
+    CHECK(f.searches - searches <= 9 && busy < 420, "%u searches, busy for %d of 600", f.searches - searches, busy);
     /* A lens that never arrives. */
-    f = FOCUS_NEW; focus_search(&f, true); int n = 0;
+    f = FOCUS_NEW; focus_search(&f, true); lens = 512; int n = 0;
     while (!focus_frame(&f, 512, false, (FocusSharp){ 1, 1, 100 }) && n < 1000) n++;
     CHECK(n < 250 && !focus_busy(&f) && !f.found, "stuck %d", n);
 }

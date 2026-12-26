@@ -76,6 +76,38 @@ static void software_encoder(void) {
     camera_log("software encoder: %d", rc);
 }
 
+/* How long iOS takes for a photo, step by step from its picture, and when the file is finished: the preview gives way until then. */
+static void photo_steps(void) {
+    static const char class[] = "BWCMPhotoEncoderManager";
+    SEL render = sel_registerName("renderSampleBuffer:forInput:"), open = sel_registerName("openContainerWithOptions:settingsID:");
+    SEL add = sel_registerName("addMainImage:metadata:options:imageHandleOut:"), finish = sel_registerName("closeContainerAndCopySurfaceOut:");
+    __block IMP rendered = NULL, opened = NULL, added = NULL, finished = NULL;
+    rendered = replace("BWPhotoEncoderNode", false, sel_getName(render), ^(id me, CMSampleBufferRef sample, id input) {
+        const double from = camera_photo_age();
+        ((void (*)(id, SEL, CMSampleBufferRef, id))rendered)(me, render, sample, input);
+        camera_log("photo: at the encoder after %.2f s, left it after %.2f s", from, camera_photo_age());
+    });
+    opened = replace(class, false, sel_getName(open), ^int(id me, id options, int64_t settings) {
+        const int rc = ((int (*)(id, SEL, id, int64_t))opened)(me, open, options, settings);
+        camera_log("photo: file opened after %.2f s: %d", camera_photo_age(), rc);
+        return rc;
+    });
+    added = replace(class, false, sel_getName(add), ^int(id me, void *image, id metadata, id options, int64_t *handle) {
+        const double from = camera_photo_age();
+        const int rc = ((int (*)(id, SEL, void *, id, id, int64_t *))added)(me, add, image, metadata, options, handle);
+        camera_log("photo: picture given to the encoder from %.2f to %.2f s: %d", from, camera_photo_age(), rc);
+        return rc;
+    });
+    finished = replace(class, false, sel_getName(finish), ^int(id me, void **surface) {
+        const double from = camera_photo_age();
+        const int rc = ((int (*)(id, SEL, void **))finished)(me, finish, surface);
+        camera_photo_done();
+        camera_log("photo: file closed from %.2f to %.2f s: %d, %llu KB", from, camera_photo_age(), rc,
+                   ((unsigned long long (*)(id, SEL))objc_msgSend)(me, sel_registerName("containerSize")) / 1024);
+        return rc;
+    });
+}
+
 #ifdef CAMERA_DEBUG
 /* cameracaptured's own errors, in the kernel's log: copying the phone's log files takes ten minutes, and its sandbox keeps the process from
  * reading its own log (com.apple.OSLogService). libsystem_trace calls this for every message of the process. */
@@ -245,6 +277,7 @@ void camera_install_hooks(void) {
             return session;
         });
         software_encoder();
+        photo_steps();
 #ifdef CAMERA_DEBUG
         diagnose();
         follow_errors();

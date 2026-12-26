@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Where the tele camera looks in the main camera's picture, so that one can take the place of the other without a jump. The two are not exactly
- * parallel, the tele camera enlarges by a little more than 2, and the lenses are beside each other: how far apart the pictures are depends on
+ * parallel, the tele camera enlarges by not quite 2, and the lenses are beside each other: how far apart the pictures are depends on
  * the distance. At each switch the last picture of the one is compared with the first of the other; what comes of it is kept as a place and a slope
  * over the main lens's position, which grows evenly with 1 / distance, as the shift does. Plain C as CameraPicture.h; package/tests/camera_align.c. */
 #ifndef CAMERA_ALIGN_H
@@ -15,8 +15,9 @@
 typedef struct { float scale, turn, right, down; } AlignPlace;
 /* like: 1 is the same picture; rival: the best at quite another place. */
 typedef struct { AlignPlace place; float like, rival; bool good; } AlignMatch;
-#define ALIGN_LEAST 1.92f
-#define ALIGN_MOST 2.28f
+/* On the phone it was 1.95 to 1.99 with far things and 1.90 to 1.95 with near ones. */
+#define ALIGN_LEAST 1.84f
+#define ALIGN_MOST 2.17f
 
 /* --- the comparison --- */
 /* Each cell against its surroundings, by how bright they are: the cameras differ in brightness, and in how dark the corners are. */
@@ -49,10 +50,15 @@ static inline float align_at(const AlignPlane *p, float x, float y) {      /* 0 
     const float *c = p->cells + k * p->width + i, u = x - (float)i, v = y - (float)k;
     return (c[0] * (1 - u) + c[1] * u) * (1 - v) + (c[p->width] * (1 - u) + c[p->width + 1] * u) * v;
 }
-/* What is to be sharp counts four times: things at another distance are at another place. */
+/* What is to be sharp counts eight times: things at another distance are at another place. Without a tap that is the middle of what the tele camera
+ * sees, which is half as wide as the main one's middle: with that, what is behind a thing had more to say than the thing. */
+static inline FocusWindow align_window(FocusWindow w) {
+    const FocusWindow m = FOCUS_MIDDLE;
+    return w.left == m.left && w.top == m.top && w.right == m.right && w.bottom == m.bottom ? (FocusWindow){ 400, 400, 600, 600 } : w;
+}
 static inline float align_weight(const AlignPlane *main, FocusWindow w, int x, int y) {
     const uint32_t a = (uint32_t)(x * 1000 / main->width), b = (uint32_t)(y * 1000 / main->height);
-    return a >= w.left && a < w.right && b >= w.top && b < w.bottom ? 4 : 1;
+    return a >= w.left && a < w.right && b >= w.top && b < w.bottom ? 8 : 1;
 }
 /* How alike the two are with the tele picture at that place, -1 to 1. A cell of the tele plane is as large in the scene as one of the main plane's, nearly. */
 static inline float align_like(const AlignPlane *main, const AlignPlane *tele, AlignPlace at, FocusWindow window) {
@@ -80,7 +86,7 @@ static inline float align_like(const AlignPlane *main, const AlignPlane *tele, A
 enum { ALIGN_REACH = 14 };
 static inline void align_search(const AlignPlane *main, const AlignPlane *tele, FocusWindow window, AlignMatch *best) {
     enum { SIDE = 2 * ALIGN_REACH + 1 };
-    static const float steps[] = { 1.94f, 1.98f, 2.02f, 2.06f, 2.1f, 2.14f, 2.18f, 2.22f, 2.26f };
+    static const float steps[] = { 1.86f, 1.9f, 1.94f, 1.98f, 2.02f, 2.06f, 2.1f, 2.14f };
     float top[SIDE][SIDE];
     int at[2] = { 0, 0 };
     float *warped = malloc((size_t)(main->width * main->height) * 2 * sizeof(float)), *weights = warped + main->width * main->height;
@@ -151,28 +157,71 @@ static __attribute__((unused)) AlignMatch align_match(const PictureSmall *main, 
 }
 
 /* --- what is learned from it --- */
-/* For right and down: the place with the lens at ALIGN_FAR, and what ALIGN_WAY more of the lens's way adds. sure: how unsure both are, a
- * covariance. The first switch gives the place; the slope comes with things at different distances. */
-enum { ALIGN_FAR = 400, ALIGN_WAY = 350, ALIGN_VERSION = 1 };
-typedef struct { float at[2], slope[2], unsure[3], scale, turn; uint32_t seen, odd; } AlignModel;
-#define ALIGN_NEW (AlignModel){ .unsure = { .04f * .04f, 0, .05f * .05f }, .scale = 2 }
-static inline float align_way(uint32_t lens) { return ((float)lens - ALIGN_FAR) / ALIGN_WAY; }
-static inline AlignPlace align_expect(const AlignModel *m, uint32_t lens) {
-    const float u = align_way(lens);
-    return (AlignPlace){ m->scale, m->turn, m->at[0] + u * m->slope[0], m->at[1] + u * m->slope[1] };
+/* For right and down: the place with the lens at ALIGN_FAR, and what ALIGN_WAY more of the lens's way adds. unsure: how unsure both are, a
+ * covariance. The first switch gives the place; the slope comes with things at different distances.
+ * While the lens searches it says nothing about the distance, and on the phone that was so at most switches with something near: one goes back to 1x
+ * for two seconds only. Then the last switch says more, for a while: one mostly goes there and back before the same thing.
+ * And it can say the wrong thing: 390 was the place for something very near, 376 for something far. spread is how wrong the lens has been, squared. */
+enum { ALIGN_FAR = 400, ALIGN_WAY = 350, ALIGN_BEYOND = 60, ALIGN_VERSION = 4 };
+/* When a picture is taken: the lens, whether it is where something is sharp, and the time in seconds. */
+typedef struct { uint32_t lens; bool sure; double time; } AlignWhen;
+typedef struct {
+    float at[2], slope[2], unsure[3], scale, turn, spread; uint32_t seen, odd;
+    uint32_t low, high;                 /* the lens positions it was learned with; low 0: none yet */
+    AlignPlace last; AlignWhen then;    /* the last switch; scale 0: none since the start */
+} AlignModel;
+/* How far off: a comparison; the lens, which stops 30 of its steps apart for the same thing, times the slope there may be; and a place for any distance. */
+#define ALIGN_NOISE (.003f * .003f)
+#define ALIGN_LENS (.09f * .09f)
+#define ALIGN_LENS_NOISE (ALIGN_LENS * .1f * .1f)
+#define ALIGN_ANY (.05f * .05f)
+/* As far as a match may be from the middle to count at all. */
+#define ALIGN_OUT .15f
+#define ALIGN_NEW (AlignModel){ .unsure = { .05f * .05f, 0, .1f * .1f }, .scale = 2, .spread = ALIGN_LENS_NOISE }
+/* Not far beyond what was seen: a slope from two places near each other leads anywhere. */
+static inline float align_way(const AlignModel *m, AlignWhen w) {
+    if (!w.sure) return 0;
+    float lens = (float)w.lens;
+    if (m->low) lens = fminf(fmaxf(lens, (float)m->low - ALIGN_BEYOND), (float)m->high + ALIGN_BEYOND);
+    return (lens - ALIGN_FAR) / ALIGN_WAY;
 }
-/* False: too far from what was expected. Three of these in a row, and it was the expectation that was wrong. */
-static inline bool align_learn(AlignModel *m, AlignPlace p, uint32_t lens) {
-    const float u = align_way(lens), noise = .005f * .005f, drift = .0007f * .0007f;
-    const AlignPlace e = align_expect(m, lens);
-    const float off[2] = { p.right - e.right, p.down - e.down };
+static inline AlignPlace align_expect(const AlignModel *m, AlignWhen w) {
+    const float u = align_way(m, w), *q = m->unsure;
+    AlignPlace p = { m->scale, m->turn, m->at[0] + u * m->slope[0], m->at[1] + u * m->slope[1] };
+    if (m->last.scale <= 0) return p;
+    /* Both by how unsure they are: the last switch by its age, and what is learned by the lens. */
+    const bool both = w.sure && m->then.sure;
+    const float age = (float)fmin(fmax(w.time - m->then.time, 0), 1000) * .0005f, way = both ? u - align_way(m, m->then) : 0;
+    /* A small difference is the lens's, a large one the distance's. */
+    const float by = way * way * way / (way * way + 2 * ALIGN_LENS);
+    const float last = ALIGN_NOISE + age * age + way * way * q[2], learned = q[0] + 2 * u * q[1] + u * u * q[2] + (w.sure ? m->spread : ALIGN_ANY);
+    const float part = learned / (learned + last);
+    p.right += part * (m->last.right + by * m->slope[0] - p.right), p.down += part * (m->last.down + by * m->slope[1] - p.down);
+    p.scale += part * (m->last.scale - p.scale), p.turn += part * (m->last.turn - p.turn);
+    return p;
+}
+/* False: too far from what was learned. Three of these in a row, and it was that that was wrong. It is the last switch all the same: what was
+ * just seen is most likely what comes next. */
+static inline bool align_learn(AlignModel *m, AlignPlace p, AlignWhen w) {
+    if (fabsf(p.right) > ALIGN_OUT || fabsf(p.down) > ALIGN_OUT) return false;
+    m->last = p, m->then = w;
+    const float u = w.sure ? ((float)w.lens - ALIGN_FAR) / ALIGN_WAY : 0, noise = ALIGN_NOISE + (w.sure ? m->spread : ALIGN_ANY), drift = .0007f * .0007f;
+    const float off[2] = { p.right - m->at[0] - u * m->slope[0], p.down - m->at[1] - u * m->slope[1] };
     float *q = m->unsure;
     q[0] += drift, q[2] += drift;
     float g0 = q[0] + u * q[1], g1 = q[1] + u * q[2], all = g0 + u * g1 + noise;
-    if (m->seen && (off[0] * off[0] + off[1] * off[1] > 16 * all || fabsf(p.scale - m->scale) > .06f)) {
+    /* The limit does not grow with spread: what is wrong again and again is to be learned anew. */
+    const float limit = 16 * (w.sure ? all - m->spread + ALIGN_LENS_NOISE : all);
+    /* Of what it is off by, the part that is not explained by how little was learned yet. For one direction, as the others. */
+    if (m->seen && w.sure) {
+        const float more = (off[0] * off[0] + off[1] * off[1]) / 2 - (all - noise) - ALIGN_NOISE;
+        m->spread = fminf(fmaxf(m->spread + (more - m->spread) / 5, ALIGN_LENS_NOISE), ALIGN_ANY);
+    }
+    if (m->seen && (off[0] * off[0] + off[1] * off[1] > limit || fabsf(p.scale - m->scale) > .12f)) {
         if (++m->odd < 3) return false;
-        *m = ALIGN_NEW;
-        return align_learn(m, p, lens);
+        const float spread = m->spread;
+        *m = ALIGN_NEW, m->spread = spread;
+        return align_learn(m, p, w);
     }
     g0 /= all, g1 /= all;
     for (int i = 0; i < 2; i++) m->at[i] += g0 * off[i], m->slope[i] += g1 * off[i];
@@ -182,32 +231,43 @@ static inline bool align_learn(AlignModel *m, AlignPlace p, uint32_t lens) {
     if (m->seen < 1000) m->seen++;
     const float part = 1 / (float)(m->seen < 8 ? m->seen : 8);
     m->scale += (p.scale - m->scale) * part, m->turn += (p.turn - m->turn) * part;
+    if (w.sure) m->low = m->low && m->low < w.lens ? m->low : w.lens, m->high = m->high > w.lens ? m->high : w.lens;
     return true;
 }
-/* The numbers to keep, and back; false: they make no sense. */
-enum { ALIGN_KEPT = 11 };
+/* The numbers to keep, and back; false: they make no sense. The last switch is not kept. */
+enum { ALIGN_KEPT = 14 };
 static inline void align_kept(const AlignModel *m, double out[ALIGN_KEPT]) {
-    const double all[ALIGN_KEPT] = { ALIGN_VERSION, m->seen, m->scale, m->turn, m->at[0], m->at[1], m->slope[0], m->slope[1], m->unsure[0], m->unsure[1], m->unsure[2] };
+    const double all[ALIGN_KEPT] = { ALIGN_VERSION, m->seen, m->scale, m->turn, m->at[0], m->at[1], m->slope[0], m->slope[1], m->unsure[0], m->unsure[1], m->unsure[2], m->low, m->high, m->spread };
     for (int i = 0; i < ALIGN_KEPT; i++) out[i] = all[i];
 }
 static inline bool align_again(AlignModel *m, const double in[ALIGN_KEPT]) {
     for (int i = 0; i < ALIGN_KEPT; i++) if (!isfinite(in[i])) return false;
     if (in[0] != ALIGN_VERSION || in[1] < 1 || in[1] > 1000 || in[2] < ALIGN_LEAST || in[2] > ALIGN_MOST || fabs(in[3]) > .06) return false;
-    for (int i = 4; i < 8; i++) if (fabs(in[i]) > .2) return false;
-    if (in[8] <= 0 || in[8] > .01 || in[10] <= 0 || in[10] > .01 || in[9] * in[9] >= in[8] * in[10]) return false;
-    *m = (AlignModel){ { (float)in[4], (float)in[5] }, { (float)in[6], (float)in[7] }, { (float)in[8], (float)in[9], (float)in[10] }, (float)in[2], (float)in[3], (uint32_t)in[1], 0 };
+    for (int i = 4; i < 8; i++) if (fabs(in[i]) > (i < 6 ? .2 : .5)) return false;
+    if (in[8] <= 0 || in[8] > .01 || in[10] <= 0 || in[10] > .02 || in[9] * in[9] >= in[8] * in[10]) return false;
+    if (in[11] < 0 || in[12] > 1023 || in[11] > in[12] || (in[11] < 1 && in[12] >= 1)) return false;
+    if (in[13] < ALIGN_LENS_NOISE * .99 || in[13] > ALIGN_ANY * 1.01) return false;
+    *m = (AlignModel){ .at = { (float)in[4], (float)in[5] }, .slope = { (float)in[6], (float)in[7] }, .unsure = { (float)in[8], (float)in[9], (float)in[10] },
+                       .scale = (float)in[2], .turn = (float)in[3], .seen = (uint32_t)in[1], .low = (uint32_t)in[11], .high = (uint32_t)in[12], .spread = (float)in[13] };
     return true;
 }
 
 /* --- what is done with it --- */
-/* iOS takes the middle of the main picture for its zoom. Up to ALIGN_FROM it gets the picture as it is, at ALIGN_TO the one of which the middle half is
- * what the tele camera shows (it takes over at 1.95 and gives back at 1.9); between them the one goes over into the other. There is enough around the middle by then. The turn stays. */
-#define ALIGN_FROM 1.3f
-#define ALIGN_TO 1.85f
+/* iOS takes the middle of the main picture for its zoom. At 1x it gets the picture as it is, at 2x the one of which the middle half is what the tele
+ * camera shows (it takes over at 1.95 and gives back at 1.9). Between them the middle moves evenly with the width of what is seen, 1 / zoom: so one
+ * point of the picture stays where it is on the screen, and it looks like a zoom towards that point and not like a zoom and a push to the side. The
+ * picture has enough around what is seen at every zoom. The turn stays. */
+static inline float align_part(float zoom) { return zoom <= 1 ? 0 : zoom >= 2 ? 1 : 2 - 2 / zoom; }
+/* The place may change without being seen up to here. */
+#define ALIGN_FROM 1.02f
+/* When it has to change later than that, it goes there over some ten pictures. */
+static inline AlignPlace align_ease(AlignPlace now, AlignPlace to) {
+    if (now.scale <= 0 || to.scale <= 0) return to;
+    const float by = .25f;
+    return (AlignPlace){ now.scale + by * (to.scale - now.scale), now.turn + by * (to.turn - now.turn), now.right + by * (to.right - now.right), now.down + by * (to.down - now.down) };
+}
 static inline PictureView align_view(AlignPlace p, float zoom, uint32_t width, uint32_t tele) {
-    float part = (zoom - ALIGN_FROM) / (ALIGN_TO - ALIGN_FROM);
-    part = part < 0 ? 0 : part > 1 ? 1 : part;
-    part = part * part * (3 - 2 * part);
+    const float part = align_part(zoom);
     const float larger = p.scale / 2 * (float)(width - 1) / (float)(tele - 1);
     return (PictureView){ 1 + (larger - 1) * part, p.right * (float)width * part, p.down * (float)width * part };
 }

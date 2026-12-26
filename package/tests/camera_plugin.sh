@@ -25,7 +25,7 @@ text = repr(s)
 for k in b.OUT: assert repr(k) not in text, k
 plistlib.dump({'PortTypeBack': of('Back Dual Wide Camera'), 'PortTypeBackSuperWide': of('Back Ultra Wide Camera'), 'PortTypeFront': of('Front TrueDepth Camera')}, open(sys.argv[3], 'wb'))
 P
-r="-DIOServiceGetMatchingService=test_get -DIOServiceOpen=test_open -DIOObjectRelease=test_release -DIOServiceClose=test_close -DIOConnectMapMemory64=test_map -DIOConnectCallStructMethod=test_struct -DIOConnectCallScalarMethod=test_scalar -DCFPreferencesCopyAppValue=test_kept -DCFPreferencesSetAppValue=test_keep -DCFPreferencesAppSynchronize=test_kept_now"
+r="-DPHOTO_MOST=2.5 -DIOServiceGetMatchingService=test_get -DIOServiceOpen=test_open -DIOObjectRelease=test_release -DIOServiceClose=test_close -DIOConnectMapMemory64=test_map -DIOConnectCallStructMethod=test_struct -DIOConnectCallScalarMethod=test_scalar -DCFPreferencesCopyAppValue=test_kept -DCFPreferencesSetAppValue=test_keep -DCFPreferencesAppSynchronize=test_kept_now"
 xcrun clang $f -fobjc-arc -Wno-unguarded-availability $r -DCAMERA_STREAMS="\"$out/plug/camera/MediaCapture/streams.plist\"" -I../../hal -I.. camera_plugin.m ../../hal/CameraPlugIn.m \
     -framework Foundation -framework CoreMedia -framework CoreVideo -framework IOKit -o "$out/plugin"
 wait $one; wait $two; wait $three; "$out/picture" & one=$!; "$out/align" & all=$!

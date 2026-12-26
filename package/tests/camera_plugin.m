@@ -262,6 +262,12 @@ int main(int argc, char **argv) {
         CMSampleBufferRef still = (CMSampleBufferRef)CMBufferQueueDequeueAndRetain(queue);
         CHECK(still && CVPixelBufferGetWidth(CMSampleBufferGetImageBuffer(still)) == 4032 && [((__bridge NSDictionary *)CMGetAttachment(still, CFSTR("MetadataDictionary"), NULL))[@"SettingsID"] intValue] == 41, "still");
         if (still) CFRelease(still);
+        /* Until the photo's file is finished the preview gets every third frame, and all of them again after that or when it takes too long. */
+#define COUNTED(n) do { const int from = seen[0]; usleep(600000); n = seen[0] - from; } while (0)
+        int few, all, again; COUNTED(few); camera_photo_done(); COUNTED(all);
+        set(a, @"StillImageCaptureNow", @{ @"SettingsID": @42 }); usleep(200000); COUNTED(again); CHECK(few > 1 && few * 3 < all * 2 && again * 3 < all * 2, "while a photo waits %d %d, after it %d", few, again, all);
+        still = (CMSampleBufferRef)CMBufferQueueDequeueAndRetain(queue); CHECK(still, "second still"); if (still) CFRelease(still);
+        usleep(2000000); COUNTED(again); CHECK(again * 2 > all, "a photo that never ends %d of %d", again, all);
         /* The camera falls silent and fails, then comes back. */
         quiet = 5; usleep(900000); int then = seen[0]; usleep(200000); CHECK(seen[0] > then, "after the silence %d %d", then, seen[0]);
         /* A video: one picture for the screen, the same for the file. */
@@ -314,6 +320,14 @@ int main(int argc, char **argv) {
         set(a, @"ContinuousAutoFocusNow", nil); UNTIL(abs(lens_ - 300) < 8 && status[0] == 1);
         set(a, @"ManualFocusNow", @255); UNTIL(lens_ == 960 && place[0] == 255); FRAMES(60); CHECK(lens_ == 960, "by hand %d", lens_);
         set(a, @"FocusNow", @{ @"LockAfterFocus": @NO, @"CommandID": @78 }); UNTIL(ended[0] == 78 && abs(lens_ - 300) < 8);
+        /* To another camera and back: the lens is where it was, and no search holds anything up. One nobody asked for holds up photos for a second at most. */
+        set(a, @"ContinuousAutoFocusNow", nil); FRAMES(20); set(a, @"ZoomFactor", @2); SHOWS(1, "2x for the focus"); FRAMES(20);
+        set(a, @"ZoomFactor", @1); SHOWS(2, "1x for the focus"); int moved = 0;
+        for (int i = 0; i < 20; i++) { FRAMES(1); moved += abs(lens_ - 300) >= 8; }
+        CHECK(moved <= 6 && status[0] == 1, "searches again after 2x: %d of 20 frames, status %d", moved, status[0]);
+        depth_ = 700; int waits = 0, most = 0;
+        for (int i = 0; i < 150; i++) { FRAMES(1); waits = status[0] == 2 ? waits + 1 : 0; most = waits > most ? waits : most; }
+        CHECK(abs(lens_ - 700) < 8 && most > 5 && most <= 36, "by itself: at %d, held up for %d frames", lens_, most); depth_ = 300;
         /* A camera whose lens stays where it is answers at once. */
         RUN(front, start); SHOWS(3, "front for the focus"); set(front, @"FocusNow", @{ @"CommandID": @5 }); UNTIL(ended[2] == 5); CHECK(place[2] == 128, "%d", place[2]); RUN(front, stop);
         depth_ = 0; usleep(100000);
@@ -329,9 +343,9 @@ int main(int argc, char **argv) {
             set(a, @"ZoomFactor", @1.945); FRAMES(3); SHOWN(0);
             set(a, @"ZoomFactor", @2); SHOWS(1, "2x for the switch"); FRAMES(3); SHOWN(1); jumped[i] = jumps();
             int left = 1000; while (keeps == before && left--) usleep(10000);
-            CHECK(keeps == before + 1 && kept_.count == 11 && [kept_[1] intValue] == i + 1, "learned %d", keeps - before);
+            CHECK(keeps == before + 1 && kept_.count == 14 && [kept_[1] intValue] == i + 1, "learned %d", keeps - before);
         }
-        CHECK(jumped[0] > 10 && jumped[1] < 1.5 && jumped[2] < 1.5 && jumped[3] < 1.5, "the picture jumps by %.1f, %.1f, %.1f, and back by %.1f of 480", jumped[0], jumped[1], jumped[2], jumped[3]);
+        CHECK(jumped[0] > 10 && jumped[1] < 1.5 && jumped[2] < 1.5 && jumped[3] < 3 /* at 1.88 it is a sixteenth of the way back */, "the picture jumps by %.1f, %.1f, %.1f, and back by %.1f of 480", jumped[0], jumped[1], jumped[2], jumped[3]);
         printf("from 1x to 2x the picture jumped by %.1f%%, then %.1f%% and %.1f%%; back %.1f%%\n", jumped[0] / 4.8, jumped[1] / 4.8, jumped[2] / 4.8, jumped[3] / 4.8);
         RUN(a, stop); usleep(100000); fill(scene[1], 1, 60), fill(scene[2], 2, 60); RUN(a, start);
         /* A tele camera that does not work, then no main one: the next best. */
@@ -344,6 +358,22 @@ int main(int argc, char **argv) {
         usleep(100000); dead = silent = -1; RUN(front, start); SHOWS(3, "front again"); RUN(front, stop); usleep(100000); RUN(a, start); SHOWS(2, "1x again"); set(a, @"ZoomFactor", @2); SHOWS(1, "2x again");
         RUN(a, stop); usleep(100000);
         for (int i = 0; i < 40; i++) { RUN(a, start); usleep(3000); RUN(a, stop); }
+        /* iOS puts away what the pictures go to once a stream has stopped: none may come after that, nor still be on its way in. */
+        static _Atomic int open_, late, inside, handed;
+        set(a, @"VideoOutputHandlers", @{ @"PrimaryScaler": @{ @"PixelBufferHandler": ^(CVPixelBufferRef p, CMTime t) { (void)p; (void)t; inside++; handed++; if (!open_) late++; usleep(2000); if (!open_) late++; inside--; } } });
+        for (int i = 0; i < 60; i++) {
+            const int before = handed; open_ = 1; RUN(a, start);
+            int left = 2000; while (handed == before && left--) usleep(1000);
+            usleep((unsigned)(i * 1700 % 34000)); RUN(a, stop);
+            if (inside) late++;
+            open_ = 0;
+        }
+        usleep(200000); CHECK(handed > 60 && !late, "%d of %d pictures after the stop", late, handed);
+        /* A receiver that stops the stream itself does not wait for itself. */
+        static _Atomic int own; own = 0; const CFTypeRef self_ = a;
+        set(a, @"VideoOutputHandlers", @{ @"PrimaryScaler": @{ @"PixelBufferHandler": ^(CVPixelBufferRef p, CMTime t) { (void)p; (void)t; if (!own++) table_of(self_)->stream->stop(self_); } } });
+        const double asked = CFAbsoluteTimeGetCurrent(); RUN(a, start); { int left = 2000; while (!own && left--) usleep(1000); } usleep(100000);
+        CHECK(own == 1 && CFAbsoluteTimeGetCurrent() - asked < 2.5, "stopped by its receiver: %d", own);
         usleep(200000); CHECK(!on && starts == stops, "at the end %llu %llu", starts, stops);
         table_of(b)->base->invalidate(b); (void)get(b, @"PortType", -12785); CHECK(table_of(b)->stream->start(b) == -12785, "start after the end");
         table_of(a)->base->invalidate(a);
