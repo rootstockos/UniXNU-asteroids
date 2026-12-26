@@ -512,7 +512,9 @@ kernel_args = ["offline-legacy-unit-scale=3", "debug=0x14e", "kt_fixed_zones=120
                "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=0", "offline-legacy-register=1", "offline-legacy-gop=1",
                "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
                "offline-legacy-phase=4", "aks=1", "aks-sls=3", "offline-hid-input=1",
-               "touch-hid=1", "buttons=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "cpufreq=4",
+               "touch-hid=1", "buttons=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1",
+               # Without it no thread ever moves from the fast to the slow cores: beside the camera's preview a photo took ten seconds or was never saved (2026-12-26).
+               "armcpu-edge=1", "data-persist=2", "cpufreq=4",
                "vsync=120", "asteroids-panel=3", "disable-watchdogd=1", "lite=1",
                # Wi-Fi (WCN6750, drivers/Ath11kWifi on the WPSS, package/AsteroidsWifi.cpp): wifid, Settings' networks and joins (porting.toml network).
                "wifi=5",
