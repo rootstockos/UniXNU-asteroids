@@ -162,7 +162,7 @@ static void grain_tests(PictureSource *in, const PictureLook *look, const uint16
     Average a = average_new(); see(300, 200, 0, 16, 1, 1); in->calm = average(&a, in, 5214 * 16 * 16, 256); see(306, 204, 0, 16, 1, 1);
     clock_t from = clock(); for (int n = 0; n < 10; n++) in->calm = average(&a, in, 5214 * 16 * 16, 256);
     double each = (double)(clock() - from) * 100 / CLOCKS_PER_SEC;
-    from = clock(); for (int n = 0; n < 5; n++) picture_rows(in, look, 256, curve, &t, 0, 3024);
+    from = clock(); for (int n = 0; n < 5; n++) picture_rows(in, look, PICTURE_ALL, curve, &t, 0, 3024);
     printf("average %.1f ms, 4032x3024 %.1f ms\n", each, (double)(clock() - from) * 200 / CLOCKS_PER_SEC);
     done(&t); in->calm = NULL; average_free(&a);
 }
@@ -239,8 +239,8 @@ int main(void) {
     for (unsigned f = 0; f < 5; f++) for (unsigned s = 0; s < 7; s++) for (int m = 0; m < 2; m++) {
         PictureTarget t = target(formats[f], sizes[s][0], sizes[s][1]);
         t.matrix709 = m;
-        picture_rows(&in, &look, 256, curve, &t, 0, t.height / 2 & ~1u);
-        picture_rows(&in, &look, 256, curve, &t, t.height / 2 & ~1u, t.height);
+        picture_rows(&in, &look, PICTURE_ALL, curve, &t, 0, t.height / 2 & ~1u);
+        picture_rows(&in, &look, PICTURE_ALL, curve, &t, t.height / 2 & ~1u, t.height);
         uint32_t level = curve[(200 * 273) >> 8];
         for (uint32_t k = 0; k < 40; k++) {
             uint32_t x = (k * 7919) % t.width & ~1u, y = (k * 104729) % t.height & ~1u;
@@ -259,16 +259,16 @@ int main(void) {
     /* Colour: red on the right, the sides not exchanged; blue and red not exchanged in BGRA and in the chroma. */
     scene(400, grey, red);
     PictureTarget t = target(PICTURE_BGRA, 800, 600);
-    picture_rows(&in, &look, 256, curve, &t, 0, 600);
+    picture_rows(&in, &look, PICTURE_ALL, curve, &t, 0, 600);
     const uint8_t *p = t.plane[0] + 300 * t.stride[0] + 4 * 600; CHECK(p[2] > 200 && p[0] < 80 && p[1] < 140, "red is %d %d %d", p[2], p[1], p[0]);
     p = t.plane[0] + 300 * t.stride[0] + 4 * 200; CHECK(abs(p[2] - p[0]) < 6, "grey is %d %d %d", p[2], p[1], p[0]);
     done(&t);
-    t = target(PICTURE_420F, 800, 600); picture_rows(&in, &look, 256, curve, &t, 0, 600);
+    t = target(PICTURE_420F, 800, 600); picture_rows(&in, &look, PICTURE_ALL, curve, &t, 0, 600);
     p = t.plane[1] + 150 * t.stride[1] + 600; CHECK(p[1] > 170 && p[0] < 120, "red's chroma %d %d", p[0], p[1]); done(&t);
-    t = target(PICTURE_420F, 800, 600); picture_rows(&in, &look, 1024, curve, &t, 0, 600); done(&t);
+    t = target(PICTURE_420F, 800, 600); picture_rows(&in, &look, ((PictureView){ 4, 0, 0 }), curve, &t, 0, 600); done(&t);
     for (unsigned f = 0; f < 5; f++) { t = target(formats[f], 642, 362); picture_plain(&t); done(&t); }
     /* Highlights stay neutral. */
-    scene(5000, grey, grey); t = target(PICTURE_BGRA, 800, 600); picture_rows(&in, &look, 256, curve, &t, 0, 600);
+    scene(5000, grey, grey); t = target(PICTURE_BGRA, 800, 600); picture_rows(&in, &look, PICTURE_ALL, curve, &t, 0, 600);
     p = t.plane[0] + 4 * 100; CHECK(p[0] > 250 && p[1] > 250 && p[2] > 250, "white is %d %d %d", p[2], p[1], p[0]); done(&t);
     /* The exposure loop, with the driver's two frames of delay, from too bright and too dark, in bright, ordinary and dark places. */
     static const double places[] = { 3.0, .02, .0012, 1e-6 };
@@ -291,7 +291,7 @@ int main(void) {
     grain_tests(&in, &look, curve);
     in.calm = NULL;
     scene(200, grey, grey); t = target(PICTURE_420F, 1440, 1080);
-    clock_t from = clock(); for (int n = 0; n < 10; n++) picture_rows(&in, &look, 256, curve, &t, 0, 1080);
+    clock_t from = clock(); for (int n = 0; n < 10; n++) picture_rows(&in, &look, PICTURE_ALL, curve, &t, 0, 1080);
     printf("camera picture: %s, %.1f ms for 1440x1080\n", bad ? "FAILED" : "ok", (double)(clock() - from) * 100 / CLOCKS_PER_SEC); done(&t);
     return bad != 0;
 }

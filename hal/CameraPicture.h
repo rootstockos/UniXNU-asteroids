@@ -336,11 +336,13 @@ static inline PictureColors picture_colors(const PictureTarget *out) {
 typedef struct { uint32_t row; uint16_t part[3][PICTURE_MAX_WIDTH]; } PictureLine;
 typedef struct { uint16_t at[PICTURE_MAX_WIDTH]; uint16_t part[PICTURE_MAX_WIDTH]; } PictureSteps;    /* the value before a place, and how far it is to the next, in 1/256 */
 
-static inline void picture_steps(PictureSteps *s, uint32_t width, uint32_t values) {
+/* The source's part from `first`, `span` long, for the target's width; the source has values 0 to `values` - 1, and the outer ones go on beyond. */
+static inline void picture_steps(PictureSteps *s, uint32_t width, float first, float span, uint32_t values) {
+    const int64_t from = (int64_t)(first * 65536), by = (int64_t)(span * 65536), most = (int64_t)(values - 1) * 256;
     for (uint32_t x = 0; x < width; x++) {
         /* The middle of a target's value in the source's. */
-        int64_t p = (int64_t)(2 * x + 1) * values * 128 / width - 128;
-        p = p < 0 ? 0 : p > (int64_t)(values - 1) * 256 ? (int64_t)(values - 1) * 256 : p;
+        int64_t p = ((from + (int64_t)(2 * x + 1) * by / (2 * width)) >> 8) - 128;
+        p = p < 0 ? 0 : p > most ? most : p;
         s->at[x] = (uint16_t)(p >> 8), s->part[x] = (uint16_t)(p & 255);
     }
 }
@@ -392,39 +394,46 @@ static void picture_line_of(const PictureSource *in, const PictureLook *look, co
     out->row = row;
 }
 
-/* Rows [from, to) of the target, both even. The part of the sensor's picture with the target's shape is used, as large as possible;
- * zoom (256 is 1) takes less of it. curve: picture_curve(). The colours are made once for each value of the sensor and then stretched: iOS
+/* zoom: 1 is as large a part of the sensor's picture as has the target's shape, more is less of it; right, down: how far its middle is from the
+ * picture's, in the sensor's values. Beyond the picture's edge its last values go on. */
+typedef struct { float zoom, right, down; } PictureView;
+#define PICTURE_ALL (PictureView){ 1, 0, 0 }
+/* Rows [from, to) of the target, both even. curve: picture_curve(). The colours are made once for each value of the sensor and then stretched: iOS
  * asks for 12 million pixels, and the sensor gives 2 million. About 160 KiB of stack. */
-static __attribute__((unused)) void picture_rows(const PictureSource *in, const PictureLook *look, uint32_t zoom, const uint16_t curve[1024], const PictureTarget *out,
+static __attribute__((unused)) void picture_rows(const PictureSource *in, const PictureLook *look, PictureView view, const uint16_t curve[1024], const PictureTarget *out,
                          uint32_t from, uint32_t to) {
-    uint32_t w = out->width, h = out->height, cw = in->width - 1, ch = in->height - 1;
-    if (!w || !h || w > PICTURE_MAX_WIDTH || in->width > PICTURE_MAX_SENSOR || zoom < 256) return;
-    if ((uint64_t)cw * h > (uint64_t)ch * w) cw = (uint32_t)((uint64_t)ch * w / h); else ch = (uint32_t)((uint64_t)cw * h / w);
-    cw = cw * 256 / zoom, ch = ch * 256 / zoom;
-    if (cw < 2 || ch < 2) return;
-    uint32_t left = (in->width - 1 - cw) / 2, top = (in->height - 1 - ch) / 2;
+    const uint32_t w = out->width, h = out->height, columns = in->width - 1, rows = in->height - 1;
+    if (!w || !h || w > PICTURE_MAX_WIDTH || in->width > PICTURE_MAX_SENSOR || in->width < 8 || in->height < 8 || !(view.zoom > .5f)) return;
+    float cw = (float)columns, ch = (float)rows;
+    if (cw * (float)h > ch * (float)w) cw = ch * (float)w / (float)h; else ch = cw * (float)h / (float)w;
+    cw /= view.zoom, ch /= view.zoom;
+    const float first = ((float)columns - cw) / 2 + view.right, top = ((float)rows - ch) / 2 + view.down;
+    if (!(cw >= 2 && ch >= 2 && first + cw >= 4 && first <= (float)columns - 4 && fabsf(top) < (float)in->height)) return;
+    /* The colour goes by pairs of values: an even start, so that they stay the same pairs while the view moves. */
+    const uint32_t left = first <= 0 ? 0 : (uint32_t)first & ~1u, right = first + cw >= (float)columns ? columns : (uint32_t)ceilf(first + cw), count = right - left;
     PictureColors m = picture_colors(out);
     bool ten = out->format == PICTURE_X420 || out->format == PICTURE_XF20;
     PictureSteps wide, half;
-    picture_steps(&wide, w, cw), picture_steps(&half, w / 2, (cw + 1) / 2);
+    picture_steps(&wide, w, first - (float)left, cw, count), picture_steps(&half, w / 2, (first - (float)left) / 2, cw / 2, (count + 1) / 2);
+    const int64_t down = (int64_t)(top * 65536), by = (int64_t)(ch * 65536), most = (int64_t)(rows - 1) * 256;
     PictureLine store[2], *a = &store[0], *b = &store[1];
     a->row = b->row = UINT32_MAX;
     for (uint32_t y = from; y < to && y < h; y++) {
-        int64_t p = (int64_t)(2 * y + 1) * ch * 128 / h - 128;
-        p = p < 0 ? 0 : p > (int64_t)(ch - 1) * 256 ? (int64_t)(ch - 1) * 256 : p;
-        uint32_t row = top + (uint32_t)(p >> 8), next = row + 1 < top + ch ? row + 1 : row, part = (uint32_t)(p & 255), rest = 256 - part;
+        int64_t p = ((down + (int64_t)(2 * y + 1) * by / (2 * h)) >> 8) - 128;
+        p = p < 0 ? 0 : p > most ? most : p;
+        uint32_t row = (uint32_t)(p >> 8), next = row + 1 < rows ? row + 1 : row, part = (uint32_t)(p & 255), rest = 256 - part;
         if (a->row != row) {
             if (b->row == row) { PictureLine *t = a; a = b, b = t; }
             else {
                 /* So that the first line's colour is smoothed as in the part above this one. */
-                bool fresh = a->row == UINT32_MAX && row > top;
-                if (fresh) picture_line_of(in, look, curve, &m, row - 1, left, cw, NULL, b, &wide, w, &half);
-                picture_line_of(in, look, curve, &m, row, left, cw, b->row != UINT32_MAX ? b : NULL, a, &wide, w, &half);
+                bool fresh = a->row == UINT32_MAX && row;
+                if (fresh) picture_line_of(in, look, curve, &m, row - 1, left, count, NULL, b, &wide, w, &half);
+                picture_line_of(in, look, curve, &m, row, left, count, b->row != UINT32_MAX ? b : NULL, a, &wide, w, &half);
             }
         }
         const PictureLine *second = a;
         if (part && next != row) {
-            if (b->row != next) picture_line_of(in, look, curve, &m, next, left, cw, a, b, &wide, w, &half);
+            if (b->row != next) picture_line_of(in, look, curve, &m, next, left, count, a, b, &wide, w, &half);
             second = b;
         }
         uint8_t *to_first = out->plane[0] + y * out->stride[0], *to_second = m.rgb || (y & 1) ? NULL : out->plane[1] + (size_t)(y / 2) * out->stride[1];

@@ -17,7 +17,8 @@ static int bad;
 /* --- the service --- */
 enum { STEP = 0xf00000 };
 static uint8_t *frames, *scene[4];
-static uint64_t lit_;           /* the frame at the start, or when the exposure was changed last */
+static uint64_t lit_;           /* the frame when the exposure was changed last; a camera starts with the right one, or with one that is changed */
+static uint64_t begun_;         /* the frame at the start: a search waits 30 for the exposure, not longer */
 static bool sought_;            /* the lens was sent somewhere since the start */
 static uint64_t rear_;      /* what the rear cameras were last exposed with */
 static _Atomic uint64_t number_, exposure_ = 32000, starts, stops, quiet, exposed;
@@ -45,6 +46,61 @@ static void sharpen(uint8_t *f) {
     }
     for (int y = 800; y < 2272; y++) memcpy(f + (size_t)y * shape[2].line, rows[y / 256 & 1], 5100);
 }
+/* A place full of detail, as the main camera sees it, and as the tele camera does: x, y are values of the main picture at half the size, from its middle. */
+static const struct { float scale, right, down; } beside_ = { 2.1f, .022f, -.016f };
+static float detail(float x, float y) {
+    float sum = .5f, by = .5f;
+    for (float size = 300; size > 12; size /= 2, by *= .7f) {
+        const float u = x / size + 500, v = y / size + 500; const int i = (int)u, j = (int)v; const float a = u - (float)i, b = v - (float)j; float c[4];
+        for (int k = 0; k < 4; k++) { uint32_t n = (uint32_t)(i + (k & 1)) * 374761393u + (uint32_t)(j + (k >> 1)) * 668265263u; n = (n ^ n >> 13) * 1274126177u; c[k] = (float)((n ^ n >> 16) & 255) / 255; }
+        sum += by * ((c[0] * (1 - a) + c[1] * a) * (1 - b) + (c[2] * (1 - a) + c[3] * a) * b - .5f);
+    }
+    return fminf(fmaxf(sum, .05f), 1);
+}
+static void furnish(int which) {
+    const int w = (int)shape[which].width / 4, h = (int)shape[which].height / 4;
+    dispatch_apply((size_t)h, dispatch_get_global_queue(0, 0), ^(size_t y) {
+        uint8_t *f = scene[which] + 4 * y * shape[which].line;
+        for (int x = 0; x < w; x++) {
+            float dx = 2 * (float)x + 1 - (float)w, dy = 2 * (float)y + 1 - (float)h;
+            if (which == 1) dx = dx / beside_.scale + beside_.right * 2040, dy = dy / beside_.scale + beside_.down * 2040;
+            memset(f + 5 * x, 16 + (int)((which == 1 ? 70 : 110) * detail(dx, dy)), 4);
+        }
+        for (int i = 1; i < 4; i++) memcpy(f + (size_t)i * shape[which].line, f, shape[which].line);
+    });
+}
+/* What the app shows at a zoom of 2, 480x360, from the middle half of the main camera's picture or from all of the tele camera's. */
+static uint8_t shown[2][360][480]; static _Atomic int wanted = -1;
+static void show(CVPixelBufferRef b, bool near) {
+    const int which = wanted;
+    if (which < 0 || CVPixelBufferGetPlaneCount(b) != 2 || which != near) return;
+    CVPixelBufferLockBaseAddress(b, 1);
+    const uint8_t *from = CVPixelBufferGetBaseAddressOfPlane(b, 0); const size_t row = CVPixelBufferGetBytesPerRowOfPlane(b, 0);
+    for (int y = 0; y < 360; y++) for (int x = 0; x < 480; x++) {
+        const double u = near ? 3 * x + 1 : 720 + 1.5 * (x - 239.5) - .5, v = near ? 3 * y + 1 : 540 + 1.5 * (y - 179.5) - .5; const int i = (int)u, k = (int)v;
+        shown[which][y][x] = (uint8_t)((from[(size_t)k * row + (size_t)i] * (1 - u + i) + from[(size_t)k * row + (size_t)i + 1] * (u - i)) * (1 - v + k) +
+                                       (from[(size_t)(k + 1) * row + (size_t)i] * (1 - u + i) + from[(size_t)(k + 1) * row + (size_t)i + 1] * (u - i)) * (v - k));
+    }
+    CVPixelBufferUnlockBaseAddress(b, 1);
+    wanted = -1;
+}
+/* By how many of its 480 columns and rows the picture jumps there, a quarter of it in size. */
+static double jump(int left, int top) {
+    double best = -2; int to[2] = { 99, 99 };
+    for (int dy = -24; dy <= 24; dy++) for (int dx = -24; dx <= 24; dx++) {
+        double a = 0, b = 0, aa = 0, bb = 0, ab = 0; const double n = 120 * 90;
+        for (int y = top; y < top + 90; y++) for (int x = left; x < left + 120; x++) { const double p = shown[0][y][x], q = shown[1][y + dy][x + dx]; a += p, b += q, aa += p * p, bb += q * q, ab += p * q; }
+        const double like = (ab - a * b / n) / sqrt((aa - a * a / n) * (bb - b * b / n) + 1e-9);
+        if (like > best) best = like, to[0] = dx, to[1] = dy;
+    }
+    CHECK(best > .8, "nothing alike at %d %d: %.2f", left, top, best);
+    return hypot(to[0], to[1]);
+}
+static double jumps(void) { double most = 0; for (int i = 0; i < 4; i++) most = fmax(most, jump(i & 1 ? 330 : 30, i & 2 ? 240 : 30)); return most; }
+static NSArray *kept_ = nil; static _Atomic int keeps;
+CFPropertyListRef test_kept(CFStringRef k, CFStringRef a) { (void)k; (void)a; return CFBridgingRetain(@[ @1, @"no number" ]); }
+void test_keep(CFStringRef k, CFPropertyListRef v, CFStringRef a) { (void)a; CHECK(CFEqual(k, CFSTR("AsteroidsCameraAlign")), "another key"); kept_ = (__bridge NSArray *)v; }
+Boolean test_kept_now(CFStringRef a) { (void)a; keeps++; return true; }
 io_service_t test_get(mach_port_t m, CFDictionaryRef d) { (void)m; CFRelease(d); return 77; }
 kern_return_t test_open(io_service_t s, task_port_t t, uint32_t k, io_connect_t *c) { (void)s; (void)t; (void)k; *c = 78; return 0; }
 kern_return_t test_release(io_object_t o) { (void)o; return 0; }
@@ -68,14 +124,14 @@ kern_return_t test_scalar(mach_port_t c, uint32_t sel, const uint64_t *in, uint3
         CHECK(in[1] >= PICTURE_EXPOSURE_MIN && in[1] <= PICTURE_EXPOSURE_MAX && in[2] <= 1023, "started with %llu, %llu", in[1], in[2]);
         if (which != 3) {CHECK(!rear_ || in[1] == rear_, "camera %d starts with the exposure %llu, not %llu", which, in[1], rear_); rear_ = in[1];}
         if (which == dead) return kIOReturnError;
-        starts += !on, on = true, camera_ = which, lens_ = 512, aim_ = (int)in[2], used[which]++, exposure_ = in[1], lit_ = number_, sought_ = false;
+        starts += !on, on = true, camera_ = which, lens_ = 512, aim_ = (int)in[2], used[which]++, exposure_ = in[1], lit_ = 0, begun_ = number_, sought_ = false;
         for (int i = 0; i < 3; i++) memcpy(frames + i * STEP, scene[which], (size_t)shape[which].line * shape[which].height);
         out[0] = shape[which].width, out[1] = shape[which].height, out[2] = shape[which].width / 4 * 5, out[3] = STEP, out[4] = shape[which].colours; return 0;
     }
     case AppleCameraStop: CHECK(on, "stopped twice"); on = false, camera_ = -1, stops++; return 0;
     case AppleCameraExpose: CHECK(n == 1 && in[0] >= PICTURE_EXPOSURE_MIN && in[0] <= PICTURE_EXPOSURE_MAX, "exposure %llu", in[0]); exposure_ = in[0]; if (camera_ != 3) rear_ = in[0]; exposed++; lit_ = number_; return 0;
     case AppleCameraFocus: CHECK(n == 1 && on && (camera_ == 1 || camera_ == 2) && in[0] >= 208 && in[0] <= 960, "focus %llu of %d", in[0], camera_);
-        CHECK(sought_ || number_ >= lit_ + 3, "a search %llu frames after a change of the exposure", number_ - lit_); sought_ = true; aim_ = (int)in[0]; return 0;
+        CHECK(sought_ || number_ >= lit_ + 3 || number_ >= begun_ + 30, "a search %llu frames after a change of the exposure", number_ - lit_); sought_ = true; aim_ = (int)in[0]; return 0;
     case AppleCameraNext:
         CHECK(n == 2 && *m == 5 && on, "next %u %u", n, *m);
         if (camera_ == silent) { usleep((useconds_t)in[1] * 1000); return kIOReturnTimeout; }
@@ -181,6 +237,7 @@ int main(int argc, char **argv) {
                 CVPixelBufferUnlockBaseAddress(b, 1);
                 if (!i) { CVPixelBufferLockBaseAddress(b, 1); level = *(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(b, 0); CVPixelBufferUnlockBaseAddress(b, 1); }
                 zoomed[i] = [m[@"ZoomFactor"] doubleValue];
+                if (!i) show(b, zoomed[0] == 2);
                 if ([m[@"FocusPeakSumArray"] count] != 16 || !m[@"AFStatus"] || !m[@"AFStable"]) wrong++;
                 status[i] = [m[@"AFStatus"] intValue], stable[i] = [m[@"AFStable"] intValue], ended[i] = status[i] == 2 ? 0 : [m[@"FocusNowCommandID"] intValue], place[i] = [m[@"LogicalFocusLensPosition"] intValue];
                 seen[i]++;
@@ -260,6 +317,23 @@ int main(int argc, char **argv) {
         /* A camera whose lens stays where it is answers at once. */
         RUN(front, start); SHOWS(3, "front for the focus"); set(front, @"FocusNow", @{ @"CommandID": @5 }); UNTIL(ended[2] == 5); CHECK(place[2] == 128, "%d", place[2]); RUN(front, stop);
         depth_ = 0; usleep(100000);
+        /* From 1x to 2x without a jump: the first switch shows how far the two are apart, and the next ones start from there, there and back. */
+        RUN(a, stop); usleep(100000); furnish(1), furnish(2);
+        set(a, @"ZoomFactor", @1); RUN(a, start); SHOWS(2, "1x for the switch"); FRAMES(12);
+#define SHOWN(w) do { wanted = (w); int left = 1000; while (wanted >= 0 && left--) usleep(5000); CHECK(wanted < 0, "no picture"); } while (0)
+        double jumped[4];
+        for (int i = 0; i < 4; i++) {
+            const int before = keeps;
+            if (i == 3) { SHOWN(1); set(a, @"ZoomFactor", @1.88); SHOWS(2, "back to 1.88x"); FRAMES(3); SHOWN(0); jumped[i] = jumps(); break; }
+            set(a, @"ZoomFactor", @1); SHOWS(2, "1x again for the switch"); FRAMES(8);
+            set(a, @"ZoomFactor", @1.945); FRAMES(3); SHOWN(0);
+            set(a, @"ZoomFactor", @2); SHOWS(1, "2x for the switch"); FRAMES(3); SHOWN(1); jumped[i] = jumps();
+            int left = 1000; while (keeps == before && left--) usleep(10000);
+            CHECK(keeps == before + 1 && kept_.count == 11 && [kept_[1] intValue] == i + 1, "learned %d", keeps - before);
+        }
+        CHECK(jumped[0] > 10 && jumped[1] < 1.5 && jumped[2] < 1.5 && jumped[3] < 1.5, "the picture jumps by %.1f, %.1f, %.1f, and back by %.1f of 480", jumped[0], jumped[1], jumped[2], jumped[3]);
+        printf("from 1x to 2x the picture jumped by %.1f%%, then %.1f%% and %.1f%%; back %.1f%%\n", jumped[0] / 4.8, jumped[1] / 4.8, jumped[2] / 4.8, jumped[3] / 4.8);
+        RUN(a, stop); usleep(100000); fill(scene[1], 1, 60), fill(scene[2], 2, 60); RUN(a, start);
         /* A tele camera that does not work, then no main one: the next best. */
         dead = 1; set(a, @"ZoomFactor", @3); SHOWS(2, "3x without the tele camera"); CHECK(!zoomed[0], "a label for the main one"); RUN(a, stop); usleep(200000);
         set(a, @"ZoomFactor", @1); silent = 2; RUN(a, start); usleep(7000000); SHOWS(0, "1x without the main camera");

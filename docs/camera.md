@@ -128,6 +128,20 @@ On the phone (cap11, 2026-12-25) nine switches between 1x and 2x took 0.14 to 0.
 opened, before the tele camera was ready, took 0.64 s. `camera N: first frame after` in the log tells. **Not tried on the phone yet**: 0.5x and the front
 camera beside ready ones, and a ready camera that sends nothing.
 
+**The jump at the switch.** The tele camera enlarges by a little more than 2 (50 mm beside 24 mm, by the maker's list), looks in a slightly different
+direction, and sits beside the main one, so near things are at another place than far ones. The plug-in (`hal/CameraAlign.h`) evens that out:
+
+- At a switch from 1x to 2x it compares the last picture of the main camera with one of the first of the tele camera: size, turn and place. What is to be
+  sharp counts four times. When the phone moves, or there is nothing to recognise, it leaves it.
+- From these it learns a place and how that changes with the main lens's position, which stands for the distance. It keeps eleven numbers in
+  cameracaptured's preferences (`AsteroidsCameraAlign`); whether its sandbox lets it is not known yet.
+- Between a zoom of 1.3 and 1.85 the main camera's picture goes over into the part the tele camera will show. The tele camera's picture has nothing to spare
+  at its edges and stays as it is, and so does 1x.
+
+What stays: the first switch, things at another distance than what is sharp, the turn, and the way back when the app is at 1x before the main camera's
+first picture comes. In the test on the Mac the picture jumps by 6.5% of its width at the first switch and by nearly nothing after it. On the phone (2026-12-26) the jump
+is smaller after the first switch, by eye; the lines `1x beside 2x` in the log have the numbers, which are not looked at yet.
+
 ### Focus
 
 Only the main and the tele camera have a lens that moves. On the phone (2026-12-25) both lenses moved, and the search ended at the top of a clear curve:
