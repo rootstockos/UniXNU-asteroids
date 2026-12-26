@@ -57,3 +57,10 @@ clang++ $vt_cxxflags -c "$root/tests/vthost_host.cpp" -o "$out/vt_test.o"
 clang++ -fsanitize=address,undefined -pthread "$out/vt_vpu_buf.o" "$out/vt_buffers.o" "$out/vt_hfi.o" "$out/vt_session.o" \
     "$out/vt_media.o" "$out/vt_host.o" "$out/vt_test.o" -o "$out/vthost_host"
 "$out/vthost_host"
+# The board's encode test, when this component lies in the board's repository.
+if [ -f "$root/../../package/VideoEncodeTest.cpp" ]; then
+    clang++ $vt_cxxflags -c "$root/tests/encode_test_host.cpp" -o "$out/encode_test.o"
+    clang++ -fsanitize=address,undefined -pthread "$out/vt_vpu_buf.o" "$out/vt_buffers.o" "$out/vt_hfi.o" "$out/vt_session.o" \
+        "$out/vt_media.o" "$out/vt_host.o" "$out/encode_test.o" -o "$out/encode_test_host"
+    "$out/encode_test_host"
+fi

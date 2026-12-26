@@ -66,7 +66,7 @@ def pull_ramdump(args, run, partition):
     remote = '/tmp/asteroids-ramdump.bin'
     adb('shell', f'dd if={args.device} of={remote} bs={BLOCK} skip={partition - LOG_BLOCKS - below + first} count={blocks} 2>/dev/null',
         check=False)
-    out = run / {0x5750: 'wpss-dump.bin', 0x5751: 'wpss-minidump.bin'}.get(generation & 0xffff, 'ram-dump.bin')
+    out = run / {0x5750: 'wpss-dump.bin', 0x5751: 'wpss-minidump.bin', 0x4845: 'video-encode.bin'}.get(generation & 0xffff, 'ram-dump.bin')
     adb('pull', remote, str(out))
     adb('shell', f'rm -f {remote}', check=False)
     if out.stat().st_size != blocks * BLOCK:

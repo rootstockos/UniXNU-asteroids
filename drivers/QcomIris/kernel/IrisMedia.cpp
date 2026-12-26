@@ -39,6 +39,7 @@ enum : uint32_t {
     CidHevcBFrameQp = 0x00990b5c, CidHevcHierCodingType = 0x00990b5e, CidHevcHierCodingLayer = 0x00990b5f,
     CidHevcProfile = 0x00990b67, CidHevcLevel = 0x00990b68,
     CidPrependSpsPpsToIdr = 0x00990b84, CidFrameSkipMode = 0x00990b86,
+    QuantizationDefault = 0, QuantizationFullRange = 1, QuantizationLimRange = 2,
 #endif
     TypeCaptureMplane = 9, TypeOutputMplane = 10, MemoryUserPtr = 2,
     EventEos = 2, EventSourceChange = 5,
@@ -102,6 +103,7 @@ struct Media {
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     bool encoder, fmtInSet;
     uint32_t encStride, encScanline, outSize, frameRate;
+    uint8_t encQuantization, encYcbcr;   /* V4L2_QUANTIZATION_*, V4L2_YCBCR_ENC_*: what the stream says of its colours */
 #endif
 };
 struct Note {   /* what the event thread hands to the sink */
@@ -380,6 +382,10 @@ void encUpdateSizes(Media *m) {
     m->inSize = alignUp(qcom_iris_buffer_size(&q, QcomIrisBufInput), 4096);
     m->outSize = alignUp(qcom_iris_buffer_size(&q, QcomIrisBufOutput), 4096);
 }
+uint32_t encMatrix(uint8_t ycbcr) {   /* V4L2_YCBCR_ENC_601, _709, _BT2020; 0 for any other: none said */
+    return ycbcr == 1 ? HFI_MATRIX_COEFF_BT601_525_BT1358_525_OR_625 : ycbcr == 2 ? HFI_MATRIX_COEFF_BT709 :
+           ycbcr == 6 ? HFI_MATRIX_COEFF_BT2020_NON_CONSTANT : 0u;
+}
 int encSetFormat(Media *m, V4l2Format *f) {
     if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight || f->width * f->height > MaxPixels) return Einval;
     if ((f->width & 1) || (f->height & 1)) return Einval;
@@ -402,9 +408,12 @@ int encSetFormat(Media *m, V4l2Format *f) {
         if (!m->frameRate) m->frameRate = 30;
         int r = m->opened ? 0 : openIris(m);
         if (!r && qcom_iris_encoder_set_format(&m->iris, m->width, m->height, m->encStride, m->encScanline, m->frameRate)) r = Einval;
+        if (!r) qcom_iris_encoder_set_matrix(&m->iris, encMatrix(m->encYcbcr));
+        if (!r && m->encQuantization && qcom_iris_encoder_set_color_range(&m->iris, m->encQuantization == QuantizationFullRange)) r = Einval;
         if (r) { closeIris(m); m->codecSet = false; return r; }
         encUpdateSizes(m);
         f->num_planes = 1;
+        f->quantization = m->encQuantization;
         f->planes[0].sizeimage = m->outSize;
         f->planes[0].bytesperline = 0;
         return 0;
@@ -415,14 +424,25 @@ int encSetFormat(Media *m, V4l2Format *f) {
         const uint32_t minStride = alignUp(f->width, 128);
         const uint32_t stride = f->planes[0].bytesperline > minStride ? alignUp(f->planes[0].bytesperline, 128) : minStride;
         const uint32_t scanline = alignUp(f->height, 32);
+        const uint8_t quant = (f->quantization == QuantizationFullRange || f->quantization == QuantizationLimRange)
+                              ? f->quantization : uint8_t(QuantizationDefault);
         m->width = f->width;
         m->height = f->height;
         m->encStride = stride;
         m->encScanline = scanline;
+        m->encQuantization = quant;
+        m->encYcbcr = f->ycbcr;
         m->fmtInSet = true;
         if (!m->frameRate) m->frameRate = 30;
         if (m->opened) {
             if (qcom_iris_encoder_set_format(&m->iris, m->width, m->height, m->encStride, m->encScanline, m->frameRate)) return Einval;
+            if (quant == QuantizationDefault) {
+                m->iris.color_range_set = false;
+                m->iris.full_range = 0;
+            } else if (qcom_iris_encoder_set_color_range(&m->iris, quant == QuantizationFullRange)) {
+                return Einval;
+            }
+            qcom_iris_encoder_set_matrix(&m->iris, encMatrix(m->encYcbcr));
             encUpdateSizes(m);
         } else {
             m->inSize = alignUp(stride * scanline + stride * (scanline / 2), 4096);
@@ -430,6 +450,7 @@ int encSetFormat(Media *m, V4l2Format *f) {
         f->width = m->encStride;
         f->height = m->encScanline;
         f->num_planes = 1;
+        f->quantization = m->encQuantization;
         f->planes[0].bytesperline = m->encStride;
         f->planes[0].sizeimage = m->inSize;
         return 0;
@@ -446,6 +467,7 @@ int encGetFormat(Media *m, V4l2Format *f) {
         f->width = m->encStride;
         f->height = m->encScanline;
         f->pixelformat = FourccNv12;
+        f->quantization = m->encQuantization;
         f->planes[0].bytesperline = m->encStride;
         f->planes[0].sizeimage = m->inSize;
         return 0;
@@ -454,6 +476,7 @@ int encGetFormat(Media *m, V4l2Format *f) {
     f->width = m->width;
     f->height = m->height;
     f->pixelformat = m->codec == QcomIrisCodecH264 ? FourccH264 : FourccHevc;
+    f->quantization = m->encQuantization;
     f->planes[0].sizeimage = m->outSize;
     return 0;
 }
