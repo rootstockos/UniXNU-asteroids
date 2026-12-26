@@ -232,7 +232,7 @@ int main(void) {
     PictureSource in = { raw, W, H, S, NULL };
     /* A grey that the sensor sees with less red and blue; the gains bring it back. */
     const double grey[3] = { .5, 1, .625 }, red[3] = { .9, .3, .1 };
-    PictureLook look = { 512, 410, 0 };
+    PictureLook look = { .red = 512, .blue = 410 };
     scene(200, grey, grey);
     static const uint32_t formats[] = { PICTURE_420F, PICTURE_420V, PICTURE_X420, PICTURE_XF20, PICTURE_BGRA };
     static const uint32_t sizes[][2] = { { 1440, 1080 }, { 1920, 1080 }, { 4224, 3024 }, { 160, 120 }, { 1080, 1440 }, { 642, 362 }, { 4896, 4896 } };
@@ -286,8 +286,30 @@ int main(void) {
         bool limit = look.exposure == PICTURE_EXPOSURE_MAX || look.exposure == PICTURE_EXPOSURE_MIN;
         CHECK((mean > 80 && mean < 180) || limit, "place %u: mean %u, exposure %llu", s, mean, (unsigned long long)look.exposure);
         CHECK(turns < 4, "place %u swings: %d", s, turns);
-        if (s < 3 && !limit) CHECK(abs((int)look.red - 512) < 40 && abs((int)look.blue - 410) < 40, "balance %u %u", look.red, look.blue);
+        if (s < 3 && !limit) CHECK(abs((int)look.red - 512) < 40 && abs((int)look.blue - 410) < 40, "balance %.0f %.0f", look.red, look.blue);
     }
+    /* A camera that gets 2.6 times less light, where the other is at its limit or not far from it: as bright, and without swinging. */
+    for (unsigned s = 0; s < 3; s++) {
+        static const double dim[] = { 1.1e-4, 5e-5, 2.2e-5 };
+        double bright[2] = { 0, 0 };
+        for (int which = 0; which < 2; which++) {
+            look = PICTURE_LOOK_FIRST, look.most = which ? 2.6f : 1;
+            uint64_t pipe[3]; pipe[0] = pipe[1] = pipe[2] = 128000;
+            double least = 1e9, most = 0;
+            for (int n = 0; n < 60; n++) {
+                scene((double)pipe[0] * dim[s] * (which ? 1 / 2.6 : 1), grey, grey);
+                picture_judge(&in, pipe[0], &look, NULL);
+                look.lift = picture_lift(&look, pipe[0]);
+                if (n == 59 || n > 40) { least = fmin(least, look.lift), most = fmax(most, look.lift); }
+                if (n < 59) pipe[0] = pipe[1], pipe[1] = pipe[2], pipe[2] = picture_exposure(&look);
+            }
+            t = target(PICTURE_420F, 800, 600); picture_rows(&in, &look, PICTURE_ALL, curve, &t, 0, 600);
+            bright[which] = t.plane[0][300 * t.stride[0] + 400]; done(&t);
+            CHECK(most <= 2.61 && most - least < .2 && (which || most == 1), "lift %.2f to %.2f", least, most);
+        }
+        CHECK(fabs(bright[0] - bright[1]) <= 12, "dim place %u: %.0f and %.0f", s, bright[0], bright[1]);
+    }
+    look = (PictureLook){ .red = 512, .blue = 410 };
     grain_tests(&in, &look, curve);
     in.calm = NULL;
     scene(200, grey, grey); t = target(PICTURE_420F, 1440, 1080);

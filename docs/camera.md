@@ -55,6 +55,9 @@ They are listed in `proprietary-files.txt` and come with the board's other firmw
 The build makes `firmware/camera/sensors.bin` of them for the add-on, and the kernel reads it when one of these cameras is first used. Without the files
 only the ultrawide camera works.
 
+The four tuning files in that list say how the sensors see white (see "The colours at the switch"). Without them the cameras learn at the first
+switches how their colours differ.
+
 The three large sensors need 45 MB of memory in one piece, taken at the start with `camera=6`. When there is none, only the ultrawide camera works.
 
 ## What the phone showed
@@ -162,6 +165,30 @@ after another distance, which nothing can foretell, and by at most 0.7% after it
 distances, 3.8% and 5.6% apart: after the first one, what was shown was right to 0.51% of what was measured then, but for the 2.9% where the distance changed.
 The lines
 `1x beside 2x` in the log have what was measured, what was shown and whether the lens was sure.
+
+**The colours at the switch.** Each sensor sees red and blue in its own way, so each needs its own two gains for white. Every camera used to find them alone,
+from the average of its own picture: slowly, from the same start after every start of cameracaptured, and with another result when it saw another part
+of the scene. In a run on the phone (2026-12-26) a photo just after the first switch to 2x had red x1.78 and blue x1.79, and later the same camera
+settled at x1.11 and x2.88. Now (`hal/CameraTint.h`):
+
+- A rear camera takes over the gains of the one before, changed by what the phone's maker measured: how the four sensors see white in ten kinds of light
+  (`scripts/camera_tuning.py` reads it from the tuning files, and it goes into `streams.plist`). In the warm light of three
+  earlier runs that was within 4% of what the two cameras had settled at.
+- What is left over is this phone's own, and is learned at the switches between 1x and either of the others: the brightness of two small pictures says where one
+  lies in the other, and the middle of the differences in colour counts. A place without detail, the dark, or a phone that moves says nothing. It is kept
+  in cameracaptured's preferences (`AsteroidsCameraTint`).
+- What is taken over stays, whatever the new picture averages to. The average then only says how the light changes, and counts fully again over
+  time: half of the difference is gone after some 15 seconds.
+- A camera's first picture is balanced at once, and not over a second, if the last look at the colours is more than ten seconds old.
+
+In the test on the Mac, with a scene whose middle is redder than the rest, the colours jump by less than 1 of 255 at every switch; without the
+hand-over it is 21 at the first and 6 to 7 at the others. On the phone (2026-12-26) the first switch to 2x was off by 2% in red and blue, the first to
+0.5x by 6% and 14%, and the ones after them mostly by less than 2%. The brightness is taken over in the same way: it was not at first, and the 2x picture was
+clearly darker; since then it looked right. The lines `colours of camera N after M` in the log have what was measured and what was shown.
+
+The tuning files (5 to 7 MB each) also have a colour matrix for each kind of light and brightness, the brightness and colour of the corners (17x13
+points for each of the four colours), and tone curves. They can be read the same way and are **not used yet**: all four cameras share one general matrix,
+nothing evens out the corners.
 
 Once a stream has stopped, iOS puts away what its pictures go to. The plug-in handed over a picture that was still being drawn then; in a test on the Mac 9
 of 66 came after the stop. That is probably why cameracaptured crashed once in cap17 (a message to an object that was gone, right after the ultrawide

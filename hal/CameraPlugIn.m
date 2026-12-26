@@ -25,6 +25,7 @@
 #include "CameraPicture.h"
 #include "CameraPlugIn.h"
 #include "CameraService.h"
+#include "CameraTint.h"
 
 #ifndef CAMERA_STREAMS
 #define CAMERA_STREAMS "/System/Library/MediaCapture/streams.plist"
@@ -636,8 +637,8 @@ static bool deliver(CameraStream *s, uint32_t run, NSString *name, NSDictionary 
         mach_timebase_info_data_t base;
         mach_timebase_info(&base);
         double ms = (double)base.numer / base.denom / 1e6;
-        camera_log("%s: frame %llu to %s, %s %dx%d%s, %s in %.1f ms, taken in %.1f ms, exposure %llu, gains %u %u", [s->about[@"Name"] UTF8String], n, name.UTF8String,
-                   text4(format).UTF8String, width, height, still ? ", still" : "", again ? "copied" : "drawn", (drawn - began) * ms, (mach_absolute_time() - drawn) * ms, frame->exposure, frame->look.red, frame->look.blue);
+        camera_log("%s: frame %llu to %s, %s %dx%d%s, %s in %.1f ms, taken in %.1f ms, exposure %llu, gains %.0f %.0f, lift %.2f", [s->about[@"Name"] UTF8String], n, name.UTF8String,
+                   text4(format).UTF8String, width, height, still ? ", still" : "", again ? "copied" : "drawn", (drawn - began) * ms, (mach_absolute_time() - drawn) * ms, frame->exposure, frame->look.red, frame->look.blue, frame->look.lift);
     }
     if (*made) CVPixelBufferRelease(*made);
     *made = buffer;
@@ -792,8 +793,8 @@ static void report(const Frame *frame, uint64_t number_now, uint32_t mean, const
         took = ok ? CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) - before : -1;
         CVPixelBufferRelease(buffer);
     }
-    camera_log("camera %d, frame %llu, made ready in %.1f ms: %.1f a second, brightness %u, exposure %llu, red %u, blue %u, a picture in %.1f ms; moved %d %d, grain x%.2f, %u of %u blocks new", frame->camera, number_now, (double)work * base.numer / base.denom / 1e6,
-               seconds > 0 ? (double)(number_now - number_then) / seconds : 0, mean, frame->exposure, (unsigned)frame->look.red, (unsigned)frame->look.blue, took * 1000,
+    camera_log("camera %d, frame %llu, made ready in %.1f ms: %.1f a second, brightness %u, exposure %llu, red %.0f, blue %.0f, a picture in %.1f ms; moved %d %d, grain x%.2f, %u of %u blocks new", frame->camera, number_now, (double)work * base.numer / base.denom / 1e6,
+               seconds > 0 ? (double)(number_now - number_then) / seconds : 0, mean, frame->exposure, frame->look.red, frame->look.blue, took * 1000,
                calm->moved[0], calm->moved[1], calm->grainy, calm->tally.renewed, calm->tally.blocks);
     number_then = number_now, then = frame->time;
 }
@@ -1029,6 +1030,84 @@ static AlignPlace align_place(double zoom, const Focus *f) {
     return p;
 }
 
+/* --- the rear cameras' colours beside each other (CameraTint.h) --- */
+#define TINT_KEY CFSTR("AsteroidsCameraTint")
+static struct { TintWhite white[Cameras]; } tints;      /* set before the first stream starts */
+/* What one camera saw last, for the first good picture of the next. time: 0 is nothing. */
+typedef struct { int camera; double time; bool still; float red, blue; uint64_t exposure; Tint tint; } TintSeen;
+static double now_seconds(void) { return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())); }
+
+static void tint_white(NSDictionary *all) {
+    for (int c = 0; c < Cameras; c++) {
+        NSArray *points = all[[NSString stringWithFormat:@"%d", c]];
+        TintWhite w = { .count = 0 };
+        bool ok = [points isKindOfClass:NSArray.class] && points.count >= 2 && points.count <= 2 * TINT_LIGHTS && !(points.count & 1);
+        for (NSUInteger i = 0; ok && i < points.count; i++) {
+            const float v = [points[i] respondsToSelector:@selector(floatValue)] ? [points[i] floatValue] : 0;
+            ok = v > .05f && v < 5;
+            (i & 1 ? w.blue : w.red)[i / 2] = v;
+        }
+        if (ok) w.count = (uint32_t)points.count / 2;
+        tints.white[c] = w;
+    }
+    camera_log("white: %s", tints.white[Main].count && tints.white[Tele].count && tints.white[Ultrawide].count ? "as measured by the maker" : "not known, it is learned");
+}
+/* As with the place (align_load): [version, then for each camera how many switches, red, blue, light]. */
+static void tint_load(TintModel models[Cameras]) {
+    NSArray *kept = CFBridgingRelease(CFPreferencesCopyAppValue(TINT_KEY, kCFPreferencesCurrentApplication));
+    if (![kept isKindOfClass:NSArray.class] || kept.count != 1 + Cameras * TINT_KEPT) return;
+    for (id v in kept) if (![v isKindOfClass:NSNumber.class]) return;
+    /* What is learned is what the maker's numbers leave over: without them it is something else. */
+    if ([kept[0] intValue] != TINT_VERSION * 2 + (tints.white[Main].count != 0)) return;
+    for (int c = 0; c < Cameras; c++) {
+        double in[TINT_KEPT];
+        for (int i = 0; i < TINT_KEPT; i++) in[i] = [kept[(NSUInteger)(1 + c * TINT_KEPT + i)] doubleValue];
+        if (c != Main && c != Front && tint_again(&models[c], in)) camera_log("camera %d beside the main one: red x%.3f, blue x%.3f, light x%.2f, %u switches", c, expf(models[c].rest.red), expf(models[c].rest.blue), expf(models[c].rest.light), models[c].seen);
+    }
+}
+static void tint_save(const TintModel models[Cameras]) {
+    NSMutableArray *kept = [NSMutableArray arrayWithObject:@(TINT_VERSION * 2 + (tints.white[Main].count != 0))];
+    for (int c = 0; c < Cameras; c++) [kept addObjectsFromArray:@[ @(models[c].seen), @(models[c].rest.red), @(models[c].rest.blue), @(models[c].rest.light) ]];
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("asteroids.camera.tint", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(queue, ^{
+        CFPreferencesSetAppValue(TINT_KEY, (__bridge CFTypeRef)kept, kCFPreferencesCurrentApplication);
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
+    });
+}
+/* How much more light than the main camera each needs, before anything is learned: by the size of the pixels and the lens (1.0 um and f/1.9, 0.64 um and
+ * f/2.0; the ultrawide's 1.12 um and f/2.2 come to nearly the same as the main one's). */
+static const float tint_light[Cameras] = { [Ultrawide] = 0, [Tele] = 1, [Main] = 0, [Front] = 0 };
+/* What the gains and the exposure of one camera are to be multiplied by for another. */
+static TintShift tint_to(const TintModel models[Cameras], int from, int to, float red, float blue) {
+    TintShift s = tint_between(&tints.white[from], &tints.white[to], red, blue);
+    s.red += models[to].rest.red - models[from].rest.red, s.blue += models[to].rest.blue - models[from].rest.blue;
+    s.light = tint_light[to] + models[to].rest.light - tint_light[from] - models[from].rest.light;
+    return s;
+}
+/* Both have looked at the same place within a second or so. The new camera's look takes what comes of it at once, but slowly enough not to be seen as a step. */
+static void tint_learned(TintModel models[Cameras], const TintSeen *left, int camera, const Tint *now, uint64_t exposure, PictureLook *look) {
+    if (left->camera != Main && camera != Main) return;
+    const uint64_t began = mach_absolute_time();
+    const bool nearer = left->camera == Ultrawide || camera == Tele;
+    TintMatch m = tint_compare(nearer ? &left->tint : now, nearer ? now : &left->tint);
+    if (!nearer) m.shift.red = -m.shift.red, m.shift.blue = -m.shift.blue, m.shift.light = -m.shift.light;
+    m.shift.light += exposure && left->exposure ? logf((float)exposure / (float)left->exposure) : 0;
+    const TintShift told = tint_to(models, left->camera, camera, left->red, left->blue);
+    const int other = camera == Main ? left->camera : camera;
+    const float way = camera == Main ? -1 : 1;
+    const TintShift rest = { models[other].rest.red + way * (m.shift.red - told.red), models[other].rest.blue + way * (m.shift.blue - told.blue), models[other].rest.light + way * (m.shift.light - told.light) };
+    const bool taken = m.good && tint_learn(&models[other], rest);
+    if (taken) {
+        const TintShift next = tint_to(models, left->camera, camera, left->red, left->blue);
+        look->by[0] += next.red - told.red, look->by[1] += next.blue - told.blue;
+        tint_save(models);
+    }
+    camera_log("colours of camera %d after %d: %s, red x%.3f blue x%.3f light x%.2f, shown x%.3f x%.3f x%.2f, like %.2f, switch %u, %.1f ms", camera, left->camera, taken ? "learned" : m.good ? "left out" : "not found",
+               expf(m.shift.red), expf(m.shift.blue), expf(m.shift.light), expf(told.red), expf(told.blue), expf(told.light), m.like, models[other].seen, seconds_since(began) * 1000);
+}
+
 static void *pump_thread(__unused void *context) {
     pthread_setname_np("asteroids.camera");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1039,6 +1118,11 @@ static void *pump_thread(__unused void *context) {
     static Focus focus[Cameras] = { [0 ... Cameras - 1] = { .step = FocusWatches, .want = FOCUS_REST } };
     static int rear = NoCamera;     /* the last one of them */
     static uint64_t gone[Cameras];  /* when each was left */
+    static double balanced[Cameras];    /* when the colours of each were looked at last */
+    static TintModel models[Cameras];
+    static TintSeen seen, before;       /* the last picture; the last one of the camera before this one */
+    static dispatch_once_t kept;
+    dispatch_once(&kept, ^{ tint_load(models); });
     uint64_t last = 0, judged = 0;
     __unused uint32_t mean = 0;
     Running run = { .camera = NoCamera };
@@ -1078,13 +1162,27 @@ static void *pump_thread(__unused void *context) {
             if (camera == Tele) left = align_leave(&run, &focus[Main]);
             if (run.camera != NoCamera) focus_leave(&focus[run.camera]), gone[run.camera] = mach_absolute_time();
             focus_leave(&focus[camera]);
-            /* The rear cameras see the same light: the last one's exposure is a better start than this one's own of long ago. */
+            /* The rear cameras see the same light: the last one's exposure, as much more as this one needs, is a better start than its own of long ago. */
             if (camera != Front) {
-                if (rear != NoCamera) looks[camera].exposure = looks[rear].exposure;
+                looks[camera].most = fminf(fmaxf(expf(tint_light[camera] + models[camera].rest.light), 1), 4);
+                if (rear != NoCamera && rear != camera) {
+                    const float light = (float)looks[rear].exposure * expf(tint_to(models, rear, camera, 0, 0).light);
+                    looks[camera].exposure = (uint64_t)fminf(fmaxf(light, PICTURE_EXPOSURE_MIN), PICTURE_EXPOSURE_MAX * looks[camera].most);
+                }
+                /* So with the colours, as long as they are not of long ago: then the first picture tells. */
+                if (rear != NoCamera && now_seconds() - balanced[rear] < 10) {
+                    if (rear != camera) {
+                        const TintShift s = tint_to(models, rear, camera, looks[rear].red, looks[rear].blue);
+                        looks[camera].red = fminf(fmaxf(looks[rear].red * expf(s.red), 256), 1024), looks[camera].blue = fminf(fmaxf(looks[rear].blue * expf(s.blue), 256), 1024);
+                        looks[camera].judged = 8, looks[camera].held = true;
+                    }
+                } else looks[camera].judged = 0;
                 rear = camera;
-            }
+            } else if (now_seconds() - balanced[Front] >= 10) looks[Front].judged = 0;
+            before = seen, seen.time = 0;
+            if (before.camera == camera || before.camera == Front || camera == Front || !before.still) before.time = 0;
         }
-        if (camera != run.camera && !running_start(&run, camera, looks[camera].exposure, focus[camera].want)) {
+        if (camera != run.camera && !running_start(&run, camera, picture_exposure(&looks[camera]), focus[camera].want)) {
             lost[camera]++;
             continue;
         }
@@ -1128,14 +1226,25 @@ static void *pump_thread(__unused void *context) {
             if (camera == Main) frame.beside = align_place(chosen ? zoom_of(chosen) : 1, &focus[Main]);
             frame.time = CMClockMakeHostTimeFromSystemUnits(out[2]);
             /* The exposure stays during a search: a brighter picture is a sharper one, by the numbers. */
-            if (last >= judged + 3 && !focus_busy(&focus[camera])) {
-                uint64_t before = look->exposure;
+            if ((!judged || last >= judged + 3) && !focus_busy(&focus[camera])) {
+                const uint64_t before = picture_exposure(look);
                 picture_judge(&frame.picture, frame.exposure, look, &mean);
-                if (look->exposure != before) IOConnectCallScalarMethod(service.port, AppleCameraExpose, &look->exposure, 1, NULL, NULL);
-                run.level = look->exposure == frame.exposure;
+                const uint64_t after = picture_exposure(look);
+                if (after != before) IOConnectCallScalarMethod(service.port, AppleCameraExpose, &after, 1, NULL, NULL);
+                run.level = after == frame.exposure;
+                if (look->judged) balanced[camera] = now_seconds();
                 judged = last;
             }
-            frame.look = *look;
+            if (camera != Front) {
+                seen.camera = camera, seen.time = now_seconds(), seen.still = run.calm.frames >= 3 && align_still(&run.calm), seen.red = look->red, seen.blue = look->blue, seen.exposure = frame.exposure;
+                tint_look(&frame.picture, &seen.tint);
+                if (before.time > 0 && run.calm.frames >= 2) {
+                    const bool now = align_still(&run.calm), late = seen.time - before.time > 1.5;
+                    if (now && !late && !look->held) tint_learned(models, &before, camera, &seen.tint, seen.exposure, look);
+                    if ((now && !look->held) || late || run.calm.frames >= 12) before.time = 0;
+                }
+            }
+            frame.look = *look, frame.look.lift = picture_lift(look, frame.exposure);
 #ifdef CAMERA_DEBUG
             report(&frame, last, mean, &run.calm, work);
 #endif
@@ -1346,7 +1455,10 @@ OSStatus ISPCaptureDeviceCreate(CFAllocatorRef allocator, __unused CFDictionaryR
     if (!resolve()) return ErrorNotSupported;
     @autoreleasepool {
         camera_install_hooks();
-        NSArray *cameras = [NSDictionary dictionaryWithContentsOfFile:@CAMERA_STREAMS][@"Streams"];
+        NSDictionary *settings = [NSDictionary dictionaryWithContentsOfFile:@CAMERA_STREAMS];
+        NSArray *cameras = settings[@"Streams"];
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ tint_white(dictionary(settings[@"White"])); });
         NSMutableArray *streams = [NSMutableArray array];
         for (NSDictionary *about in cameras) {
             CameraStream *s = [CameraStream new];
