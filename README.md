@@ -43,11 +43,12 @@ stays busy (the big cores at 85–90% over a boot); what keeps them busy is not 
   Since 2026-12-23 Safari's videos have sound: the audio server's thread with their long buffers was refused by the kernel's
   real-time limit, which counts in ticks of a slower timer than Apple's.
 - Video (2026-12-23): `video=5` lets VideoToolbox decode H.264 and HEVC on the VPU (`drivers/QcomIris`), checked picture by
-  picture up to 1080p. Off by default: VP9, 10-bit, sleep and recovery after errors are untested. The firmware `vpu20_2v.mbn` is
+  picture up to 1080p. On by default for iOS since 2026-12-26; VP9, 10-bit, sleep and recovery after errors are untested. The firmware `vpu20_2v.mbn` is
   in `proprietary-files.txt`.
-- HEIC photos on the VPU (2026-12-26): built with `UNIXNU_VIDEO_ENCODER=1`, `video=5` also lets the Camera app's photos be coded by the VPU,
-  in 0.2 to 0.3 s. In the last run all seven photos were saved. Not built by default: once in 11 photos the VPU's firmware stopped with an error,
-  which loses the photo; the ones after it are coded in software until the next start. It does not record video.
+- HEIC photos on the VPU (2026-12-26, on by default for iOS): `video=5` also lets the Camera app's photos be coded by the VPU,
+  in 0.2 to 0.3 s. In the last two runs all 13 photos were saved. Known problem: before that, once in 11 photos the VPU's firmware stopped with an
+  error, which loses the photo; the ones after it are coded in software until the next start. `vt-encode=0` goes back to iOS's software encoder,
+  and a kernel built with `UNIXNU_VIDEO_ENCODER=0` has no encoder. It does not record video.
 - Cameras (2026-12-25): with `camera=6 disable-jobs=com.apple.none` (off by default) iOS's Camera app shows live pictures from all four cameras:
   0.5x ultrawide, 1x main, 2x tele, and front. Main and tele focus, by themselves and by a tap; no sound; video does not record yet. `docs/camera.md`.
 - Bluetooth (2026-11-14): the WCN6750 through sheng's QcaBluetooth (`drivers/QcaBluetooth`), firmware read from the
