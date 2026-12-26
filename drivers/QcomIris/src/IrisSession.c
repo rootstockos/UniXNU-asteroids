@@ -183,7 +183,17 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
     case SetStage: {
         uint32_t mode = 2;
         if (!s->encoder && res_is_less_than(s->src_width, s->src_height, 1280, 720)) mode = 1;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        if (s->encoder && (qcom_iris_encoder_setup & QcomIrisEncodeOneStage)) mode = 1;
+#endif
         s->caps[id].value = mode;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        if (s->encoder && (qcom_iris_encoder_setup & QcomIrisEncodePipes)) {
+            const int r = property_u32(s, HFI_PROP_PIPE, port, HFI_PAYLOAD_U32,
+                                       qcom_iris_encoder_setup & QcomIrisEncodeOnePipe ? 1 : s->num_vpp_pipe);
+            if (r) return r;
+        }
+#endif
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, mode);
     }
     case SetPipe: return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, cap_value(s, QcomIrisCapPipe));
@@ -384,11 +394,25 @@ void qcom_iris_session_init(struct qcom_iris_session *s, const struct qcom_iris_
         s->caps[QcomIrisCapLevelHevc].max = s->caps[QcomIrisCapLevelHevc].value = 7;
         s->caps[QcomIrisCapLevelVp9].max = s->caps[QcomIrisCapLevelVp9].value = 8;
     }
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    /* Its encoder's (inst_fw_cap_milos_enc): H.264 level 5.1 and HEVC level 5 at most, 100 Mbit/s. */
+    if (encoder && num_vpp_pipe == 2) {
+        s->caps[QcomIrisCapLevelH264].max = 15;
+        s->caps[QcomIrisCapLevelHevc].max = 7;
+        s->caps[QcomIrisCapBitrate].max = s->caps[QcomIrisCapBitratePeak].max = 100000000;
+        for (unsigned i = QcomIrisCapLayer0BitrateH264; i <= QcomIrisCapLayer5BitrateHevc; ++i) s->caps[i].max = 100000000;
+    }
+#endif
     /* iris_vdec_inst_init / iris_venc_inst_init defaults: 1280x720 */
     s->src_width = s->dst_width = 1280;
     s->src_height = s->dst_height = 720;
     s->output_min_count = 4;
 }
+
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+uint32_t qcom_iris_encoder_setup = QcomIrisEncodeSetupAll;
+uint32_t qcom_iris_encoder_failed[4], qcom_iris_encoder_drained;
+#endif
 
 /* ---- internal buffers (iris_buffer.c) ---- */
 static struct qcom_iris_buffer_query query(const struct qcom_iris_session *s)
@@ -497,7 +521,16 @@ static int queue_buffer(struct qcom_iris_session *s, uint32_t type, uint32_t ind
 static int create_internal(struct qcom_iris_session *s, uint32_t type)
 {
     const struct qcom_iris_buffer_query q = query(s);
-    const uint32_t size = qcom_iris_buffer_size(&q, (enum qcom_iris_buffer)type), count = qcom_iris_buffer_count(&q, (enum qcom_iris_buffer)type);
+    uint32_t size = qcom_iris_buffer_size(&q, (enum qcom_iris_buffer)type), count = qcom_iris_buffer_count(&q, (enum qcom_iris_buffer)type);
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    /* The pinned size is that of four pictures and a page for one reference picture (hfi_buffer_scratch2_enc); the firmware keeps the
+     * reference and the picture it makes, a buffer each. With B pictures, long-term references or layers there are more: as pinned. */
+    if (type == QcomIrisBufScratch2 && s->encoder && (qcom_iris_encoder_setup & QcomIrisEncodeReferences) && !q.b_frames && !q.ltr_count &&
+        !q.layer_type) {
+        size = (size - 4096) / 4;
+        count = 2;
+    }
+#endif
     if (!size) return 0;
     for (uint32_t i = 0; i < count; ++i) {
         struct qcom_iris_internal *b = NULL;
@@ -591,6 +624,12 @@ static uint32_t color_info(const struct qcom_iris_session *s)
         primaries = s->color_primaries; transfer = s->transfer; matrix = s->matrix;
         full = s->full_range;
     }
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (s->color_range_set) {
+        signal = 1;
+        full = s->full_range ? 1u : 0u;
+    }
+#endif
     return (matrix & 0xff) | ((transfer << 8) & 0xff00) | ((primaries << 16) & 0xff0000) | ((described << 24) & 0x1000000) |
            ((full << 25) & 0x2000000) | ((UNSPECIFIED_COLOR_FORMAT << 26) & 0x1c000000) | ((signal << 29) & 0x20000000);
 }
@@ -987,6 +1026,20 @@ int qcom_iris_encoder_set_format(struct qcom_iris_session *s, uint32_t w, uint32
     if (frame_rate) s->frame_rate = frame_rate;
     return 0;
 }
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+int qcom_iris_encoder_set_color_range(struct qcom_iris_session *s, bool full_range)
+{
+    if (!s->encoder || input_streaming(s)) return -EINVAL_;
+    s->color_range_set = true;
+    s->full_range = full_range ? 1u : 0u;
+    return 0;
+}
+void qcom_iris_encoder_set_matrix(struct qcom_iris_session *s, uint32_t matrix)
+{
+    s->color_described = matrix != 0;
+    s->color_primaries = HFI_PRIMARIES_UNSPECIFIED; s->transfer = HFI_TRANSFER_UNSPECIFIED; s->matrix = matrix;
+}
+#endif
 
 /* iris_venc_streamon_input */
 int qcom_iris_encoder_start_input(struct qcom_iris_session *s)
@@ -1006,6 +1059,10 @@ int qcom_iris_encoder_start_output(struct qcom_iris_session *s)
 {
     if (!s->encoder || (s->state != QcomIrisInit && s->state != QcomIrisInputStreaming)) return -EINVAL_;
     int r = set_properties(s, false);
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (!r && (qcom_iris_encoder_setup & QcomIrisEncodeQuality))
+        r = property_u32(s, HFI_PROP_QUALITY_MODE, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32_ENUM, 1);   /* the best; 2 saves power */
+#endif
     if (!r) r = persist(s, QcomIrisBufArp);
     if (!r) r = create_and_queue(s, enc_output_internal, COUNT(enc_output_internal));
     if (!r) r = session_start(s, false);
@@ -1274,6 +1331,16 @@ static void handle_command(struct qcom_iris_session *s, const struct qcom_iris_h
         settings_change(s);
         break;
     case HFI_CMD_DRAIN:
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+        if (s->encoder) {
+            /* asteroids: mainline ends the session unless the answer has the success flag, the vendor's driver only logs the flag
+             * (handle_session_drain). The pictures may still be on their way here: ending the session takes their buffers from a VPU
+             * at work. An error of the firmware's has a packet or a flag of its own. */
+            qcom_iris_encoder_drained = 0x80000000u | p->flags;
+            if (s->sub_state & QcomIrisSubDrain) change_sub_state(s, 0, QcomIrisSubInputPause);
+            break;
+        }
+#endif
         if (!(p->flags & HFI_FW_FLAGS_SUCCESS)) {fail(s, HFI_ERROR_FATAL); break;}
         if (s->sub_state & QcomIrisSubDrain) change_sub_state(s, 0, QcomIrisSubInputPause);
         break;
@@ -1316,6 +1383,12 @@ void qcom_iris_session_handle(struct qcom_iris_session *s, const void *message)
     };
     for (unsigned r = 0; r < sizeof range / sizeof range[0]; ++r) {
         for (const struct qcom_iris_hfi_packet *p = qcom_iris_hfi_next(message, NULL); p; p = qcom_iris_hfi_next(message, p)) {
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+            if (s->encoder && s->state != QcomIrisError) {
+                qcom_iris_encoder_failed[0] = p->type; qcom_iris_encoder_failed[1] = p->flags;
+                qcom_iris_encoder_failed[2] = p->port; qcom_iris_encoder_failed[3] = p->payload_info;
+            }
+#endif
             if (p->flags & HFI_FW_FLAGS_SESSION_ERROR) fail(s, p->type);
             if (p->type <= range[r].begin || p->type >= range[r].end) continue;
             switch (range[r].kind) {

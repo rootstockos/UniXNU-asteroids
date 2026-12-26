@@ -21,6 +21,7 @@
 #include <pexpert/pexpert.h>
 
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <condition_variable>
@@ -49,6 +50,7 @@ void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *,
 bool vt_host_available(void);
 void vt_host_client_close(void *host);
 int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount);
+extern bool vt_host_tiles_broken;
 extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
 extern volatile uint32_t iris_media_stats[14];
 }
@@ -67,6 +69,11 @@ bool PE_parse_boot_argn(const char *arg, void *ptr, int max_len) {
         memcpy(ptr, &v, 4);
         return true;
     }
+    if (!strcmp(arg, "vt-encode") && max_len >= 4) {
+        const int v = getenv("VT_ENCODE") ? atoi(getenv("VT_ENCODE")) : 3;
+        memcpy(ptr, &v, 4);
+        return true;
+    }
     return false;
 }
 
@@ -81,11 +88,14 @@ struct FakeSurface {
     size_t size;
     bool requirePort;
     int refCount;
+    bool ownerGone = false;     /* iOS 27: a client of the process that closes takes the owner off all the process's surfaces */
+    bool ownerOnly = false;     /* one iOS looks up by a port for its owner alone */
 };
 
 static std::mutex gSurfMu;
 static std::map<uint32_t, FakeSurface> gSurfaces;
 static std::atomic<uint32_t> gSurfaceReleases{0};
+static std::atomic<uint32_t> gSurfaceClientCloses{0};
 
 static FakeSurface *createSurface(uint32_t id, uint32_t format, uint32_t w, uint32_t h, bool requirePort = false) {
     const uint32_t bpp = (format == cc("x420") || format == cc("xf20")) ? 2 : 1;
@@ -132,6 +142,7 @@ static void fillLockResult(const FakeSurface &s, void *out) {
 class FakeSurfaceClient : public IOUserClient2022 {
 public:
     bool isHolder = false;
+    std::map<uint32_t, int> held, forgotten;
     OSString creator;
     FakeSurfaceClient(bool holder = false) : isHolder(holder) { creator.str = "pid 4242, test"; }
     const OSMetaClass *getMetaClass() const override {
@@ -142,13 +153,27 @@ public:
         if (isHolder && !strcmp(k, kIOUserClientCreatorKey)) return const_cast<OSString *>(&creator);
         return nullptr;
     }
+    IOReturn clientClose() override {
+        std::lock_guard<std::mutex> lk(gSurfMu);
+        for (auto &kv : gSurfaces) kv.second.ownerGone = true;
+        gSurfaceClientCloses.fetch_add(1);
+        return kIOReturnSuccess;
+    }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArgumentsOpaque *opaque) override {
         auto *a = reinterpret_cast<IOExternalMethodArguments *>(opaque);
         std::lock_guard<std::mutex> lk(gSurfMu);
+        if (selector == 0x35) { /* SurfaceForget: the first of iOS 27.0.1's two steps */
+            uint32_t id = uint32_t(a->scalarInput[0]);
+            if (!held[id]) return kIOReturnBadArgument;
+            --held[id];
+            ++forgotten[id];
+            return kIOReturnSuccess;
+        }
         if (selector == 1) { /* SurfaceRelease */
             uint32_t id = uint32_t(a->scalarInput[0]);
             auto it = gSurfaces.find(id);
-            if (it != gSurfaces.end()) {
+            if (it != gSurfaces.end() && forgotten[id]) {
+                --forgotten[id];
                 it->second.refCount--;
                 gSurfaceReleases.fetch_add(1);
                 return kIOReturnSuccess;
@@ -160,6 +185,8 @@ public:
             auto it = gSurfaces.find(id);
             if (it == gSurfaces.end()) return kIOReturnBadArgument;
             if (it->second.requirePort) return kIOReturnNotPermitted;
+            if (it->second.ownerGone || held[id]) return kIOReturnBadArgument;   /* as iOS 27.0.1 answers both */
+            ++held[id];
             it->second.refCount++;
             fillLockResult(it->second, a->structureOutput);
             return kIOReturnSuccess;
@@ -174,7 +201,8 @@ public:
             uint32_t port = uint32_t(a->scalarInput[0]);
             uint32_t id = port >= 0x10000u ? port - 0x10000u : 0;
             auto it = gSurfaces.find(id);
-            if (it == gSurfaces.end()) return kIOReturnBadArgument;
+            if (it == gSurfaces.end() || (it->second.ownerOnly && it->second.ownerGone)) return kIOReturnBadArgument;
+            ++held[id];
             it->second.refCount++;
             fillLockResult(it->second, a->structureOutput);
             return kIOReturnSuccess;
@@ -240,6 +268,8 @@ struct FwSession {
     bool sawFilmGrainOpsc = false, sawSuperBlockOpsc = false;
     uint32_t sawTierVal = 99;
     uint32_t sawBitrate = 0, sawGop = 0, sawFrameRate = 0, sawProfile = 99;
+    uint32_t sawMaxBFrames = 99;
+    uint32_t sawSignalColorInfo = 0, signalColorInfoCount = 0;
     uint32_t sawStrideScanline = 0;
     uint32_t syncFrameRequests = 0;
     uint32_t width = 0, height = 0;
@@ -265,6 +295,11 @@ static std::map<uint32_t, FwSession> gFwSessions;
 static uint32_t gNextDecBitDepth = (8u << 16) | 8u;
 static bool gNextEmitNoshowOnce = false;
 static bool gNextLargeEnc = false;
+/* Tiles: the firmware codes every picture alone when the GOP is 0 (as the VPU does), or takes pictures and never answers; the pictures
+ * it was given and the fixed QP. */
+static bool gFwIntra = false, gFwStall = false;
+static std::vector<std::vector<uint8_t>> gFwPictures;
+static uint32_t gFwQp;
 
 static uint8_t *iovaToCpu(uint64_t addr, uint32_t *outSize = nullptr) {
     auto it = gIovaMap.find(uint32_t(addr));
@@ -385,13 +420,13 @@ static void fwProcessPending(struct qcom_iris_session *s, FwSession &fw) {
             fwDeliverBufferDone(s, HFI_BUFFER_RAW, HFI_PORT_RAW, ob.index, ob.addr, ob.size, 0, ib.timestamp, HFI_GEN2_PICTURE_IDR);
         }
     } else {
-        while (fw.inputStarted && fw.outputStarted && !fw.pendingInputs.empty() && !fw.freeOutputs.empty()) {
+        while (!gFwStall && fw.inputStarted && fw.outputStarted && !fw.pendingInputs.empty() && !fw.freeOutputs.empty()) {
             FwBuf ib = fw.pendingInputs.front();
             fw.pendingInputs.erase(fw.pendingInputs.begin());
             FwBuf ob = fw.freeOutputs.front();
             fw.freeOutputs.erase(fw.freeOutputs.begin());
             const bool isHevc = fw.codec == HFI_CODEC_ENCODE_HEVC;
-            const bool key = fw.encodedFrames == 0 || fw.nextFrameKey;
+            const bool key = fw.encodedFrames == 0 || fw.nextFrameKey || (gFwIntra && fw.sawGop == 0);
             fw.nextFrameKey = false;
             std::vector<uint8_t> bs;
             if (fw.encodedFrames == 0) {
@@ -574,11 +609,26 @@ static void fwHandleCmd(const void *message, uint32_t size) {
         case HFI_PROP_MAX_GOP_FRAMES:
             fw.sawGop = p->payload[0];
             break;
+        case HFI_PROP_QP_PACKED:
+            gFwQp = p->payload[0];
+            break;
         case HFI_PROP_FRAME_RATE:
             fw.sawFrameRate = p->payload[0];
             break;
         case HFI_PROP_PROFILE:
             fw.sawProfile = p->payload[0];
+            break;
+        case HFI_PROP_MAX_B_FRAMES:
+            fw.sawMaxBFrames = p->payload[0];
+            break;
+        case HFI_PROP_SIGNAL_COLOR_INFO:
+            if (fw.encoder) {
+                CHECK(p->port == HFI_PORT_RAW);
+                CHECK(p->payload_info == HFI_PAYLOAD_32_PACKED);
+                CHECK(!fw.inputStarted);
+            }
+            fw.sawSignalColorInfo = p->payload[0];
+            fw.signalColorInfoCount++;
             break;
         case HFI_PROP_REQUEST_SYNC_FRAME:
             fw.syncFrameRequests++;
@@ -595,6 +645,10 @@ static void fwHandleCmd(const void *message, uint32_t size) {
             fwProcessPending(s, fw);
             break;
         case HFI_CMD_STOP: {
+            if ((!fw.encoder && p->port == HFI_PORT_BITSTREAM) || (fw.encoder && p->port == HFI_PORT_RAW))
+                fw.inputStarted = false;
+            else if ((!fw.encoder && p->port == HFI_PORT_RAW) || (fw.encoder && p->port == HFI_PORT_BITSTREAM))
+                fw.outputStarted = false;
             uint8_t msg[128];
             struct qcom_iris_hfi_writer w;
             qcom_iris_hfi_begin(&w, msg, sizeof msg, s->session_id, 1);
@@ -615,10 +669,10 @@ static void fwHandleCmd(const void *message, uint32_t size) {
             uint8_t msg[256];
             struct qcom_iris_hfi_writer w;
             qcom_iris_hfi_begin(&w, msg, sizeof msg, s->session_id, 1);
-            qcom_iris_hfi_add(&w, HFI_CMD_DRAIN, HFI_FW_FLAGS_SUCCESS, HFI_PAYLOAD_NONE, p->port, 0, NULL, 0);
+            qcom_iris_hfi_add(&w, HFI_CMD_DRAIN, fw.encoder ? 0u : uint32_t(HFI_FW_FLAGS_SUCCESS), HFI_PAYLOAD_NONE, p->port, 0, NULL, 0);
             fwDeliver(s, msg, qcom_iris_hfi_size(&w));
             fwProcessPending(s, fw);
-            if (!fw.freeOutputs.empty()) {
+            if (!gFwStall && !fw.freeOutputs.empty()) {
                 FwBuf ob = fw.freeOutputs.front();
                 fw.freeOutputs.erase(fw.freeOutputs.begin());
                 const uint32_t outPort = fw.encoder ? HFI_PORT_BITSTREAM : HFI_PORT_RAW;
@@ -642,6 +696,7 @@ static void fwHandleCmd(const void *message, uint32_t size) {
                 if (uint8_t *src = iovaToCpu(b.base_address)) {
                     fw.lastInputBytes = b.data_size;
                     fw.lastInputData.assign(src, src + b.data_size);
+                    if (gFwIntra) gFwPictures.push_back(fw.lastInputData);
                 }
                 fw.pendingInputs.push_back({b.index, b.base_address, b.buffer_size, b.data_size, b.timestamp});
                 fwProcessPending(s, fw);
@@ -689,16 +744,20 @@ struct GuestHarness {
     uint32_t poolFormat = 875704438; /* '420v' */
     uint32_t poolWidth = 1920, poolHeight = 1080;
     uint32_t dbufCount = 0, demtCount = 0, demtDropCount = 0, efdsCount = 0, eemtCount = 0, epbaCount = 0;
+    std::vector<uint8_t> lastEpbaRaw;
     std::vector<uint8_t> lastEfdsRecord;
     std::vector<uint8_t> assembledEemtSbuf;
     std::vector<uint8_t> lastEemtSbuf;
     int32_t lastEemtErr = 0;
     uint32_t eemtChunks = 0;
+    int64_t lastTile = -1;
+    std::vector<std::pair<int64_t, int32_t>> tiles;   /* TEem: tile, error */
 
     void resetStats() {
         std::lock_guard<std::mutex> lk(mu);
         received.clear();
         dbufCount = demtCount = demtDropCount = efdsCount = eemtCount = epbaCount = eemtChunks = 0;
+        lastEpbaRaw.clear();
         lastEfdsRecord.clear();
         assembledEemtSbuf.clear();
         lastEemtSbuf.clear();
@@ -719,7 +778,10 @@ struct GuestHarness {
 
         {
             std::lock_guard<std::mutex> lk(self->mu);
-            if (h.type == cc("Epba")) self->epbaCount++;
+            if (h.type == cc("Epba")) {
+                self->epbaCount++;
+                self->lastEpbaRaw.assign(bytes, bytes + size);
+            }
             if (h.type == cc("Dbuf") && (h.flags & FlagHostRequest)) {
                 self->dbufCount++;
                 uint32_t sid = self->nextPoolSurfaceId++;
@@ -749,18 +811,22 @@ struct GuestHarness {
                     replyBuf.resize(w.size());
                     needReply = true;
                 }
-            } else if (h.type == cc("Efds") && (h.flags & FlagHostRequest)) {
+            } else if ((h.type == cc("Efds") || h.type == cc("TEcd")) && (h.flags & FlagHostRequest)) {
                 self->efdsCount++;
                 Param ext;
                 if (param(bytes, size, cc(",ext"), ext))
                     self->lastEfdsRecord.assign(ext.value, ext.value + ext.size);
                 replyBuf.resize(96);
                 Writer w(replyBuf.data(), uint32_t(replyBuf.size()));
-                w.header(cc("Efds"), FlagGuestReply, h.uuid, h.request);
+                w.header(h.type, FlagGuestReply, h.uuid, h.request);
                 w.s32(cc(",err"), 0);
                 replyBuf.resize(w.size());
                 needReply = true;
-            } else if (h.type == cc("Eemt")) {
+            } else if (h.type == cc("Eemt") || h.type == cc("TEem")) {
+                int64_t til = -1;
+                Param any;
+                if (h.type == cc("TEem")) CHECK(param(bytes, size, cc(",sbf"), any));   /* one without is dropped, unanswered */
+                if (paramS64(bytes, size, cc(",til"), til)) self->lastTile = til;
                 self->eemtChunks++;
                 Param sbf;
                 if (param(bytes, size, cc(",sbf"), sbf))
@@ -770,11 +836,12 @@ struct GuestHarness {
                     int32_t err = 0;
                     paramS32(bytes, size, cc(",err"), err);
                     self->lastEemtErr = err;
+                    if (h.type == cc("TEem")) { CHECK(self->lastTile >= 0); self->tiles.push_back({self->lastTile, self->lastEemtErr}); self->lastTile = -1; }
                     self->lastEemtSbuf = self->assembledEemtSbuf;
                     self->assembledEemtSbuf.clear();
                     replyBuf.resize(96);
                     Writer w(replyBuf.data(), uint32_t(replyBuf.size()));
-                    w.header(cc("Eemt"), FlagGuestReply, h.uuid, h.request);
+                    w.header(h.type, FlagGuestReply, h.uuid, h.request);
                     w.s32(cc(",err"), 0);
                     replyBuf.resize(w.size());
                     needReply = true;
@@ -819,6 +886,13 @@ struct GuestHarness {
         return req;
     }
 };
+
+/* The error of a request's answer. */
+static int32_t errorOf(const GuestMsg &m) {
+    int32_t e = 12345;
+    CHECK(paramS32(m.raw.data(), uint32_t(m.raw.size()), cc(",err"), e));
+    return e;
+}
 
 /* Helper: build a minimal ImageDescription (=fds) with one extension atom */
 static std::vector<uint8_t> makeImageDesc(uint32_t codec, uint16_t w, uint16_t h, uint32_t extType, const uint8_t *ext, uint32_t extLen) {
@@ -917,10 +991,19 @@ static void testDirectIrisEncoder() {
 
     memset(&f, 0, sizeof f);
     f.type = 10; f.width = 1080; f.height = 1920; f.pixelformat = 0x3231564e; f.num_planes = 1;
+    f.quantization = 1; /* V4L2_QUANTIZATION_FULL_RANGE */
     CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 5, &f, sizeof f, sizeof f) == 0);
-    CHECK(f.width == 1152 && f.height == 1920 && f.planes[0].bytesperline == 1152);
+    CHECK(f.width == 1152 && f.height == 1920 && f.planes[0].bytesperline == 1152 && f.quantization == 1);
     const uint32_t inSize = f.planes[0].sizeimage;
     CHECK(inSize == (((1152u * 1920u * 3u / 2u) + 4095u) & ~4095u));
+    /* G_FMT echoes quantization on both OUTPUT and CAPTURE */
+    {
+        auto gf = f;
+        memset(&gf, 0, sizeof gf); gf.type = 10;
+        CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 4, &gf, sizeof gf, sizeof gf) == 0 && gf.quantization == 1);
+        memset(&gf, 0, sizeof gf); gf.type = 9;
+        CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 4, &gf, sizeof gf, sizeof gf) == 0 && gf.quantization == 1);
+    }
 
     /* Controls: bitrate, GOP, QP, profile, level, prepend SPS/PPS, frame rate */
     uint32_t ctrl[2] = {0x009909cf, 10000000};
@@ -965,6 +1048,19 @@ static void testDirectIrisEncoder() {
 
     uint32_t t = 10; CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 18, &t, 4, 0) == 0);
     t = 9; CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 18, &t, 4, 0) == 0);
+    {
+        /* Verify HFI_PROP_SIGNAL_COLOR_INFO carried full-range = 1 (0x36000003). */
+        uint32_t colorInfo = 0;
+        for (int tries = 0; tries < 200; ++tries) {
+            IOLockLock(&gDeviceLock);
+            if (gFwSessions.size() == 1 && gFwSessions.begin()->second.signalColorInfoCount >= 1)
+                colorInfo = gFwSessions.begin()->second.sawSignalColorInfo;
+            IOLockUnlock(&gDeviceLock);
+            if (colorInfo) break;
+            IOSleep(5);
+        }
+        CHECK(colorInfo == 0x36000003u);
+    }
 
     /* Dynamic bitrate + force keyframe while streaming */
     ctrl[0] = 0x009909cf; ctrl[1] = 6000000;
@@ -1248,11 +1344,28 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         GuestMsg rep = g.waitReply(cc("eset"), req);
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
     };
+    auto sendEsetBool = [&](const char *k, bool v) {
+        Plist pk, pv;
+        const int nk = pk.string(k), nv = pv.boolean(v);
+        uint8_t buf[384];
+        const uint64_t req = g.nextReq++;
+        Writer wr(buf, sizeof buf);
+        wr.header(cc("eset"), FlagRequest, uuid, req);
+        wr.plist(cc(",key"), pk, nk);
+        wr.plist(cc(",val"), pv, nv);
+        CHECK(vt_host_message(g.host, buf, wr.size(), nullptr, 0) == 0);
+        GuestMsg rep = g.waitReply(cc("eset"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+    };
     const bool isHevc = (codec == cc("hvc1"));
     sendEsetInt("AverageBitRate", isHevc ? 12000000 : 8000000);
     sendEsetInt("MaxKeyFrameInterval", 60);
     sendEsetInt("ExpectedFrameRate", 60);
-    sendEsetStr("ProfileLevel", isHevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel");
+    /* Request AllowFrameReordering=true (and integer 1): must still force B-frames=0 to preserve invalid-DTS contract. */
+    sendEsetBool("AllowFrameReordering", true);
+    sendEsetInt("AllowFrameReordering", 1);
+    /* Request HEVC_Main10_AutoLevel on HEVC: must clamp to HEVC_Main (0) while encoder input is 8-bit NV12. */
+    sendEsetStr("ProfileLevel", isHevc ? "HEVC_Main10_AutoLevel" : "H264_High_AutoLevel");
 
     /* esta */
     {
@@ -1267,12 +1380,25 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         GuestMsg rep = g.waitReply(cc("esta"), req);
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
         CHECK(g.epbaCount == 1);
+        /* Verify Epba advertises BOTH '420v' (875704438) and '420f' (875704422) pixel formats. */
+        const uint8_t fmt420v[9] = {0x13, 0, 0, 0, 0, '4', '2', '0', 'v'};
+        const uint8_t fmt420f[9] = {0x13, 0, 0, 0, 0, '4', '2', '0', 'f'};
+        CHECK(containsBytes(g.lastEpbaRaw, fmt420v, sizeof fmt420v));
+        CHECK(containsBytes(g.lastEpbaRaw, fmt420f, sizeof fmt420f));
     }
 
-    /* Check firmware got aligned stride/scanline + bitrate/GOP/fps/profile */
+    /* Check firmware got aligned stride/scanline + bitrate/GOP/fps/clamped-profile/B-frames=0/default limited color range */
     const uint32_t expectStride = (w + 127u) & ~127u;
     const uint32_t expectScanline = (h + 31u) & ~31u;
     {
+        for (int tries = 0; tries < 200; ++tries) {
+            bool ready = false;
+            IOLockLock(&gDeviceLock);
+            if (gFwSessions.size() == 1 && gFwSessions.begin()->second.outputStarted) ready = true;
+            IOLockUnlock(&gDeviceLock);
+            if (ready) break;
+            IOSleep(5);
+        }
         IOLockLock(&gDeviceLock);
         CHECK(gFwSessions.size() == 1);
         const FwSession &fw = gFwSessions.begin()->second;
@@ -1282,17 +1408,20 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         CHECK(fw.sawGop == 60u);
         CHECK(fw.sawFrameRate == (60u << 16));
         CHECK(fw.sawProfile == (isHevc ? 0u : 4u));
+        CHECK(fw.sawMaxBFrames == 0u);
+        CHECK(fw.sawSignalColorInfo == 0x34000003u);   /* limited range ('420v') default */
         IOLockUnlock(&gDeviceLock);
     }
 
-    /* Create NV12 source surface with known luma (0x33) and chroma (0xCC) pattern; requirePort=true tests XPC holder path too! */
-    FakeSurface *srcSurf = createSurface(500, 875704438, w, h, !isHevc);
+    /* Create initial NV12 source surface: '420v' for H.264, '420f' (Camera full-range!) for HEVC Frame 1; requirePort=true tests XPC holder path too! */
+    const uint32_t firstFmt = isHevc ? cc("420f") : cc("420v");
+    FakeSurface *srcSurf = createSurface(500, firstFmt, w, h, !isHevc);
     for (uint32_t y = 0; y < h; ++y)
         memset(srcSurf->mem + srcSurf->plane0Off + y * srcSurf->stride, 0x33, w);
     for (uint32_t y = 0; y < h / 2; ++y)
         memset(srcSurf->mem + srcSurf->plane1Off + y * srcSurf->stride, 0xCC, w);
 
-    auto sendEfrm = [&](int64_t fid, uint32_t surfId, bool forceKey) {
+    auto sendEfrmExpect = [&](int64_t fid, uint32_t surfId, bool forceKey, int32_t expectErr) {
         std::vector<uint8_t> msg(48, 0);
         const uint64_t req = g.nextReq++;
         put32(msg.data(), 48); put32(msg.data() + 4, cc("vtpv"));
@@ -1318,19 +1447,33 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         }
         CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), &surfId, 1) == 0);
         GuestMsg rep = g.waitReply(cc("efrm"), req);
-        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == expectErr);
+    };
+    auto sendEfrm = [&](int64_t fid, uint32_t surfId, bool forceKey) {
+        sendEfrmExpect(fid, surfId, forceKey, 0);
     };
 
     /* Frame 1: IDR */
+    uint32_t colorCountBeforeF1 = 0;
+    {
+        IOLockLock(&gDeviceLock);
+        colorCountBeforeF1 = gFwSessions.begin()->second.signalColorInfoCount;
+        IOLockUnlock(&gDeviceLock);
+    }
     sendEfrm(1, 500, false);
     g.waitCondition([&] { return g.eemtCount >= 1; });
     CHECK(g.lastEemtErr == 0 && g.efdsCount == 1);
 
-    /* Verify firmware received NV12 with exact aligned stride/scanline chroma offset + CAPTURE DMA cache invalidation! */
+    /* Verify firmware received NV12 with exact aligned stride/scanline chroma offset, matching color range, + CAPTURE DMA cache invalidation! */
+    uint32_t colorCountAfterF1 = 0;
     {
         IOLockLock(&gDeviceLock);
         const FwSession &fw = gFwSessions.begin()->second;
         const uint32_t yBytes = expectStride * expectScanline;
+        CHECK(fw.sawSignalColorInfo == (isHevc ? 0x36000003u : 0x34000003u));
+        colorCountAfterF1 = fw.signalColorInfoCount;
+        if (isHevc) CHECK(colorCountAfterF1 == colorCountBeforeF1 + 1);
+        else CHECK(colorCountAfterF1 == colorCountBeforeF1);
         CHECK(fw.lastInputData.size() >= yBytes + expectStride * (expectScanline / 2));
         CHECK(fw.lastInputData[0] == 0x33 && fw.lastInputData[w - 1] == 0x33);
         CHECK(fw.lastInputData[yBytes] == 0xCC && fw.lastInputData[yBytes + w - 1] == 0xCC);
@@ -1348,23 +1491,85 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         CHECK(containsBytes(g.lastEemtSbuf, kH264Idr, sizeof kH264Idr));
         CHECK(!containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("NotSync"), 7));
     } else {
-        /* hvcC header: version=1, general_ptl[0..11] = {0x01, 0x60,0,0,0, 0x80,0,0,0,0,0, 0x78}! */
-        const uint8_t hvccHead[13] = {1, 0x01, 0x60, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78};
+        /* hvcC header: version=1, general_ptl[0..11] = {0x01, 0x60,0,0,0, 0x80,0,0,0,0,0, 0x78}, ..., chroma=0xfd, luma8=0xf8, chroma8=0xf8! */
+        const uint8_t hvccHead[19] = {1, 0x01, 0x60, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78,
+                                      0xf0, 0x00, 0xfc, 0xfd, 0xf8, 0xf8};
         CHECK(containsBytes(g.lastEfdsRecord, hvccHead, sizeof hvccHead));
         CHECK(containsBytes(g.lastEemtSbuf, kHevcIdr, sizeof kHevcIdr));
         CHECK(!containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("NotSync"), 7));
     }
+    /* Verify Eemt sample timing info (stia) leaves DTS (bytes 48..71) invalid (all zero) to match B-frames=0. */
+    {
+        Atom sbuf, stia;
+        CHECK(find(g.lastEemtSbuf.data(), uint32_t(g.lastEemtSbuf.size()), cc("sbuf"), sbuf));
+        CHECK(find(sbuf.body, sbuf.size, cc("stia"), stia) && stia.size == 72);
+        for (uint32_t k = 48; k < 72; ++k) CHECK(stia.body[k] == 0);
+    }
 
-    /* Frame 2: P-frame -> Efds NOT re-sent, NotSync present */
+    /* Frame 2: P-frame with same pixel format -> Efds NOT re-sent, NotSync present, zero redundant color-range reconfig */
     sendEfrm(2, 500, false);
     g.waitCondition([&] { return g.eemtCount >= 2; });
     CHECK(g.lastEemtErr == 0 && g.efdsCount == 1);
     CHECK(containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("NotSync"), 7));
+    {
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.begin()->second.signalColorInfoCount == colorCountAfterF1);
+        IOLockUnlock(&gDeviceLock);
+    }
+
+    /* Unexpected 10-bit 'x420' surface must be rejected cleanly (-12902), released (refCount==0), and never fed to VPU! */
+    {
+        createSurface(501, cc("x420"), w, h, false);
+        uint32_t encodedBefore = 0;
+        IOLockLock(&gDeviceLock);
+        encodedBefore = gFwSessions.begin()->second.encodedFrames;
+        IOLockUnlock(&gDeviceLock);
+        sendEfrmExpect(99, 501, false, -12902);
+        {
+            std::lock_guard<std::mutex> lk(gSurfMu);
+            CHECK(gSurfaces[501].refCount == 0);
+        }
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.begin()->second.encodedFrames == encodedBefore);
+        IOLockUnlock(&gDeviceLock);
+    }
+
+    /* Alternate range ('420f' <-> '420v') must reconfigure HFI_PROP_SIGNAL_COLOR_INFO cleanly! */
+    {
+        const uint32_t altFmt = isHevc ? cc("420v") : cc("420f");
+        const uint32_t altColor = isHevc ? 0x34000003u : 0x36000003u;
+        const uint32_t origColor = isHevc ? 0x36000003u : 0x34000003u;
+        FakeSurface *altSurf = createSurface(502, altFmt, w, h, false);
+        for (uint32_t y = 0; y < h; ++y)
+            memset(altSurf->mem + altSurf->plane0Off + y * altSurf->stride, 0x44, w);
+        for (uint32_t y = 0; y < h / 2; ++y)
+            memset(altSurf->mem + altSurf->plane1Off + y * altSurf->stride, 0xBB, w);
+        const uint32_t eemtBefore = g.eemtCount;
+        sendEfrm(3, 502, false);
+        g.waitCondition([&] { return g.eemtCount >= eemtBefore + 1; });
+        CHECK(g.lastEemtErr == 0);
+        IOLockLock(&gDeviceLock);
+        const FwSession &fw = gFwSessions.begin()->second;
+        const uint32_t yBytes = expectStride * expectScanline;
+        CHECK(fw.sawSignalColorInfo == altColor);
+        CHECK(fw.lastInputData[0] == 0x44 && fw.lastInputData[w - 1] == 0x44);
+        CHECK(fw.lastInputData[yBytes] == 0xBB && fw.lastInputData[yBytes + w - 1] == 0xBB);
+        IOLockUnlock(&gDeviceLock);
+
+        /* Switching back to original range must restore HFI_PROP_SIGNAL_COLOR_INFO! */
+        sendEfrm(4, 500, false);
+        g.waitCondition([&] { return g.eemtCount >= eemtBefore + 2; });
+        CHECK(g.lastEemtErr == 0);
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.begin()->second.sawSignalColorInfo == origColor);
+        IOLockUnlock(&gDeviceLock);
+    }
 
     if (!isHevc) {
-        /* Frame 3: ForceKeyFrame -> HFI_PROP_REQUEST_SYNC_FRAME + keyframe Eemt (no NotSync) */
-        sendEfrm(3, 500, true);
-        g.waitCondition([&] { return g.eemtCount >= 3; });
+        /* Frame 5: ForceKeyFrame -> HFI_PROP_REQUEST_SYNC_FRAME + keyframe Eemt (no NotSync) */
+        const uint32_t eemtBase = g.eemtCount;
+        sendEfrm(5, 500, true);
+        g.waitCondition([&] { return g.eemtCount >= eemtBase + 1; });
         CHECK(!containsBytes(g.lastEemtSbuf, reinterpret_cast<const uint8_t *>("NotSync"), 7));
         {
             IOLockLock(&gDeviceLock);
@@ -1372,10 +1577,10 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
             gFwSessions.begin()->second.largeNextBitstream = true;
             IOLockUnlock(&gDeviceLock);
         }
-        /* Frame 4: Large 24 KiB bitstream -> multi-chunk Eemt (> 16 KiB) */
+        /* Frame 6: Large 24 KiB bitstream -> multi-chunk Eemt (> 16 KiB) */
         const uint32_t chunksBefore = g.eemtChunks;
-        sendEfrm(4, 500, false);
-        g.waitCondition([&] { return g.eemtCount >= 4; });
+        sendEfrm(6, 500, false);
+        g.waitCondition([&] { return g.eemtCount >= eemtBase + 2; });
         CHECK(g.eemtChunks - chunksBefore >= 2 && g.lastEemtSbuf.size() > 24000);
 
         /* Surface cache LRU eviction test: > 50 unique surface IDs must trigger SurfaceRelease! */
@@ -1384,7 +1589,7 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
             const uint32_t sid = 600 + i;
             createSurface(sid, 875704438, w, h, false);
             sendEfrm(10 + i, sid, false);
-            g.waitCondition([&] { return g.eemtCount >= 5 + i; });
+            g.waitCondition([&] { return g.eemtCount >= eemtBase + 3 + i; });
         }
         CHECK(gSurfaceReleases.load() > relBefore);
     }
@@ -1431,6 +1636,176 @@ static void testPlistBounds() {
     /* a long string's length, said to be 2^15 bytes itself, runs past the end */
     CHECK(!readPlist(48, {0x5f, 0x1f}, 1, 1, 0, 12));
     printf("vthost: property lists that lead out of the message are refused: ok\n");
+}
+
+/* A HEIC photo as VideoToolbox's guest half has it coded (the messages recorded from macOS's): tiles of 512x512 out of one surface. */
+static void testVtTiles(GuestHarness &g) {
+    const uint8_t uuid[16] = {0x71};
+    constexpr uint32_t W = 1300, H = 900;   /* 3 by 2 tiles; the last column 276 wide, the last row 388 high */
+    g.resetStats();
+    g.tiles.clear();
+    gFwIntra = true;
+    gFwPictures.clear();
+    auto message = [&](uint32_t type, uint64_t &req) {
+        std::vector<uint8_t> m(48, 0);
+        req = g.nextReq++;
+        put32(m.data(), 48); put32(m.data() + 4, cc("vtpv")); put32(m.data() + 8, type); put32(m.data() + 12, FlagRequest);
+        memcpy(m.data() + 16, uuid, 16); put64(m.data() + 32, req);
+        return m;
+    };
+    auto send = [&](const std::vector<uint8_t> &m, const uint32_t *surface) {
+        CHECK(vt_host_message(g.host, m.data(), uint32_t(m.size()), surface, surface ? 1 : 0) == 0);
+    };
+    auto pair32 = [](uint32_t a, uint32_t b) { std::vector<uint8_t> v(8); put32(v.data(), a); put32(v.data() + 4, b); return v; };
+    auto start = [&](uint32_t w, uint32_t h) {
+        uint64_t req; auto m = message(cc("ests"), req);
+        appendRawPara(m, cc(",twh"), cc("=32s"), pair32(w, h).data(), 8);
+        send(m, nullptr);
+        return errorOf(g.waitReply(cc("ests"), req));
+    };
+    auto prepare = [&](int32_t partial) {
+        uint8_t b[96]; const uint64_t req = g.nextReq++;
+        Writer w(b, sizeof b); w.header(cc("epti"), FlagRequest, uuid, req); w.s32(cc(",ept"), partial);
+        CHECK(vt_host_message(g.host, b, w.size(), nullptr, 0) == 0);
+        return errorOf(g.waitReply(cc("epti"), req));
+    };
+    auto tile = [&](int64_t n, uint32_t x, uint32_t y, uint32_t surface) {
+        uint64_t req; auto m = message(cc("etil"), req);
+        uint8_t til[8]; put64(til, uint64_t(n));
+        appendRawPara(m, cc(",til"), cc("=s64"), til, 8);
+        appendRawPara(m, cc(",uui"), cc("=uui"), uuid, 16);
+        appendRawPara(m, cc(",tio"), cc("=32p"), pair32(x, y).data(), 8);
+        appendRawPara(m, cc(",tia"), cc("=32s"), pair32(512, 512).data(), 8);
+        send(m, &surface);
+        const GuestMsg r = g.waitReply(cc("etil"), req);
+        int32_t flags = -1;
+        CHECK(paramS32(r.raw.data(), uint32_t(r.raw.size()), cc(",efl"), flags) && flags == (errorOf(r) ? 0 : 1));
+        return errorOf(r);
+    };
+    auto complete = [&] { return errorOf(g.waitReply(cc("ecti"), g.sendSimple(cc("ecti"), uuid))); };
+    auto closed = [&] { for (int i = 0; i < 400 && !gFwSessions.empty(); ++i) usleep(5000); return gFwSessions.empty() && gIovaMap.empty(); };
+
+    {
+        uint8_t b[128]; const uint64_t req = g.nextReq++;
+        Writer w(b, sizeof b); w.header(cc("+enc"), FlagRequest, uuid, req); w.s32(cc(",cod"), int32_t(cc("hvc1")));
+        CHECK(vt_host_message(g.host, b, w.size(), nullptr, 0) == 0);
+        CHECK(errorOf(g.waitReply(cc("+enc"), req)) == 0);
+    }
+    /* Another size is refused (VideoToolbox then takes its software encoder), and so is a tile before the session. */
+    CHECK(start(256, 256) != 0 && prepare(0) != 0 && tile(0, 0, 0, 800) != 0);
+    CHECK(start(512, 512) == 0 && gFwSessions.empty());
+    {
+        std::lock_guard<std::mutex> lk(g.mu);
+        unsigned sizes = 0, needs = 0;
+        for (const auto &m : g.received) {
+            Param p;
+            if (m.h.type == cc("TEsa")) { ++sizes; CHECK(m.h.flags == FlagHostRequest && param(m.raw.data(), uint32_t(m.raw.size()), cc(",twh"), p) && p.type == cc("=32s") && be32(p.value) == 512 && param(m.raw.data(), uint32_t(m.raw.size()), cc(",pba"), p)); }
+            if (m.h.type == cc("TEsr")) { ++needs; CHECK(m.h.flags == 0 && param(m.raw.data(), uint32_t(m.raw.size()), cc(",cba"), p) && param(m.raw.data(), uint32_t(m.raw.size()), cc(",ter"), p)); }
+        }
+        CHECK(sizes == 1 && needs == 1);
+    }
+    {
+        const GuestMsg r = g.waitReply(cc("esup"), g.sendSimple(cc("esup"), uuid));
+        CHECK(containsBytes(r.raw, reinterpret_cast<const uint8_t *>("Quality"), 7) && containsBytes(r.raw, reinterpret_cast<const uint8_t *>("YCbCrMatrix"), 11));
+    }
+    /* Quality 0.8 (a double, as a CFNumber is written) and BT.601, all at once as ImageIO does. */
+    {
+        static const uint8_t list[] = "bplist00" "\xd2\x01\x02\x03\x04" "\x57Quality" "\x5bYCbCrMatrix" "\x23\x3f\xe9\x99\x99\xa0\x00\x00\x00"
+                                      "\x5bITU_R_601_4" "\x08\x0d\x15\x21\x2a";
+        std::vector<uint8_t> v(list, list + sizeof list - 1);
+        uint8_t trailer[32] = {}; trailer[6] = trailer[7] = 1; put64(trailer + 8, 5); put64(trailer + 24, 0x36);
+        v.insert(v.end(), trailer, trailer + 32);
+        uint64_t req; auto m = message(cc("emul"), req);
+        appendRawPara(m, cc(",pro"), cc("=pls"), v.data(), uint32_t(v.size()));
+        send(m, nullptr);
+        CHECK(errorOf(g.waitReply(cc("emul"), req)) == 0);
+    }
+    CHECK(prepare(1) != 0 && prepare(0) == 0 && gFwSessions.size() == 1);
+    CHECK((gFwQp & 0xff) == 18 && (gFwQp >> 8 & 0xff) == 18);
+    CHECK(gFwSessions.begin()->second.sawSignalColorInfo == 0x37020206u);   /* full range, BT.601, described */
+    FakeSurface *photo = createSurface(801, cc("420f"), W, H);
+    const uint32_t closes = gSurfaceClientCloses;
+    for (uint32_t y = 0; y < H; ++y) for (uint32_t x = 0; x < W; ++x) photo->mem[photo->plane0Off + y * photo->stride + x] = uint8_t(x * 7 + y * 13 + (x >> 8) * 31);
+    for (uint32_t y = 0; y < H / 2; ++y) for (uint32_t x = 0; x < W; ++x) photo->mem[photo->plane1Off + y * photo->stride + x] = uint8_t(x * 5 + y * 3 + 1);
+    for (uint32_t n = 0; n < 6; ++n) CHECK(tile(n, n % 3 * 512, n / 3 * 512, 801) == 0);
+    CHECK(complete() == 0);
+    CHECK(g.tiles.size() == 6 && g.efdsCount == 1 && gFwPictures.size() == 6);
+    for (uint32_t n = 0; n < 6; ++n) {
+        CHECK(g.tiles[n].first == n && g.tiles[n].second == 0);
+        const uint32_t x0 = n % 3 * 512, y0 = n / 3 * 512;
+        const std::vector<uint8_t> &p = gFwPictures[n];
+        CHECK(p.size() == 512 * 512 * 3 / 2);
+        for (uint32_t y = 0; y < 512; ++y) for (uint32_t x = 0; x < 512; ++x) {
+            const uint32_t sx = std::min(x0 + x, W - 1), sy = std::min(y0 + y, H - 1);
+            CHECK(p[y * 512 + x] == photo->mem[photo->plane0Off + sy * photo->stride + sx]);
+            if (y >= 256) continue;
+            const uint32_t cx = x0 + x < W ? x0 + x : W - 2 + (x & 1), cy = std::min(y0 / 2 + y, H / 2 - 1);
+            CHECK(p[512 * 512 + y * 512 + x] == photo->mem[photo->plane1Off + cy * photo->stride + cx]);
+        }
+    }
+    /* The device goes with the photo; the session codes the next one, prepared again or not. */
+    CHECK(closed());
+    CHECK(prepare(0) == 0 && tile(6, 0, 0, 801) == 0 && complete() == 0 && closed());
+    CHECK(tile(7, 0, 0, 801) == 0 && complete() == 0 && closed() && g.tiles.size() == 8 && g.tiles[7].second == 0);
+    CHECK(vt_host_errors == 0);
+    /* iOS has the photos out of a few surfaces, again and again: ours does not take their owner off, and codes one that lost it. */
+    CHECK(gSurfaceClientCloses == closes && photo->refCount == 0 && !photo->ownerGone);
+    {
+        FakeSurface *lost = createSurface(803, cc("420f"), W, H);
+        lost->ownerGone = true;
+        const size_t before = g.tiles.size();
+        CHECK(prepare(0) == 0 && tile(0, 0, 0, 803) == 0 && tile(1, 512, 0, 803) == 0 && complete() == 0 && closed());
+        CHECK(g.tiles.size() == before + 2 && g.tiles[before].second == 0 && g.tiles[before + 1].second == 0 && lost->refCount == 0);
+        g.tiles.resize(before);
+        vt_host_errors = 0;
+    }
+    /* A place outside the photo and a surface of another format: that tile alone fails. */
+    CHECK(prepare(0) == 0 && tile(8, 2048, 0, 801) != 0 && tile(9, 1, 0, 801) != 0);
+    createSurface(802, cc("x420"), W, H);
+    vt_host_tiles_broken = false;
+    CHECK(tile(10, 0, 0, 802) != 0 && vt_host_tiles_broken && start(512, 512) != 0 && tile(11, 512, 0, 801) == 0 && complete() == 0 && closed() && g.tiles.size() == 9);
+    /* A picture that needs another is not handed over as a tile. */
+    gFwIntra = false;
+    CHECK(prepare(0) == 0 && tile(0, 0, 0, 801) == 0 && tile(1, 512, 0, 801) == 0 && complete() == 0 && closed());
+    CHECK(g.tiles.size() == 11 && g.tiles[9].second == 0 && g.tiles[10].second != 0);
+    /* The device stops: each tile given is handed over as failed, the guest's waiting ones are answered, and the next photo works. */
+    gFwIntra = gFwStall = true;
+    vt_host_tiles_broken = false;
+    CHECK(prepare(0) == 0);
+    int32_t errors[7];
+    for (uint32_t n = 0; n < 7; ++n) errors[n] = tile(20 + n, 0, 0, 801);
+    CHECK(errors[0] == 0 && errors[3] == 0 && errors[4] != 0 && errors[6] != 0 && complete() == 0);
+    CHECK(start(512, 512) != 0);   /* a session made now goes to software */
+    CHECK(g.tiles.size() == 15 && g.tiles[11].second != 0 && g.tiles[14].second != 0);
+    gFwStall = false;
+    CHECK(closed() && prepare(0) == 0 && tile(30, 0, 0, 801) == 0 && complete() == 0 && g.tiles.back() == std::make_pair(int64_t(30), 0));
+    /* The firmware says it failed (0x5000003, 2026-12-26 on the phone): the same, at once; and a photo after it works. */
+    gFwStall = true;
+    vt_host_tiles_broken = false;
+    CHECK(closed() && prepare(0) == 0 && tile(31, 0, 0, 801) == 0 && tile(32, 512, 0, 801) == 0);
+    {
+        const auto began = std::chrono::steady_clock::now();
+        const size_t before = g.tiles.size();
+        IOLockLock(QcomIrisDeviceLock());
+        struct qcom_iris_core *core = QcomIrisDeviceCore();
+        for (unsigned i = 0; i < QcomIrisMaxSessions; ++i) if (core->sessions[i]) qcom_iris_session_fail(core->sessions[i], 0x5000003);
+        IOLockUnlock(QcomIrisDeviceLock());
+        CHECK(tile(33, 0, 0, 801) != 0 && complete() == 0 && vt_host_tiles_broken);
+        CHECK(g.tiles.size() == before + 2 && g.tiles[before].second != 0 && g.tiles[before + 1].second != 0);
+        CHECK(std::chrono::steady_clock::now() - began < std::chrono::milliseconds(500));
+    }
+    gFwStall = false;
+    CHECK(closed() && prepare(0) == 0 && tile(34, 0, 0, 801) == 0 && complete() == 0 && g.tiles.back() == std::make_pair(int64_t(34), 0));
+    /* Taken down with tiles inside. */
+    gFwStall = true;
+    CHECK(closed() && prepare(0) == 0 && tile(40, 0, 0, 801) == 0);
+    CHECK(errorOf(g.waitReply(cc("einv"), g.sendSimple(cc("einv"), uuid))) == 0);
+    g.sendSimple(cc("-enc"), uuid);
+    gFwStall = gFwIntra = false;
+    CHECK(closed());
+    vt_host_errors = 0;
+    destroyAllSurfaces();
+    printf("vthost: HEIC tiles (ests/esup/emul/epti/etil/TEcd/TEem/ecti, edges, quality, colours, refusals, a stopped device): ok\n");
 }
 
 int main(void) {
@@ -1536,7 +1911,10 @@ int main(void) {
     testVtEncode(g, cc("hvc1"), 1280, 720, cc("ecfr"));
     printf("vthost: HEVC encode (encs/+enc/esup/ecop/eset/esta/efrm/EPB hvcC/Eemt/ecfr/einv/-enc): ok\n");
 
-    /* 3c. Concurrent decoder + encoder on separate device sinks (device 0 + device 1), no cross-talk or eviction */
+    /* 3c. The tiles of a HEIC photo */
+    testVtTiles(g);
+
+    /* 3d. Concurrent decoder + encoder on separate device sinks (device 0 + device 1), no cross-talk or eviction */
     {
         g.resetStats();
         g.poolFormat = 875704438;

@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
-struct sent {uint32_t type, port, payload0, flags, size; struct qcom_iris_hfi_buffer buffer;};
+struct sent {uint32_t type, port, payload_info, payload0, flags, size; struct qcom_iris_hfi_buffer buffer;};
 static struct sent sent[4096];
 static unsigned count, allocated, released;
 static struct qcom_iris_frame outputs[64], inputs[64];
@@ -23,7 +23,7 @@ static int send(void *c, const void *m, uint32_t n)
     for (const struct qcom_iris_hfi_packet *p = qcom_iris_hfi_next(m, NULL); p; p = qcom_iris_hfi_next(m, p)) {
         assert(count < 4096);
         struct sent *e = &sent[count++];
-        e->type = p->type; e->port = p->port; e->flags = p->flags; e->size = p->size;
+        e->type = p->type; e->port = p->port; e->payload_info = p->payload_info; e->flags = p->flags; e->size = p->size;
         e->payload0 = p->size > 32 ? p->payload[0] : 0;
         if (p->type == HFI_CMD_BUFFER) memcpy(&e->buffer, p->payload, sizeof e->buffer);
     }
@@ -167,6 +167,9 @@ static void decoder(void)
            sent[resume_before + 1].type == HFI_CMD_RESUME && sent[resume_before + 1].port == HFI_PORT_RAW);
 
     /* stop the output side, then close: every internal buffer released */
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    assert(qcom_iris_encoder_set_color_range(&s, true) == -22);   /* decoder rejects encoder color-range helper */
+#endif
     assert(!qcom_iris_session_stop(&s, false) && s.state == QcomIrisInputStreaming);
     assert(!qcom_iris_session_close(&s) && s.state == QcomIrisDeinit && released == allocated);
     printf("session: decoder open, input, settings change, output, buffers, drain, stop, close: ok (%u commands)\n", count);
@@ -185,10 +188,19 @@ static void encoder(void)
     assert(!qcom_iris_session_set_cap(&s, QcomIrisCapBitrate, 8000000));
     assert(!qcom_iris_session_set_cap(&s, QcomIrisCapBitrateMode, QcomIrisBitrateModeCbr));
     assert(qcom_iris_session_set_cap(&s, QcomIrisCapBitrate, 300000000) == -22);   /* above the table's maximum */
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    /* Full-range ('420f') color signaling: video_signal_type_present=1 (bit 29), video_format=5 (28:26), full_range=1 (bit 25), matrix=3 (7:0). */
+    assert(!qcom_iris_encoder_set_color_range(&s, true));
+#endif
     const unsigned before = count;
     assert(!qcom_iris_encoder_start_input(&s) && s.state == QcomIrisInputStreaming);
     const int stride = find(before, HFI_PROP_LINEAR_STRIDE_SCANLINE, HFI_PORT_RAW), raw = find(before, HFI_PROP_RAW_RESOLUTION, HFI_PORT_RAW);
     assert(stride > raw && sent[stride].payload0 == (2048u << 16 | 1088) && sent[raw].payload0 == (1920u << 16 | 1080));
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    const int color_full = find(before, HFI_PROP_SIGNAL_COLOR_INFO, HFI_PORT_RAW);
+    assert(color_full >= 0 && sent[color_full].payload_info == HFI_PAYLOAD_32_PACKED && sent[color_full].payload0 == 0x36000003u);
+    assert(qcom_iris_encoder_set_color_range(&s, false) == -22);   /* rejected while input port is streaming */
+#endif
     const int bitrate = find(before, HFI_PROP_TOTAL_BITRATE, ~0u), rc = find(before, HFI_PROP_RATE_CONTROL, ~0u);
     const int peak = find(before, HFI_PROP_TOTAL_PEAK_BITRATE, ~0u);
     assert(sent[bitrate].payload0 == 8000000 && sent[rc].payload0 == HFI_RC_CBR_CFR && sent[peak].payload0 == 8000000);
@@ -208,11 +220,69 @@ static void encoder(void)
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     /* Encoder STOP on HFI_PORT_RAW pauses INPUT, not OUTPUT; ARP release-done on HFI_PORT_NONE destroys ARP buffer. */
     assert(!qcom_iris_session_stop(&s, true) && (s.sub_state & QcomIrisSubInputPause) && !(s.sub_state & QcomIrisSubOutputPause));
+    /* Limited-range ('420v') reconfiguration while input is stopped -> full_range=0, video_signal_type_present=1 (0x34000003). */
+    assert(!qcom_iris_encoder_set_color_range(&s, false));
+    const unsigned lim_before = count;
+    assert(!qcom_iris_encoder_start_input(&s) && s.state == QcomIrisStreaming && !(s.sub_state & QcomIrisSubInputPause));
+    const int color_lim = find(lim_before, HFI_PROP_SIGNAL_COLOR_INFO, HFI_PORT_RAW);
+    assert(color_lim >= 0 && sent[color_lim].payload_info == HFI_PAYLOAD_32_PACKED && sent[color_lim].payload0 == 0x34000003u);
     const unsigned rel_before_arp = released;
     buffer_done(&s, HFI_BUFFER_ARP, HFI_PORT_NONE, 0, sent[arp].buffer.base_address, 0, HFI_BUF_FW_FLAG_RELEASE_DONE, 0, 0);
     assert(released == rel_before_arp + 1);
 #endif
     assert(!qcom_iris_session_close(&s) && released == allocated);
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    {   /* the two-pipe VPU's limits, and a session of intra pictures with one fixed QP */
+        static struct qcom_iris_session two;
+        qcom_iris_session_init(&two, &ops, &header_id, &packet_id, 7, true, QcomIrisCodecHevc, 2);
+        assert(!qcom_iris_session_open(&two) && !qcom_iris_encoder_set_format(&two, 512, 512, 512, 512, 30));
+        assert(qcom_iris_session_set_cap(&two, QcomIrisCapLevelHevc, 8) == -22 && qcom_iris_session_set_cap(&two, QcomIrisCapBitrate, 100000001) == -22);
+        assert(!qcom_iris_session_set_cap(&two, QcomIrisCapFrameRcEnable, 0) && !qcom_iris_session_set_cap(&two, QcomIrisCapGopSize, 0));
+        assert(!qcom_iris_session_set_cap(&two, QcomIrisCapIFrameQpHevc, 26));
+        const unsigned from = count;
+        assert(!qcom_iris_encoder_start_input(&two) && !qcom_iris_encoder_start_output(&two));
+        const int off = find(from, HFI_PROP_RATE_CONTROL, HFI_PORT_BITSTREAM), qp = find(from, HFI_PROP_QP_PACKED, HFI_PORT_RAW);
+        const int gop = find(from, HFI_PROP_MAX_GOP_FRAMES, HFI_PORT_RAW);
+        assert(off >= 0 && sent[off].payload0 == HFI_RC_OFF && qp > off && sent[qp].payload0 == (7u << 24 | 20u << 16 | 20u << 8 | 26));
+        assert(gop >= 0 && sent[gop].payload0 == 0);
+        /* what the vendor's driver sets beyond the pinned one: the pipes, the quality mode before the buffers, a buffer per picture kept */
+        const int pipes = find(from, HFI_PROP_PIPE, ~0u), quality = find(from, HFI_PROP_QUALITY_MODE, HFI_PORT_BITSTREAM);
+        assert(pipes >= 0 && sent[pipes].payload0 == 2 && sent[pipes].port == HFI_PORT_NONE);
+        assert(quality >= 0 && sent[quality].payload0 == 1 && sent[quality].payload_info == HFI_PAYLOAD_U32_ENUM);
+        unsigned kept = 0;
+        uint64_t at[2] = {0, 0};
+        for (unsigned i = from; i < count; ++i) {
+            if (sent[i].type != HFI_CMD_BUFFER || sent[i].buffer.type != HFI_BUFFER_DPB) continue;
+            assert(kept < 2 && (int)i > quality && sent[i].buffer.index == kept && sent[i].buffer.buffer_size == 0x62000);
+            at[kept++] = sent[i].buffer.base_address;
+        }
+        assert(kept == 2 && at[0] != at[1]);
+        /* an answer to the drain without the success flag, as this VPU's firmware may send it, does not end the session (failed asserts) */
+        assert(!qcom_iris_encoder_drain(&two));
+        deliver(&two, HFI_CMD_DRAIN, HFI_PORT_RAW, 0, NULL, 0);
+        assert(two.state == QcomIrisStreaming && (two.sub_state & QcomIrisSubInputPause) && qcom_iris_encoder_drained == 0x80000000u);
+        assert(!qcom_iris_session_close(&two) && released == allocated);
+        qcom_iris_encoder_setup = QcomIrisEncodeSetupAll | QcomIrisEncodeOneStage | QcomIrisEncodeOnePipe;
+        qcom_iris_session_init(&two, &ops, &header_id, &packet_id, 7, true, QcomIrisCodecHevc, 2);
+        assert(!qcom_iris_session_open(&two) && !qcom_iris_encoder_set_format(&two, 512, 512, 512, 512, 30));
+        const unsigned single = count;
+        assert(!qcom_iris_encoder_start_input(&two) && !qcom_iris_encoder_start_output(&two));
+        assert(sent[find(single, HFI_PROP_PIPE, ~0u)].payload0 == 1 && sent[find(single, HFI_PROP_STAGE, ~0u)].payload0 == 1);
+        assert(!qcom_iris_session_close(&two) && released == allocated);
+        qcom_iris_encoder_setup = 0;   /* as the pinned driver */
+        qcom_iris_session_init(&two, &ops, &header_id, &packet_id, 7, true, QcomIrisCodecHevc, 2);
+        assert(!qcom_iris_session_open(&two) && !qcom_iris_encoder_set_format(&two, 512, 512, 512, 512, 30));
+        const unsigned pinned = count;
+        assert(!qcom_iris_encoder_start_input(&two) && !qcom_iris_encoder_start_output(&two));
+        assert(find(pinned, HFI_PROP_PIPE, ~0u) < 0 && find(pinned, HFI_PROP_QUALITY_MODE, ~0u) < 0);
+        kept = 0;
+        for (unsigned i = pinned; i < count; ++i)
+            if (sent[i].type == HFI_CMD_BUFFER && sent[i].buffer.type == HFI_BUFFER_DPB) {++kept; assert(sent[i].buffer.buffer_size == 0x189000);}
+        assert(kept == 1);
+        assert(!qcom_iris_session_close(&two) && released == allocated);
+        qcom_iris_encoder_setup = QcomIrisEncodeSetupAll;
+    }
+#endif
     printf("session: encoder open, format, capabilities, input and output start, dynamic bitrate, close: ok\n");
 }
 

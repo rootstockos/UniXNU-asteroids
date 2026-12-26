@@ -687,12 +687,20 @@ iris_objects = [Path(line.split(' ', 1)[1]) for line in iris_build.splitlines() 
 require(iris_objects, 'build-qcom-iris.py built no objects')
 # After the build above, which fetches the HFI constants. The decoder device's tables are allocated at the first session. VtHost and
 # VtParavirt: VideoToolbox's paravirtualized codecs over it (video=5), the transport's classes registered late.
-for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp',
-            IRIS / 'kernel/VtParavirt.cpp'):
+# UNIXNU_VIDEO_ENCODER=1 adds the encoder: iOS's HEIC photos through the VPU (VtHost.cpp, vt-encode=). UNIXNU_VIDEO_ENCODE_TEST=1 adds only
+# the device and its test (VideoEncodeTest.cpp, video=4 video-encode=1), and iOS is told of no encoder. Either is built for size and takes
+# the decode clip's place: the code window has no room for all.
+encode_test = os.environ.get('UNIXNU_VIDEO_ENCODE_TEST') == '1'
+encoder = os.environ.get('UNIXNU_VIDEO_ENCODER') == '1'
+require(not (encoder and encode_test), 'UNIXNU_VIDEO_ENCODER and UNIXNU_VIDEO_ENCODE_TEST do not fit one kernel')
+for src in (KITS / 'VideoProbe.cpp', *([KITS / 'VideoEncodeTest.cpp'] if encode_test else [] if encoder else [KITS / 'VideoDecodeTest.cpp']),
+            IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp', IRIS / 'kernel/VtParavirt.cpp'):
     compile_cpp(src, board_dir / (src.stem + '.o'),
                 ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'),
                  '-I', str(IRIS / 'shim'), '-I', str(smmu4k), '-I', str(KITS), '-DQCOM_IRIS_HEAP_TABLES=1',
-                 '-DQCOM_IRIS_VPU2=1', '-Os'))
+                 '-DQCOM_IRIS_VPU2=1', '-Oz' if encoder or encode_test and src.parent == KITS else '-Os',
+                 *(['-DVIDEO_TEST_ENCODER=1'] if encode_test else []),
+                 *(['-DQCOM_IRIS_ENABLE_ENCODER=1'] if encoder or encode_test and src.stem not in ('VtHost', 'VtParavirt') else [])))
     if src.stem != 'VtParavirt': board_objects.append(board_dir / (src.stem + '.o'))
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
      board_dir / 'VtParavirt.o', board_dir / 'VtParavirt.late.o'])
@@ -709,7 +717,7 @@ compile_cpp(KITS / 'CameraService.cpp', board_dir / 'CameraService.o', ('-I', st
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_CameraService.cpp',
      board_dir / 'CameraService.o', board_dir / 'CameraService.late.o'])
 board_objects.append(board_dir / 'CameraService.late.o')
-print(f'VPU (QcomIris): {len(iris_objects)} objects')
+print(f'VPU (QcomIris): {len(iris_objects)} objects' + (', with the encoder and its test' if encode_test else ', with the encoder' if encoder else ''))
 # The audio DSP firmware reader (sheng_fw_*, which AdspProbe uses): a VFS reader, so with kern_exec's BSD flags, as iPadOS 17's
 # boot progress kit builds it (build-boot-progress.py).
 compile_c(KITS / 'AdspFirmware.c', board_dir / 'AdspFirmware.bsd.o', recipe='bsd/DEVELOPMENT/kern_exec.o.json',
@@ -731,7 +739,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            KITS / 'AsteroidsWifi.cpp', KITS / 'AsteroidsWifiFiles.c',
            KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.c', KITS / 'BluetoothFirmware.h', KITS / 'WcnPower.h',
            KITS / 'CameraProbe.cpp', KITS / 'CameraService.cpp', KITS / 'CameraService.h', KITS / 'CameraHw.c', KITS / 'CameraHw.h', KITS / 'QcomCamCci.c', KITS / 'QcomCamCci.h',
-           KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', KITS / 'Sm7635VideoCc.c', KITS / 'Sm8550AppsSmmu.c', KITS / 'ShengScm.h',
+           KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', KITS / 'VideoEncodeTest.cpp', KITS / 'VideoEncodeTest.h', KITS / 'Sm7635VideoCc.c', KITS / 'Sm8550AppsSmmu.c', KITS / 'ShengScm.h',
            KITS / 'AppsSmmuLock.h', KITS / 'AsteroidsGeniUart.c', KITS / 'AsteroidsGeniUart.h',
            *kit_sources, *[KITS / (stem + '.cpp') for stem in ('CpuFreqProbe', 'CpuTopProbe', 'PanelProbe', 'AdspProbe', 'WpssProbe', 'BatteryProbe', 'ButtonProbe',
                                                                'TouchState', 'AsteroidsAudioProbe', 'AsteroidsTouchProbe', 'GpuPowerProbe',

@@ -8,7 +8,8 @@
  * (asteroids_video_rails, AdspProbe.cpp): it owns the TCS and the WPSS votes the same two rails. The DDR stays with the CPU governor.
  *
  * video=0 (default) nothing; 1 a survey that only reads; 2 also the domain and one power-on and power-off; 3 also the firmware's start,
- * its answer to the system init, an idle suspend and a resume; 4 also one clip decoded and checked (VideoDecodeTest.cpp). These steps
+ * its answer to the system init, an idle suspend and a resume; 4 also one clip decoded and checked (VideoDecodeTest.cpp), or with
+ * video-encode=1 in a kernel built for it the tiles of a photo encoded instead (VideoEncodeTest.cpp). These steps
  * run on a thread video-delay=N seconds (default 30) after the Data add-on is up, with a pause before each, so the log names the step
  * a hang belongs to. 5 is the working mode, without them: the platform starts at once and VideoToolbox's paravirtualized codecs are
  * published over it (drivers/QcomIris/kernel/VtParavirt.cpp, VtHost.cpp); the VPU powers on at the first session. vt-hevc=0 and
@@ -22,7 +23,11 @@
 #include <sys/errno.h>
 #include "AppsSmmuLock.h"
 #include "QcomIrisDevice.h"
+#if VIDEO_TEST_ENCODER
+#include "VideoEncodeTest.h"
+#elif !defined(QCOM_IRIS_ENABLE_ENCODER)
 #include "VideoDecodeTest.h"
+#endif
 extern "C" {
 #include "QcomMdt.h"
 #include "QcomRpmh.h"
@@ -41,8 +46,8 @@ extern volatile int native_gpu_addon_stage;
 /* [0] stage (negative: the step that failed), [1] its error, [2] bank | asid << 8 | output bits << 24, [3] interrupts, [4] thread
  * passes, [5] core state, [6] last system error, [7] recoveries, [8] suspends, [9] resumes, [10] firmware load result, [11] videocc
  * failed step | value << 8, [12] SCM x0 of the last failed call, [13] its x1, [14] the rails' vote (1 done, negative its error),
- * [15] the last table status, [16] bytes mapped / 4 KiB, [17] live buffers. native_video_text: the firmware's image version, then the
- * decode test's result. */
+ * [15] the last table status, [16] bytes mapped / 4 KiB, [17] live buffers. native_video_text: the firmware's image version (after a
+ * system error its last words), then the decode or encode test's result. */
 volatile int32_t native_video_stats[24];
 char native_video_text[128];
 int vt_paravirt_attach(void);
@@ -364,7 +369,15 @@ void scheduleSuspend(void *, unsigned ms) {scheduleWork(&v.suspendAt, ms);}
 uint64_t nowOp(void *) {return nowMs();}
 void logText(void *, const char *text)
 {
-    if (text == v.core.version) strlcpy(native_video_text, text, sizeof native_video_text);
+    if (text == v.core.version) {
+        if (!v.core.last_error) strlcpy(native_video_text, text, sizeof native_video_text);
+    } else if (!strcmp(text, "iris: system error")) {
+        // What the firmware left before it stopped (the SFR), and the bank's fault: for the boot log, until the next start.
+        const uint64_t cb = (uint64_t)(v.domain.pages + v.domain.bank) * 4096;
+        snprintf(native_video_text, sizeof native_video_text, "stopped: fsr %x far %x%08x fsynr %x: %.70s", rd(v.smmu, cb + 0x58), rd(v.smmu, cb + 0x64),
+                 rd(v.smmu, cb + 0x60), rd(v.smmu, cb + 0x68), static_cast<const char *>(v.uc.cpu) + QCOM_IRIS_QUEUE_BYTES + 4);
+        text = native_video_text;
+    }
     IOLog("[video] %s\n", text);
 }
 const struct qcom_iris_core_ops kOps = {nullptr, powerOnController, powerOnHardware, setHwmode, powerOffHardware, powerOffController,
@@ -659,6 +672,41 @@ void faults(const char *when)
           rd(v.smmu, cb + 0x60), rd(v.smmu, cb + 0x68), native_video_stats[0], native_video_stats[1], native_video_stats[3], native_video_stats[12],
           native_video_stats[13], native_video_stats[10], native_video_stats[11], native_video_stats[14]);
 }
+#if VIDEO_TEST_ENCODER
+}  // namespace
+// The bank's and the SMMU's fault registers and the firmware's failure text (memory the CPU maps: nothing of the VPU is read, which may be
+// off). The bank's fault is then cleared, so the next one is recorded. bus: also the error log of the VPU's own bus (msm_vidc_iris2.c,
+// VCODEC_NOC_ERL), which answers only while the core's domain and clock are on: held on by software first.
+extern "C" void asteroids_video_fault(const char *when, bool bus)
+{
+    if (bus) {
+        IOLockLock(v.lock);
+        const uint32_t domain = v.ccIo.read(v.ccIo.context, Sm7635VideoCc, 0x80a8), clock = v.ccIo.read(v.ccIo.context, Sm7635VideoCc, 0x80b8);
+        IOLog("[video] bus: core powered %d domain %x clock %x last error %x\n", v.core.powered, domain, clock, v.core.last_error);
+        if (v.core.powered && (domain & 1u << 16) && !(clock & 1u << 31) && sm7635_video_cc_hardware_mode(&v.ccIo, &v.cc, false)) {
+            const uint32_t config = rd(v.vpu, 0xb0088);
+            IOLog("[video] bus: core clock config %x\n", config);
+            if (config) wr(v.vpu, 0xb0088, 0);
+            IOLog("[video] bus: idle %x %x\n", rd(v.vpu, 0x70), rd(v.vpu, 0x74));
+            for (uint32_t at = 0x11200; at < 0x11240; at += 16)
+                IOLog("[video] bus: %x: %x %x %x %x\n", at, rd(v.vpu, at), rd(v.vpu, at + 4), rd(v.vpu, at + 8), rd(v.vpu, at + 12));
+        }
+        IOLockUnlock(v.lock);
+    }
+    faults(when);
+    const uint64_t cb = (uint64_t)(v.domain.pages + v.domain.bank) * 4096;
+    IOLog("[video] %s: bank sid %x cr0 %x, smmu gfsr %x gfar %x%08x gfsynr %x %x\n", when, rd(v.smmu, 0x1400 + 4 * v.domain.bank), rd(v.smmu, cb),
+          rd(v.smmu, 0x48), rd(v.smmu, 0x44), rd(v.smmu, 0x40), rd(v.smmu, 0x50), rd(v.smmu, 0x54));
+    wr(v.smmu, cb + 0x58, rd(v.smmu, cb + 0x58));
+    char text[200];
+    const volatile char *sfr = static_cast<const volatile char *>(v.uc.cpu) + QCOM_IRIS_QUEUE_BYTES + 4;
+    size_t n = 0;
+    for (; n < sizeof text - 1 && sfr[n]; ++n) text[n] = sfr[n] >= 32 && sfr[n] < 127 ? sfr[n] : ' ';
+    text[n] = 0;
+    IOLog("[video] %s: firmware's failure text: %s\n", when, text);
+}
+namespace {
+#endif
 void registers(const char *when)
 {
     IOLog("[video] %s: hw version %x intr %x/%x ctrl init %x status %x cpu %x\n", when, rd(v.vpu, 0xb0000), rd(v.vpu, 0xb000c), rd(v.vpu, 0xb0010),
@@ -732,7 +780,13 @@ void bringUp(void *argument, wait_result_t)
         if (ok) {
             ok = powerCycle();
             if (ok && mode >= 3) ok = firmware();
+#if VIDEO_TEST_ENCODER   // no room for the clip beside the encoder
+            unsigned encode = 0;
+            PE_parse_boot_argn("video-encode", &encode, sizeof encode);
+            if (ok && mode >= 4 && encode) {step("the photo's tiles"); ok = videoEncodeTest(native_video_text, sizeof native_video_text); note();}
+#elif !defined(QCOM_IRIS_ENABLE_ENCODER)
             if (ok && mode >= 4) {step("the clip"); ok = videoDecodeTest(native_video_text, sizeof native_video_text); note();}
+#endif
             faults(ok ? "done" : "failed");
         }
     }
