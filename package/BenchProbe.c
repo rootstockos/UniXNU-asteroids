@@ -13,6 +13,8 @@
 #include <pexpert/pexpert.h>
 #include "BenchProbe.h"
 #include "TouchLog.h"
+#include "AudioPlays.h"
+#include "WakeUps.h"
 #include "BootResetLab.h"
 
 struct bench_kernel *native_bench;
@@ -22,6 +24,8 @@ extern volatile uint32_t native_gpu_dcvs[15], native_gpu_windows[8];
 extern volatile int32_t *native_gpu_thermal;
 extern volatile uint32_t native_cpufreq_throttle[9];
 extern volatile uint32_t native_legacy_direct[14], native_touch_hid_reports, native_hid_input_command;
+extern volatile uint32_t native_panel_early;             // AsteroidsBacklight.cpp
+extern int asteroids_panel_early_counts(char *text, size_t size);
 extern bool sheng_buttons_press(uint32_t mask, uint32_t ms);
 // ThreadCounters.c
 extern void bench_counters_expire(void);
@@ -532,6 +536,35 @@ static int ubwc_scan_check_sysctl SYSCTL_HANDLER_ARGS {
 	return SYSCTL_OUT(req, text, (size_t)at + 1);
 }
 
+// The panel's sleep out at iOS's power request (PanelSwitch.h): 1 or 0.
+static int panel_early_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	if (req->newptr) {
+		uint32_t value = 0;
+		if (!kauth_cred_issuser(kauth_cred_get())) {
+			return EPERM;
+		}
+		if (req->newlen != sizeof value) {
+			return EINVAL;
+		}
+		int error = SYSCTL_IN(req, &value, sizeof value);
+		if (error || value > 1) {
+			return error ? error : EINVAL;
+		}
+		native_panel_early = value;
+	}
+	uint32_t now = native_panel_early;
+	return SYSCTL_OUT(req, &now, sizeof now);
+}
+
+// What came of it, as text.
+static int panel_early_counts_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	char text[256];
+	asteroids_panel_early_counts(text, sizeof text);
+	return req->newptr ? EPERM : SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+
 /* Picture times for iOS (GopFramebuffer NativePictureTime.h): how many microseconds after each picture iOS starts its next frame, 0 off. The
  * compositor asks at its start whether there are reports at all, so 0 to another value and back needs a restart of the UI; a value in use
  * can be changed at any time. */
@@ -588,6 +621,33 @@ static int ddr_perf_sysctl SYSCTL_HANDLER_ARGS {
 	return n > 0 ? SYSCTL_OUT(req, row, (size_t)n + 1) : ENOTSUP;
 }
 
+/* The GPU clock's rest between small jobs (GpuDcvs.h): 1 on, 0 off, both until the next boot. Reads as a line of text with its counts. */
+extern volatile uint32_t native_gpu_rest __attribute__((weak_import));
+extern int native_gpu_rest_text(char *text, size_t size) __attribute__((weak_import));
+static int gpu_rest_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	if (!&native_gpu_rest || !&native_gpu_rest_text) {
+		return ENOTSUP;
+	}
+	if (req->newptr) {
+		uint32_t value = 0;
+		if (!kauth_cred_issuser(kauth_cred_get())) {
+			return EPERM;
+		}
+		if (req->newlen != sizeof value) {
+			return EINVAL;
+		}
+		const int error = SYSCTL_IN(req, &value, sizeof value);
+		if (error || value > 1) {
+			return error ? error : EINVAL;
+		}
+		native_gpu_rest = value;
+	}
+	char text[160];
+	const int n = native_gpu_rest_text(text, sizeof text);
+	return n > 0 && n < (int)sizeof text ? SYSCTL_OUT(req, text, (size_t)n + 1) : ENOTSUP;
+}
+
 /* ui-points: the [UI SIZE] row of the boot log (BootLog.c), live: display clock, underruns, frames, registers that differ. Read only. */
 extern int boot_log_ui_size(char *row, size_t size) __attribute__((weak_import));
 static int ui_size_sysctl SYSCTL_HANDLER_ARGS {
@@ -595,6 +655,80 @@ static int ui_size_sysctl SYSCTL_HANDLER_ARGS {
 	char row[300];
 	const int n = &boot_log_ui_size ? boot_log_ui_size(row, sizeof row) : 0;
 	return n ? SYSCTL_OUT(req, row, (size_t)n + 1) : ENOTSUP;
+}
+
+/* The last sounds, times and loudness (AudioPlays.h). Read only; needs the audio service. */
+extern const ShengAudioDiag *sheng_audio_diag(void) __attribute__((weak_import));
+static int audio_plays_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	const ShengAudioDiag *d = &sheng_audio_diag ? sheng_audio_diag() : NULL;
+	if (!d) {
+		return ENOTSUP;
+	}
+	char text[1700];
+	const uint8_t *page = (const uint8_t *)d - SHENG_AUDIO_DIAG_OFFSET;
+	const int n = audio_plays_text((const ShengAudioVolume *)(page + SHENG_AUDIO_VOLUME_OFFSET), (const ShengAudioTiming *)(page + SHENG_AUDIO_TIMING_OFFSET), text, sizeof text);
+	return req->newptr ? EPERM : SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+/* What interrupts the CPUs, their idle time and the battery (WakeUps.h). Read only. The battery values are the last ones the DSP answered:
+ * reading them here asks for nothing. */
+extern uint64_t armcpu_spi_count(uint32_t intid) __attribute__((weak_import));
+extern volatile uint32_t armcpu_core_timer[8] __attribute__((weak_import)), armcpu_core_sgi[8] __attribute__((weak_import));
+extern uint64_t sheng_cpu_idle_mach(int cpu) __attribute__((weak_import));
+extern volatile int32_t native_battery_stats[16] __attribute__((weak_import)), native_charger_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
+extern volatile uint64_t native_battery_refreshed __attribute__((weak_import));
+static uint64_t wakeups_us(uint64_t mach) {
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach, &ns);
+	return ns / 1000;
+}
+static int wakeups_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+	if (!kauth_cred_issuser(kauth_cred_get())) {
+		return EPERM;
+	}
+	if (req->newptr) {
+		return EINVAL;
+	}
+	if (!&armcpu_spi_count || !&armcpu_core_timer || !&armcpu_core_sgi || !&sheng_cpu_idle_mach) {
+		return ENOTSUP;
+	}
+	char *text = kalloc_data(WAKE_UPS_TEXT, Z_WAITOK | Z_ZERO);
+	if (!text) {
+		return ENOMEM;
+	}
+	struct wake_ups w = {.battery = {-1, -1, 0, 0}, .charge = {-999999, 0}, .usb = {-1, -1, -1}};
+	if (&native_battery_stats) {
+		for (int i = 0; i < 3; i++) {
+			w.battery[i] = native_battery_stats[1 + i];
+		}
+		w.battery[3] = native_battery_stats[5] & 15;
+		w.charge[1] = native_battery_stats[4];
+		w.refreshes = native_battery_stats[6];
+	}
+	if (&native_battery_raw && w.refreshes) {
+		w.charge[0] = native_battery_raw[9];
+	}
+	if (&native_charger_stats) {
+		w.usb[0] = native_charger_stats[6];
+		w.usb[1] = native_charger_stats[7];
+		w.usb[2] = native_charger_stats[4];
+	}
+	if (&native_battery_refreshed) {
+		w.gauge_us = wakeups_us(native_battery_refreshed);
+	}
+	w.now_us = wakeups_us(mach_absolute_time());
+	for (int c = 0; c < 8; c++) {
+		w.idle_us[c] = wakeups_us(sheng_cpu_idle_mach(c));
+		w.timer[c] = armcpu_core_timer[c];
+		w.ipi[c] = armcpu_core_sgi[c];
+	}
+	const int n = wake_ups_text(&w, armcpu_spi_count, text, WAKE_UPS_TEXT);
+	const int error = SYSCTL_OUT(req, text, (size_t)n + 1);
+	kfree_data(text, WAKE_UPS_TEXT);
+	return error;
 }
 
 /* The GPU's SMMU faults (Adreno740 NativeAdrenoFaultLog.h), as text that starts with their count. At the end, whether the rings and fences are
@@ -720,7 +854,12 @@ void bench_start(void) {
 	add("ui_size", CTLFLAG_RD, ui_size_sysctl);
 	add("ubwc_scan_check", CTLFLAG_RW, ubwc_scan_check_sysctl);
 	add("picture_time", CTLFLAG_RW, picture_time_sysctl);
+	add("panel_early", CTLFLAG_RW, panel_early_sysctl);
+	add("panel_early_counts", CTLFLAG_RD, panel_early_counts_sysctl);
 	add("ddr_perf", CTLFLAG_RW, ddr_perf_sysctl);
+	add("audio_plays", CTLFLAG_RD, audio_plays_sysctl);
+	add("wakeups", CTLFLAG_RD, wakeups_sysctl);
+	add("gpu_rest", CTLFLAG_RW, gpu_rest_sysctl);
 	add("gpu_faults", CTLFLAG_LOCKED | CTLFLAG_RD, gpu_faults_sysctl);
-	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.bench_counters, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.ddr_perf, kern.ui_size, kern.gpu_faults (lab image)\n");
+	printf("ASTEROIDS BENCH: kern.bench_touch, kern.bench_pin, kern.bench_governor, kern.bench_stats, kern.bench_counters, kern.boot_reset, kern.start_guard, kern.ubwc_scanout, kern.picture_time, kern.panel_early, kern.ddr_perf, kern.ui_size, kern.audio_plays, kern.wakeups, kern.gpu_rest, kern.gpu_faults (lab image)\n");
 }

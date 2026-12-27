@@ -17,6 +17,8 @@ WEAK volatile uint64_t native_adreno_cache_stats[5];
 WEAK volatile uint32_t native_adreno_coherence[8];
 WEAK volatile uint32_t native_adreno_wc_distrusted;
 WEAK volatile uint32_t native_adreno_wc_audit[6];
+WEAK volatile uint32_t native_adreno_wc_seen[11];
+WEAK volatile uint32_t native_adreno_audit_control[2];
 WEAK volatile uint64_t native_adreno_reassert_ticks;
 WEAK volatile uint64_t native_adreno_audit_ticks;
 WEAK volatile uint32_t native_adreno_audit_attr;

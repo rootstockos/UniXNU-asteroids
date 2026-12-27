@@ -56,7 +56,7 @@ typedef struct {
 
 /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The charge comes from the
  * board's two fuel gauges (remaining over full, both summed) when they answer, else from the battery's capacity property; the board
- * reports the current with discharge positive, the power source with charge positive. */
+ * reports the current with its own sign (ShengBattmgr.c), the power source with charge positive. */
 typedef struct {
     int present, external, charging, fully_charged, critical;
     int percent;                  /* 0..100 */

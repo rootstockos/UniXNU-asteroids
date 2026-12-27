@@ -1538,7 +1538,9 @@
   "setNotifyTagMaskGated": 214,
   "setFrameInfoNotificationState": 324,
   "doSwapInfoNotify": 325,
-  "finfoSupportIOSharedQueue": 357
+  "finfoSupportIOSharedQueue": 357,
+  "getBlock": 229,
+  "isSecondExternal": 266
  },
  "leaves": [
   257,
@@ -1877,9 +1879,9 @@
    "opaque228_121163",
    "Ev"
   ],
-  "opaque229": [
-   "opaque229_334550",
-   "Ev"
+  "getBlock": [
+   "getBlock_136803",
+   "EPvjjPKyjS0_j"
   ],
   "opaque230": [
    "opaque230_374177",
@@ -2025,8 +2027,8 @@
    "opaque265_106590",
    "Ev"
   ],
-  "opaque266": [
-   "opaque266_170958",
+  "isSecondExternal": [
+   "isSecondExternal_102757",
    "Ev"
   ],
   "opaque267": [
