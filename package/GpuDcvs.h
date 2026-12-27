@@ -13,19 +13,23 @@ struct GpuDcvsTune {
     unsigned up;             // a window busier than this (%) goes straight to the highest level allowed (gpu-dcvs-up, 85)
     unsigned target;         // the busy share (%) the level is picked for (gpu-dcvs-target, 50)
     uint64_t boostAbs;       // how long a touch holds its level (gpu-dcvs-boost-ms, 1000; 0: touches do nothing)
+    uint64_t restAbs;        // small jobs with pauses and no touch for this long: the idle level also while they run (gpu-rest; 0: never)
 };
 constexpr unsigned kGpuDcvsMinUp = 50, kGpuDcvsMinTarget = 30, kGpuDcvsMaxTarget = 95;
 struct GpuDcvsState {
     unsigned cur, down, hold;
     uint64_t runNs, idleSince, touchEnd, wakeEnd;
     bool idle;
+    bool rest;               // see gpuDcvsRest
+    unsigned row, jobs;      // busy windows in a row; small jobs since restFrom
+    uint64_t restFrom;       // the last window that was not quiet
 };
 struct GpuDcvsWindow {       // the 16 ms that just ended
     uint64_t t, ns, busyNs;
     bool active, touched;    // work was done; a touch report came in
 };
 struct GpuDcvsTimes {uint64_t idleAbs, wakeAbs;};   // 80 ms without work: the idle level; 50 ms: the boost of the first work after it
-struct GpuDcvsEvents {bool touchBoost, wakeBoost;};
+struct GpuDcvsEvents {bool touchBoost, wakeBoost, restBegan, restTouch, restWork;};   // the last two: what ended a rest
 
 // The highest level allowed: the ceiling, less the thermal tier, which does not go below thermMin.
 static inline unsigned gpuDcvsLimit(unsigned ceiling, unsigned tier, unsigned thermMin) {
@@ -48,12 +52,31 @@ template <typename MHz> void gpuDcvsFit(GpuDcvsTune &c, unsigned top, MHz &&mhz,
     c.up = within(c.up, kGpuDcvsMinUp, 100);
     c.target = within(c.target, kGpuDcvsMinTarget, kGpuDcvsMaxTarget);
 }
+// The still home screen: its clock's second hand is one small job every 100 ms. The idle level comes 80 ms after a job and the boost of the
+// first work right after it, so without this the clock is high for 86 % of the time and the GPU busy for 1.4 % (seen on 2026-12-23).
+// Rest: for restAbs no touch, no job that would keep the idle level's clock busy for more than kGpuRestBusy % of a window, never more than
+// kGpuRestRow busy windows in a row, and at least kGpuRestJobs jobs. The first window that breaks this ends the rest.
+constexpr unsigned kGpuRestBusy = 30, kGpuRestRow = 2, kGpuRestJobs = 8;
+template <typename MHz> void gpuDcvsRest(const GpuDcvsTune &c, GpuDcvsState &s, const GpuDcvsWindow &w, MHz &&mhz, unsigned idleLevel, GpuDcvsEvents &e) {
+    const uint64_t window = w.ns < 20000000 ? w.ns : 20000000;    // a late look does not make a long job small
+    const bool small = w.busyNs * mhz(s.cur) * 100 <= window * mhz(idleLevel) * kGpuRestBusy;
+    s.row = w.active ? s.row + 1 : 0;
+    if (!c.restAbs || w.touched || w.t < s.touchEnd || !small || s.row > kGpuRestRow) {
+        if (s.rest) (w.touched ? e.restTouch : e.restWork) = true;
+        s.rest = false; s.jobs = 0; s.restFrom = w.t;
+        return;
+    }
+    if (s.row == 1) ++s.jobs;
+    if (!s.rest && s.jobs >= kGpuRestJobs && w.t - s.restFrom >= c.restAbs) s.rest = e.restBegan = true;
+}
 // One window. Returns the level it asks for, which may be above `lim`: the caller has the last word (a held clock, the thermal cap).
 template <typename MHz> unsigned gpuDcvsStep(const GpuDcvsTune &c, GpuDcvsState &s, const GpuDcvsWindow &w, const GpuDcvsTimes &k, MHz &&mhz,
                                              unsigned lim, unsigned idleLevel, GpuDcvsEvents &e) {
     const uint64_t need = w.busyNs * mhz(s.cur) * 100 / (c.target * w.ns);
     s.runNs = w.busyNs * 100 >= w.ns * 95 ? s.runNs + w.ns : 0;
     unsigned want = s.cur;
+    e.restBegan = e.restTouch = e.restWork = false;
+    gpuDcvsRest(c, s, w, mhz, idleLevel, e);
     if (w.busyNs * 100 > w.ns * c.up || s.runNs >= 50000000ull) {
         want = lim;
     } else if (gpuDcvsLevelFor(mhz, need * 11 / 10, lim) > s.cur) {
@@ -86,6 +109,8 @@ template <typename MHz> unsigned gpuDcvsStep(const GpuDcvsTune &c, GpuDcvsState 
     }
     // The floor holds while there is work or a boost runs; only an idle GPU goes below it.
     const unsigned low = w.active || w.t < s.wakeEnd || w.t < s.touchEnd ? c.floor : idleLevel;
+    if (s.rest) {e.wakeBoost = false; return idleLevel;}
+    if (e.restTouch || e.restWork) return lim;     // where the clock would mostly have been without the rest
     return want < low ? low : want;
 }
 #endif

@@ -1428,6 +1428,67 @@ bool dramPage(uint64_t pa, uint32_t *out) {
     ml_io_unmap(trunc_page(page), round_page((page & PAGE_MASK) + 0x1000));
     return true;
 }
+// gpu-audit=1: the driver's line comparer (NativeAdrenoVm::auditRange, auditSynchronized): whole lines inside one 4 KiB page. DRAM is
+// read through an uncached mapping, the line is cleaned and invalidated at its kernel address, and DRAM is read again: another content
+// now means that a cache held a newer line, which the GPU would not have seen (dirty). sheng's comparer decides by what the kernel's own
+// mapping reads; that one is write-combined for these pages too, so a line another mapping left dirty could look clean there. Its read is
+// kept for the stale count (it differed from DRAM, and the cleaning wrote nothing).
+extern "C" vm_offset_t phystokv(uint64_t pa);
+extern "C" boolean_t pmap_valid_address(uint64_t pa);
+extern "C" unsigned int pmap_cache_attributes(unsigned int pn);
+extern "C" {volatile uint64_t native_adreno_audit_ticks; volatile uint32_t native_adreno_audit_attr;}
+int lineAudit(uint64_t pa, size_t bytes, uint32_t *dirty, uint32_t *stale) {
+    if (!bytes || ((pa | bytes) & 63) || (pa & 0xfff) + bytes > 0x1000 || !pmap_valid_address(pa)) return 1;
+    const uint64_t began = mach_absolute_time();
+    const vm_offset_t kernel = phystokv(pa);
+    const vm_offset_t page = kernel ? ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(0xfff)), 0x1000, 0x7 /* VM_WIMG_IO */) : 0;
+    if (!page) return 1;
+    const vm_offset_t dram = page + vm_offset_t(pa & 0xfff);
+    for (size_t at = 0; at < bytes; at += 64) {
+        const volatile uint64_t *k = reinterpret_cast<const volatile uint64_t *>(kernel + at);
+        const volatile uint64_t *d = reinterpret_cast<const volatile uint64_t *>(dram + at);
+        uint64_t before[8];
+        bool differs = false, written = false;
+        for (unsigned i = 0; i < 8; ++i) {const uint64_t word = k[i]; before[i] = d[i]; differs |= word != before[i];}
+        __asm__ volatile("dsb sy\n\tdc civac, %0\n\tdsb sy" :: "r"(kernel + at) : "memory");
+        for (unsigned i = 0; i < 8; ++i) written |= d[i] != before[i];
+        if (written) {
+            if (!native_adreno_audit_attr) native_adreno_audit_attr = 0x100 | (pmap_cache_attributes(unsigned(pa >> PAGE_SHIFT)) & 0xff);
+            ++*dirty;
+        } else if (differs) {
+            ++*stale;
+        }
+    }
+    ml_io_unmap(trunc_page(page), round_page((page & PAGE_MASK) + 0x1000));
+    native_adreno_audit_ticks += mach_absolute_time() - began;
+    return 0;
+}
+// The comparer's own control, once at start with gpu-audit=1: a cacheable kernel page is cleaned, written again and compared at once. Its
+// lines are in a cache and not in DRAM, so the comparer has to call (nearly) all 64 of them dirty: [0]; a second look must call none: [1].
+extern "C" {volatile uint32_t native_adreno_audit_control[2];}
+void lineAuditControl() {
+    IOBufferMemoryDescriptor *page = IOBufferMemoryDescriptor::withOptions(
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous), PAGE_SIZE, PAGE_SIZE);
+    if (!page) return;
+    volatile uint64_t *words = static_cast<volatile uint64_t *>(page->getBytesNoCopy());
+    IOByteCount length = 0;
+    uint32_t found[2] = {}, stale = 0;
+    if (!page->prepare()) {
+        const uint64_t pa = page->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+        for (unsigned i = 0; i < 512; ++i) words[i] = 0;
+        if (pa && length >= 4096 && !NativeAdrenoMaintainOwnedPages(const_cast<uint64_t *>(words), 4096, NativeAdrenoClean)) {
+            for (unsigned i = 0; i < 512; ++i) words[i] = 0x5a5a000000000000ull | i;
+            if (!lineAudit(pa, 4096, &found[0], &stale) && !lineAudit(pa, 4096, &found[1], &stale)) {
+                native_adreno_audit_control[0] = found[0];
+                native_adreno_audit_control[1] = found[1];
+            }
+        }
+        page->complete();
+    }
+    page->release();
+    native_adreno_audit_ticks = 0;
+    native_adreno_audit_attr = 0;
+}
 bool cpFence(const uint32_t *words, size_t count) {
     uint32_t fence = 0, seen = 0;
     if (gRing.submit(words, count, &fence)) return false;
@@ -1516,6 +1577,8 @@ void coherenceProbe(NativeAdrenoVm *vm, unsigned bits) {
 void ucStart() {
     native_gpu_power_stage = 0x100;
     native_adreno_dram_read32 = dramRead32;
+    native_adreno_line_audit = lineAudit;
+    if (NativeAdrenoAuditsWanted()) lineAuditControl();
     uint32_t *u = native_gpu_uc;
     if (native_gpu_bar[9] == 0 || native_gpu_bar[10]) {IOLog("ASTEROIDS GPU: uc skipped: mode 16 did not finish\n"); return;}
     NativeAdrenoVm *vm = NativeAdrenoGpuContextVm();
@@ -1895,6 +1958,19 @@ extern "C" uint32_t native_gpu_dcvs_mhz(unsigned slot) {
     const unsigned top = unsigned(gStartup.gpu_count) - 1, level = (top > 8 ? top - 7 : 1) + slot;
     return level <= top ? uint32_t(gpuMHz(level)) : 0;
 }
+// gpu-rest=1, or kern.gpu_rest in lab images: the clock rests between the small jobs of a still screen (GpuDcvs.h gpuDcvsRest). While it
+// rests, a touch wakes the governor at once instead of at its next look. native_gpu_rest_stats: [0] resting now, [1] rests begun,
+// [2] ended by a touch, [3] by work, [4] windows at rest.
+extern "C" {volatile uint32_t native_gpu_rest, native_gpu_rest_stats[5];}
+constexpr uint64_t kGpuRestNs = 2000000000ull;
+extern "C" void native_gpu_touched(void) {
+    if (native_gpu_rest_stats[0]) thread_wakeup((event_t)&native_gpu_rest_stats);
+}
+extern "C" int native_gpu_rest_text(char *text, size_t size) {
+    const volatile uint32_t *r = native_gpu_rest_stats;
+    return snprintf(text, size, "%s, %s; %u rests, ended by a touch %u, by work %u; %u windows at rest", native_gpu_rest ? "on" : "off",
+                    r[0] ? "resting" : "not resting", r[1], r[2], r[3], r[4]);
+}
 void gpuDcvsThread(void *, wait_result_t) {
     if (gStartup.gpu_count < 2 || gStartup.gpu_count > 16) return;
     const unsigned top = unsigned(gStartup.gpu_count) - 1;
@@ -1921,7 +1997,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time();
     uint64_t winBusy = 0, winNs = 0, atLevel[16] = {};
     GpuDcvsState state = {};
-    state.cur = cur; state.idleSince = lastT;
+    state.cur = cur; state.idleSince = state.restFrom = lastT;
     uint32_t lastSubmits = &native_adreno_submit_ibs ? native_adreno_submit_ibs[0] : 0;
     GpuDcvsTimes times = {};
     nanoseconds_to_absolutetime(80000000ull, &times.idleAbs);
@@ -1941,8 +2017,17 @@ void gpuDcvsThread(void *, wait_result_t) {
             else {IOLog("ASTEROIDS GPU: thermal windows did not map (%d)\n", therm[0]); native_gpu_thermal = therm; therm = nullptr;}
         }
     }
+    uint64_t restAbs = 0;
+    nanoseconds_to_absolutetime(kGpuRestNs, &restAbs);
+    native_gpu_rest = bootArg("gpu-rest", 0) != 0;
     for (;;) {
-        IOSleep(16);
+        if (state.rest) {
+            assert_wait_timeout((event_t)&native_gpu_rest_stats, THREAD_UNINT, 16, NSEC_PER_MSEC);
+            if (&native_hid_input_events && native_hid_input_events[6] != touches) clear_wait(current_thread(), THREAD_AWAKENED);
+            else thread_block(THREAD_CONTINUE_NULL);
+        } else {
+            IOSleep(16);
+        }
 #if ASTEROIDS_BENCH
         // Settings held for a test (kern.bench_governor); without one, or when its time is over, those of the boot arguments.
         if (native_bench && !native_bench->boot_governor.version)
@@ -2008,8 +2093,14 @@ void gpuDcvsThread(void *, wait_result_t) {
         touches = reports;
         GpuDcvsEvents events = {};
         state.cur = cur;
+        tune.restAbs = native_gpu_rest ? restAbs : 0;
         unsigned want = gpuDcvsStep(tune, state, window, times, gpuMHz, lim, idleLevel < tune.floor ? idleLevel : tune.floor, events);
         if (state.runNs / 1000000 > native_gpu_windows[6]) native_gpu_windows[6] = (uint32_t)(state.runNs / 1000000);
+        native_gpu_rest_stats[0] = state.rest;
+        if (events.restBegan) native_gpu_rest_stats[1] = native_gpu_rest_stats[1] + 1;
+        if (events.restTouch) native_gpu_rest_stats[2] = native_gpu_rest_stats[2] + 1;
+        if (events.restWork) native_gpu_rest_stats[3] = native_gpu_rest_stats[3] + 1;
+        if (state.rest) native_gpu_rest_stats[4] = native_gpu_rest_stats[4] + 1;
         if (events.touchBoost) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
         if (events.wakeBoost) native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
 #if ASTEROIDS_BENCH

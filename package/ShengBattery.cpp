@@ -36,14 +36,15 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __att
 // [13] cycles, [14] messages dropped (ring full) | ignored << 16, [15] send refusals
 extern "C" {extern volatile int32_t native_battery_stats[16];}
 // The raw readings behind the values: [0] capacity property (hundredths of a percent), [1] gauge 1 remaining, [2] gauge 1 full, [3] gauge 2
-// remaining, [4] gauge 2 full, [5] temperature property, [6] current property (uA, discharge positive), [7] valid field bits, [8] the field
-// the last timeout skipped (-1 none)
+// remaining, [4] gauge 2 full, [5] temperature property, [6] current property (uA, charge positive on the 3a), [7] valid field bits, [8] the field
+// the last timeout skipped (-1 none), [9] the charge counter (uAh)
 extern "C" {volatile int32_t native_battery_raw[10];}
 // The charger as the firmware reports it (-1 no reading): [0] USB online, [1] USB type, [2] adapter type, [3] the board's adapter type,
 // [4] input current limit mA, [5] the most the port offers mA, [6] USB mV, [7] USB mA, [8] battery status, [9] charge type, [10] thermal
 // level, [11] charge current mA, [12] adapter watts, [13] bits: 0 cell 1 authenticated, 1 cell 2, 2 PD adapter authenticated, 3 input
 // suspended (each with bit +8 set when read), [14] limit sets | tries << 8 | port type << 16, [15] last limit result
 extern "C" {volatile int32_t native_charger_stats[16];}
+extern "C" {volatile uint64_t native_battery_refreshed;}   // mach time at the end of the last refresh cycle (kern.wakeups)
 
 namespace {
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 64;
@@ -108,6 +109,7 @@ class ShengBattery : public IOPMPowerSource {
         for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1 ? bm.value[fields[i]] : -999999;
         native_battery_raw[7] = (int32_t)bm.valid;
         native_battery_raw[8] = bm.last_timeout;
+        native_battery_raw[9] = (bm.valid >> BmCharge) & 1 ? bm.value[BmCharge] : -999999;
         static const int charger[13] = {BmUsbOnline, BmUsbType, BmUsbAdapter, BmRealType, BmUsbLimit, BmUsbMax, BmUsbVoltage, BmUsbCurrent,
                                         BmStatus, BmChargeType, BmThermalLevel, BmChargeCurrent, BmPowerMax};
         static const int milli[13] = {0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0};
@@ -190,6 +192,7 @@ class ShengBattery : public IOPMPowerSource {
         native_battery_stats[14] = (native_battery_stats[14] & 0xffff) | (int32_t)(bm.ignored << 16);
     }
     void handle(int result) {
+        if (result == BmCycleDone) native_battery_refreshed = mach_absolute_time();
         if (result == BmCycleDone || (result == BmAnswer && plugChanged())) publish();
         pump();
         counters();

@@ -27,10 +27,13 @@ static const char policy_watchdogd[]="<key>com.apple.watchdogd</key><true/><key>
 // sheng-disable-jobs=<label>[,<label>...] (restricted label characters, bounded length).
 static const char policy_tail[]="</dict></plist>\n";
 // sheng-lite=1: jobs that only reach for the network, iCloud or the photo library and have nothing to do on this tablet (no radios, no accounts),
-// all of which start at the first boot of a fresh Data and compete with SpringBoard for the CPU and for memory. The first four are the
-// cycle of synchronous XPC waits the isolation work found. Labels are the ones in the target's own LaunchDaemons.
+// all of which start at the first boot of a fresh Data and compete with SpringBoard for the CPU and for memory. The first two were
+// part of a cycle of synchronous XPC waits the isolation work found. Labels are the ones in the target's own LaunchDaemons.
+// CommCenter was the third of that cycle and is no longer left out: without a /baseband node launchd takes the job that iOS has for devices
+// without a modem (same label). While it is missing, SpringBoard connects again 1 s after every refusal, without end: about 8 ms on its main
+// thread each time, and the idle timer starts again. UniXNU-uke starts it, too (2656b1355). disable-jobs=com.apple.CommCenter leaves it out.
 static const char lite_jobs[]=
- "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,com.apple.bluetoothd,"
+ "com.apple.identityservicesd,com.apple.locationd,com.apple.bluetoothd,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
  "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
@@ -50,7 +53,10 @@ static const char lite_jobs[]=
  "com.apple.fairplayd.H2,com.apple.filesystems.fskitd,com.apple.aonsensed,"
  // lskdd, the helper for protected video, ends again within a second. From about six minutes after the start, when daily work becomes due,
  // launchd runs it again every 1.04 s for as long as the phone is on (1158 starts in 20 minutes); its job has ThrottleInterval 0.
- "com.apple.lskdd";
+ "com.apple.lskdd,"
+ // spotlightknowledged.updater, which prepares documents for Spotlight, crashed in every start seen. It wants its folder's protection class (C)
+ // on a new file in it; owner-dataprotect keeps the class of the folder but gives the new file D, so it deletes the folder and stops itself.
+ "com.apple.spotlightknowledged.updater";
 static char policy[4096],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 

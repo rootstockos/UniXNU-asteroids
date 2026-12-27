@@ -97,12 +97,13 @@ static void start(const char *with) {
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "policy_host.c:%d: \"%s\": %s\n%s\n", __LINE__, arguments, #x, file); exit(1); } } while (0)
 
 int main(void) {
-    static const char *const loops[] = {"com.apple.fairplayd.A2", "com.apple.fairplayd.H2", "com.apple.filesystems.fskitd", "com.apple.aonsensed", "com.apple.lskdd"};
+    static const char *const loops[] = {"com.apple.fairplayd.A2", "com.apple.fairplayd.H2", "com.apple.filesystems.fskitd", "com.apple.aonsensed", "com.apple.lskdd",
+        "com.apple.spotlightknowledged.updater"};
     start("lite=1");
     const int all = keys();
     const size_t whole = length;
     for (size_t i = 0; i < sizeof(loops) / sizeof(loops[0]); ++i) CHECK(off(loops[i]) == 1);
-    CHECK(off("com.apple.watchdogd") == 1 && off("com.apple.iconservicesagent") == 0);
+    CHECK(off("com.apple.watchdogd") == 1 && off("com.apple.iconservicesagent") == 0 && off("com.apple.CommCenter") == 0);
     CHECK(!strncmp(file, "<?xml", 5) && !strcmp(file + length - 16, "</dict></plist>\n"));
     int listed = 2;                                    // watchdogd and watchdog; then every label of the list, whole, valid and once
     for (const char *c = lite_jobs; *c; ++listed) {
@@ -119,10 +120,12 @@ int main(void) {
     }
     start("lite=1 lite-keep=com.apple.lskdd,com.apple.aonsensed"); CHECK(!off("com.apple.lskdd") && !off("com.apple.aonsensed") && keys() == all - 2);
     start("lite=1 lite-keep=com.apple.lskd"); CHECK(off("com.apple.lskdd") == 1 && keys() == all);
+    start("lite=1"); CHECK(!off("com.apple.spotlightknowledged"));   // the search service itself stays
     start("lite=1 lite-keep=com.apple.lskddx"); CHECK(off("com.apple.lskdd") == 1 && keys() == all);
     start("lite=0"); CHECK(!off("com.apple.lskdd") && keys() == 2);
     start("lite=1 gpu-addon=1"); CHECK(!off("com.apple.bluetoothd") && off("com.apple.lskdd") == 1);
     start("lite=1 disable-jobs=com.apple.cameracaptured"); CHECK(off("com.apple.cameracaptured") == 1 && keys() == all + 1);
+    start("lite=1 disable-jobs=com.apple.cameracaptured,com.apple.CommCenter"); CHECK(off("com.apple.CommCenter") == 1 && keys() == all + 2);
     printf("launchd policy: ok (%d jobs off, %zu of %zu bytes)\n", all, whole, sizeof(policy));
     return 0;
 }

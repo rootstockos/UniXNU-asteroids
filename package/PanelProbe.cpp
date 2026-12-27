@@ -133,6 +133,18 @@ extern "C" int asteroids_panel_power(bool on) {
     return rc;
 }
 
+// The same in parts, for a sleep out ahead of its display on (PanelSwitch.h): sleep out alone, with the 80 ms left to the caller; display on
+// after it; and sleep in from there, where the display is still off.
+extern "C" int asteroids_panel_step(uint8_t command) {
+    if (!gDsi) return -1;
+    IOLockLock(gLock);
+    const int rc = dcsShort(command);
+    if (command != 0x11) IOSleep(command == 0x29 ? 10 : 120);
+    IOLockUnlock(gLock);
+    if (!rc && command != 0x11) native_panel_stats[12] = command == 0x29 ? 1 : 0;
+    return rc;
+}
+
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void asteroids_backlight_static_init(void) __asm__("__GLOBAL__sub_I_AsteroidsBacklight.cpp");
 extern "C" bool asteroids_backlight_start(void);

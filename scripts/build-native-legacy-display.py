@@ -415,7 +415,7 @@ run(['xcrun','ar','rcs',archive,late,OUT/'original-bindings.o',OUT/'LegacyDispla
      hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o',keyevents_late,stub_obj,touch_state_obj,touch_probe_obj,*touch_kit_objs,gpupower_obj,*gmu_objs])
 sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
          ROOT/'drivers/GopFramebuffer/NativeLegacyRequest.h',source,hid_source,cpufreq_source,buttons_source,panel_source,backlight_source,adsp_source,wpss_source,battery_source,battery_class_source,*adsp_kit_sources,audio_source,audio_class_source,*audio_kit_sources,
-         *[ROOT/'kits/asteroids'/h for h in ('ShengGpr.h','ShengAudioReach.h','GeniI2c.h','AsteroidsTfa9873.h','ShengAudioAbi.h')],tfa_gen/'AsteroidsTfaConfig.h',ROOT/'kits/asteroids/BootResetCore.h',keystore_source,
+         *[ROOT/'kits/asteroids'/h for h in ('ShengGpr.h','ShengAudioReach.h','GeniI2c.h','AsteroidsTfa9873.h','ShengAudioAbi.h','ShengAudioVolume.h')],tfa_gen/'AsteroidsTfaConfig.h',ROOT/'kits/asteroids/BootResetCore.h',keystore_source,
          ROOT/'drivers/ShengHidInput/NativeHidInput.cpp',ROOT/'scripts/build-sheng-hid-input.py',
          ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',stub_source,touch_state_source,touch_probe_source,*touch_kit_sources,ROOT/'kits/asteroids/QcomRpmh.h',
          ROOT/'kits/asteroids/SmmuBypass.h',geni/'GeniSpi.h',gpupower_source,

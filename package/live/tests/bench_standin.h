@@ -2,6 +2,8 @@
 // counters; COUNTS_CHANGED=1: somebody changed them; COUNTS_OLD=1: a kernel without them; COUNTS_NONE=1: no order yet.
 // A pretended phone for BenchTool.m on the build Mac: a thread plays the gestures with the kernel's own player and shows frames at 120 Hz
 // while something moves. BENCH_SLOW=N drops every Nth frame, BENCH_LOCKED=1 and BENCH_FINGER=1 pretend a lock screen and a real finger.
+// BENCH_LOCKED=2: a swipe opens the lock screen, if the display is on. BENCH_DARK=MS: the display is off, the power key switches it MS
+// later if it is held for 150 ms, as iOS wants it, and every key and gesture is told.
 #include <pthread.h>
 #include <mach/mach_time.h>
 struct priority_entry { pid_t pid; int32_t priority; uint64_t user_data; int32_t limit; uint32_t state; };
@@ -10,9 +12,12 @@ static struct bench_stats fake = {.governor = {BENCH_VERSION, 0, 1000, 6, 9, 85,
 static struct bench_player player;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t moving_until;
-static int in_app;
+static int in_app, keys, opened;
+static uint64_t key_ns;
 static int knob(const char *name) { return getenv(name) ? atoi(getenv(name)) : 0; }
 static uint64_t standin_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static int blanked(void) { return knob("BENCH_DARK") && (keys - (standin_ns() < key_ns + knob("BENCH_DARK") * 1000000ull)) % 2 == 0; }
+static int locked(void) { return knob("BENCH_LOCKED") == 2 ? !opened : knob("BENCH_LOCKED"); }
 static void *panel(void *unused) {
     (void)unused;
     for (;;) {
@@ -73,7 +78,9 @@ static int kernel_set(const char *name, void *value, size_t size) {
     }
     struct bench_touch t = *(struct bench_touch *)value;
     if (!bench_touch_valid(&t)) { errno = EINVAL; return -1; }
-    if (t.kind == BENCH_KEY) return 0;
+    if (knob("BENCH_DARK")) fprintf(stderr, t.kind == BENCH_KEY ? "stand-in: key, %u ms, display %s\n" : "stand-in: gesture, %u ms, display %s\n", t.ms, blanked() ? "off" : "on");
+    if (t.kind == BENCH_KEY) { if (t.x1 == BENCH_KEY_POWER && t.ms >= 150) { ++keys; key_ns = standin_ns(); } return 0; }
+    if (t.kind == BENCH_SWIPE && !blanked()) opened = 1;
     pthread_mutex_lock(&lock);
     bench_player_start(&player, &t);
     ++fake.gesture; fake.gesture_state = BENCH_RUNNING; fake.gesture_points = 0; fake.gesture_start_ns = fake.gesture_end_ns = 0;
@@ -120,7 +127,5 @@ static int kernel_counts(struct counts *c) {
     return 0;
 }
 static uint64_t main_thread(int pid) { (void)pid; return 77; }
-static int locked(void) { return knob("BENCH_LOCKED"); }
-static int blanked(void) { return 0; }
 static int priorities(struct priority_entry *r, int most) { (void)most; r[0] = (struct priority_entry){.pid = getpid(), .priority = in_app ? 100 : 0}; return 1; }
 #define proc_name(pid, buffer, size) snprintf(buffer, size, "Preferences")

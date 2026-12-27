@@ -1,0 +1,65 @@
+asteroids: the thread groups of SpringBoard, backboardd and the frame work intervals get their interactivity score by Apple's rule again.
+
+UniXNU's arm64-ui-critical-tg-ageout.patch gives them the highest score, 16, whatever they do. A group with threads at 47 then has 63 for ever,
+and a thread at 46 in any other group at most 62: once the marked group keeps the four big cores busy, that thread never runs, because nothing
+moves to the small cores on this board. This takes out that one function and its calls. The mark itself, which also keeps the timers of these
+groups punctual, and the patch's arithmetic for groups that wait stay as they are.
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -2006,25 +2006,6 @@
+ 	os_atomic_add(&(clutch_bucket_group->scbg_cpu_data.cpu_data.scbcd_cpu_used), (clutch_cpu_data_t)delta, relaxed);
+ }
+ 
+-static inline uint8_t
+-sched_clutch_ui_critical_interactivity_floor(
+-	uint32_t tg_flags,
+-	sched_bucket_t bucket,
+-	uint8_t score)
+-{
+-	if ((tg_flags & THREAD_GROUP_FLAGS_CRITICAL) == 0u || bucket > TH_BUCKET_SHARE_DF) {
+-		return score;
+-	}
+-	uint8_t floor = score;
+-	if (bucket == TH_BUCKET_SHARE_FG || bucket == TH_BUCKET_SHARE_IN) {
+-		const uint32_t max_score = (uint32_t)sched_clutch_bucket_group_interactive_pri * 2u;
+-		floor = max_score > UINT8_MAX ? UINT8_MAX : (uint8_t)max_score;
+-	} else if (bucket == TH_BUCKET_SHARE_DF) {
+-		floor = sched_clutch_bucket_group_interactive_pri;
+-	}
+-	return score < floor ? floor : score;
+-}
+-
+ static inline uint64_t
+ sched_clutch_bounded_interactivity_delta(
+ 	uint64_t pending_delta,
+@@ -2825,10 +2806,6 @@
+ 	/* Adjust CPU stats based on the calculated shift and to make sure only recent behavior is used */
+ 	sched_clutch_bucket_group_cpu_adjust(clutch_bucket_group, pending_intervals);
+ 	uint8_t interactivity_score = sched_clutch_interactivity_from_cpu_data(clutch_bucket_group);
+-	struct thread_group *tg = clutch_bucket_group->scbg_clutch != NULL ? clutch_bucket_group->scbg_clutch->sc_tg : NULL;
+-	uint32_t tg_flags = tg != NULL ? thread_group_get_flags(tg) : 0;
+-	interactivity_score = sched_clutch_ui_critical_interactivity_floor(
+-	    tg_flags, clutch_bucket_group->scbg_bucket, interactivity_score);
+ 	/* Write back any interactivity score update */
+ #if CONFIG_SCHED_EDGE
+ 	sched_clutch_counter_time_t old_interactivity_data;
+@@ -2843,16 +2820,14 @@
+ 		        new_interactivity_data.scct_count = interactivity_score;
+ 		}
+ 	});
+-	return sched_clutch_ui_critical_interactivity_floor(
+-	    tg_flags, clutch_bucket_group->scbg_bucket, (uint8_t)new_interactivity_data.scct_count);
++	return (uint8_t)new_interactivity_data.scct_count;
+ #else /* !CONFIG_SCHED_EDGE */
+ 	sched_clutch_hierarchy_locked_assert(&sched_boot_pset->pset_clutch_root);
+ 	if (timestamp > clutch_bucket_group->scbg_interactivity_data.scct_timestamp) {
+ 		clutch_bucket_group->scbg_interactivity_data.scct_count = interactivity_score;
+ 		clutch_bucket_group->scbg_interactivity_data.scct_timestamp = timestamp;
+ 	}
+-	return sched_clutch_ui_critical_interactivity_floor(
+-	    tg_flags, clutch_bucket_group->scbg_bucket, (uint8_t)clutch_bucket_group->scbg_interactivity_data.scct_count);
++	return (uint8_t)clutch_bucket_group->scbg_interactivity_data.scct_count;
+ #endif /* !CONFIG_SCHED_EDGE */
+ }
+ 
