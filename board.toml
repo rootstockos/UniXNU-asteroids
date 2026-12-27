@@ -510,6 +510,17 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 #   compass, most of Messages' pictures), and we report sRGB (artwork-display-gamut), so they were missing. Now each of the two falls
 #   back to the other: `cbz x22` goes and the value set is `eor x2, x22, #1` instead of 0. Asked for P3 nothing changes. The pictures are
 #   16 bits per channel; the screen still counts as sRGB, so layers stay 8-bit. The two lines belong together: one alone breaks the lookup.
+# No webcam sound, one in AVFCapture (dyld_shared_cache_arm64e.11):
+# - _AVGestaltGetDeviceFeatures (0x1ad8511e8): byte 0x15 of the model's features (question Q3J3FEVOOCNOKKTK3XQPUQ47DYY), 1 for every iPhone in
+#   its table, reads as 0. With unique-model (adt.product.string, for the cameras) the table is used, and on a yes the audio server's VirtualAudio
+#   sets up "webcam recording", for which this phone has no sound profile: an exception ends its start, and iOS has no speaker, so no sound and
+#   no video either (2026-12-25 to 12-27, seen in iOS's own log).
+# No promise of AV1 video, one place in MediaToolbox (dyld_shared_cache_arm64e.05), which every app that plays media runs:
+# - _FigMediaValidatorCreateMediaValidatorPropertyList (0x196f2c0fc) reads which formats the phone plays (MediaValidator.plist) from the
+#   directory of the model name, else from "Default". With unique-model it is D48's list, and that has AV1, which this VPU cannot decode and
+#   iOS decodes in hardware only: YouTube in Safari sent AV1 and no picture ever came (seen in iOS's own log, 2026-12-27). Now it always reads
+#   "Default", as without the name: the call goes over the branch for missing arguments, which no caller needs, to
+#   _FigCreateModelSpecificPropertyListForModelAndBundleIdentifier with "Default" for the model. The three lines belong together.
 text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5",
                "dyld_shared_cache_arm64e.38,2660138,c0030054,1f2003d5",
                "dyld_shared_cache_arm64e.38,25f3290,e8079f1a,08008052",
@@ -524,7 +535,11 @@ text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5",
                "dyld_shared_cache_arm64e.36,4368e3c,1f010039,1f2003d5",
                "dyld_shared_cache_arm64e.01,48e8b74,5324ce94,1f2003d5",
                "dyld_shared_cache_arm64e.15,30c5da0,960200b4e00313aafe952e951f0016eb,e00313aaff952e951f0016eb21020054",
-               "dyld_shared_cache_arm64e.15,30c5db0,0102005411060094,c20240d2e00313aa"]
+               "dyld_shared_cache_arm64e.15,30c5db0,0102005411060094,c20240d2e00313aa",
+               "dyld_shared_cache_arm64e.11,54511e8,e2564039,02008052",
+               "dyld_shared_cache_arm64e.05,6b2c134,33d84794,08000014",
+               "dyld_shared_cache_arm64e.05,6b2c154,e0330091d7561394e00f40b9f9ffff17,038629f063202e9190fbfbd010820491",
+               "dyld_shared_cache_arm64e.05,6b2c164,e0230091c5561394,00023fd6f4ffff17"]
 # The line may have 1000 characters. Left out because they change nothing here: gpu-irq=1, offline-hid-home=1, gpu-dcvs-up=85 and
 # offline-key-events=1 (the defaults in the one place that reads each), and memlimit-scale and cs-lazy, which no code of this OS's kernel reads.
 kernel_args = ["offline-legacy-unit-scale=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0",
@@ -658,7 +673,8 @@ vmm-present = 1
 
 [os_overrides."ios-27.0.1-24A446".adt.product.string]
 # As in the iPhone's own device tree. iOS's camera service takes the name of its settings' directory from it (CMCapture.framework/D48, through
-# MobileGestalt's HWModelDescriptionForCamera); without it it found no settings and so no camera (cap2, 2026-12-25).
+# MobileGestalt's HWModelDescriptionForCamera); without it it found no settings and so no camera (cap2, 2026-12-25). It also turns on the
+# model's features in AVFCapture; the one that broke the sound is off again (text_fixups).
 unique-model = "D48AP"
 # MobileGestalt builds ArtworkTraits from these (iPhone17,4: A18; gamut sRGB, see below). Without them it answered only ArtworkDeviceScaleFactor and
 # CoreUI faulted on every catalog ("couldn't get 'kMGArtworkGraphicsFeatureSetClass' ... DeviceIdiom ... DisplayGamut").
