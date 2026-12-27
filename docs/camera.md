@@ -84,9 +84,11 @@ otherwise: `package/BootWatchdogPolicy.c`), both the default for iOS 27, these p
 3. `hal/CameraHooks.m` changes some methods inside cameracaptured that expect Apple's image processor, scaler, encoder or neural engine.
 4. The Camera app and cameracaptured read a copy of iOS's camera settings with those features switched off.
 
-Two more things had to be right before iOS took the cameras (2026-12-25): `unique-model` in the device tree's `/product`, from which it takes the
-name of the settings' directory, and `kern.hv_vmm_present`, which must be 0 for cameracaptured (`patches/xnu-12377/zzzzzzzzzs`): on a virtual
-machine CMCapture drops the rear cameras.
+Two more things had to be right before iOS took the cameras (2026-12-25): `unique-model` in the device tree's `/product`, which names the settings'
+directory (`D48`), and `kern.hv_vmm_present`, which must be 0 for cameracaptured (`patches/xnu-12377/zzzzzzzzzs`): on a virtual machine CMCapture
+drops the rear cameras. The model name had two side effects, each undone by a text fixup (`board.toml`). It told the audio server to
+prepare sound for use as a webcam; it has no profile for that here and gave up, so iOS had no sound. And it made MediaToolbox take the model's own list
+of formats, which has AV1; the video processor cannot decode that, so YouTube in Safari showed no picture.
 
 On the phone the plug-in alone got 30 frames a second from the ultrawide camera for ten seconds, without errors, and needs 10 ms for a preview picture of
 1440x1080.
