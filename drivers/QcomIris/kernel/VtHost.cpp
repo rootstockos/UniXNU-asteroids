@@ -2242,6 +2242,7 @@ bool copyTile(Session *s, const Session::Frame &f, uint8_t *out, uint32_t stride
         s->photoId = v.id;
     }
     const uint8_t *surface = reinterpret_cast<const uint8_t *>(s->photoMap->getVirtualAddress());
+    if (f.w > s->width || f.h > s->height || stride < s->width || scanline < s->height) return false;   // `out` has no more room
     for (unsigned plane = 0; plane < 2; ++plane) {
         const auto &p = v.plane[plane];
         const uint32_t rows = plane ? s->height / 2 : s->height, y0 = plane ? f.y / 2 : f.y, step = plane ? 2 : 1;
@@ -2873,9 +2874,15 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     Param pts, duration, uuid;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     Param place, extent;
+    uint32_t tile[4] = {};   // x, y, width, height
     if (s->tiles) {
         if (!paramS64(m, n, cc(",til"), frame) || !param(m, n, cc(",tio"), place) || place.size < 8 || !param(m, n, cc(",tia"), extent) ||
-            extent.size < 8 || (be32(place.value) & 1) || (be32(place.value + 4) & 1)) return -12902;
+            extent.size < 8) return -12902;
+        // Read once each: what is checked here is what is used.
+        const uint32_t w = be32(extent.value), h = be32(extent.value + 4);
+        tile[0] = be32(place.value); tile[1] = be32(place.value + 4);
+        tile[2] = w < TileSize ? w : TileSize; tile[3] = h < TileSize ? h : TileSize;
+        if ((tile[0] | tile[1]) & 1) return -12902;
         IOLockLock(s->lock);
         const bool failedBefore = s->tilesFailed, done = s->tilesDone || !s->workerRunning;
         IOLockUnlock(s->lock);
@@ -2975,9 +2982,7 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     f.forceKey = forceKey;
     f.releaseAfterFeed = releaseAfterFeed;
     if (s->tiles) {
-        f.x = be32(place.value); f.y = be32(place.value + 4);
-        f.w = be32(extent.value) < TileSize ? be32(extent.value) : TileSize;
-        f.h = be32(extent.value + 4) < TileSize ? be32(extent.value + 4) : TileSize;
+        f.x = tile[0]; f.y = tile[1]; f.w = tile[2]; f.h = tile[3];
         f.request = request;
         tileProgress(s);
     }
