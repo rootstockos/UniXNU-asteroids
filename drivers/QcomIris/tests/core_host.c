@@ -58,7 +58,7 @@ static void fw_write(unsigned q, const uint8_t *message, uint32_t size)
 
 /* ---- the firmware ---- */
 static enum {Answer, Refuse, Silent} mode;
-static unsigned commands, inits, versions, ifpcs, pc_preps;
+static unsigned commands, inits, versions, ifpcs;
 static struct qcom_iris_core core;
 static void fw_run(void)
 {
@@ -86,8 +86,6 @@ static void fw_run(void)
                 fw_write(QcomIrisDbgQ, debug, (size + 3) & ~3u);
             } else if (p->type == HFI_PROP_INTRA_FRAME_POWER_COLLAPSE) {
                 ++ifpcs;
-            } else if (p->type == HFI_CMD_POWER_COLLAPSE) {
-                ++pc_preps;
             }
         }
     }
