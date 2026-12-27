@@ -239,7 +239,13 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
         vt_paravirt_refused = vt_paravirt_refused + 1;
         return kIOReturnBadArgument;
     }
-    const uint8_t *bytes = static_cast<const uint8_t *>(send->getBytesNoCopy());
+    // Read from a copy: the send buffer stays mapped in the program, which could change what was checked before it is used.
+    uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(length));
+    if (!bytes) {
+        vt_paravirt_refused = vt_paravirt_refused + 1;
+        return kIOReturnNoMemory;
+    }
+    memcpy(bytes, send->getBytesNoCopy(), length);
     const uint32_t seq = vt_paravirt_messages;
     vt_paravirt_record &r = vt_paravirt_log[seq % LogEntries];
     r.seq = seq;
@@ -258,6 +264,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     uint32_t ids[MaxSurfaces];
     for (unsigned i = 0; i < r.surface_count; ++i) ids[i] = r.surfaces[i];
     if (host) vt_host_message(host, bytes, uint32_t(length), ids, r.surface_count);
+    IOFree(bytes, length);
     *status = 0;
     return kIOReturnSuccess;
 }
