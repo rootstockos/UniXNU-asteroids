@@ -928,6 +928,34 @@ static void system_off(const struct camera_io *io, struct camera_state *s)
     supplies_off(io, s);
     s->bus_up = s->clocks_up = false;
 }
+/* The image processor, and the two blocks its firmware works with (BPS, IPE). Seen on the phone: without the timer (the first branch) the
+ * firmware's start stopped the phone, probably for that reason; before the clocks of both blocks were on, the firmware hung at the first message. */
+static const struct root processor_roots[] = {{0x20014, 1, 5}, {0x1a004, 6, 3}, {0x1b004, 6, 3}};      /* 400 MHz, 300, 300 */
+static const uint32_t processor_branches[] = {0x20038, 0x1a064, 0x1a048, 0x1a01c, 0x1b034, 0x1b030, 0x1b01c, 0x2002c};
+int camera_processor_on(const struct camera_io *io, struct camera_state *s)
+{
+    memset(s, 0, sizeof *s);
+    for (size_t i = 0; i < COUNT(gcc_camera); ++i) s->gcc[1 + i] = rd(io, CameraGcc, gcc_camera[i]);
+    s->clocks_up = true;
+    if (clocks_on(io, s)) return s->error;
+    for (size_t i = 0; i < COUNT(processor_roots); ++i) {
+        const struct root *r = &processor_roots[i];
+        if (!root_set(io, r->at, r->source, r->divider, 0)) return fail(s, CameraStepClocks, -61, r->at, rd(io, CameraCc, r->at));
+    }
+    int rc = 0;
+    for (size_t i = 0; !rc && i < COUNT(processor_branches); ++i) rc = branch_on(io, s, CameraCc, processor_branches[i], true);
+    return rc;
+}
+void camera_processor_off(const struct camera_io *io, struct camera_state *s)
+{
+    if (!s->clocks_up) return;
+    if (!(rd(io, CameraGcc, gcc_camera[0]) & OFF)) {
+        for (size_t i = COUNT(processor_branches); i--;) update(io, CameraCc, processor_branches[i], 1, 0);
+        for (size_t i = COUNT(processor_roots); i--;) root_set(io, processor_roots[i].at, 0, 1, 0);
+    }
+    clocks_off(io, s);
+    s->clocks_up = false;
+}
 int camera_run(const struct camera_io *io, struct camera_state *s, int level)
 {
     memset(s, 0, sizeof *s);

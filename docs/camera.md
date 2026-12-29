@@ -35,7 +35,7 @@ Go up one number at a time and look at the `[camera]` rows first:
 | Front (3) | Samsung S5KKD1, PHY 1, CCI 0 bus 1; 3280x2464, mounted upside down compared with the iPhone's |
 
 - `package/CameraHw.c`: the steps, with a table of the four cameras. One runs at a time, RAW10, 30 frames a second: sensor, its PHY, CSID 0, TFE 0's raw path, memory. The
-  picture processor (OPE, ICP firmware) is not used.
+  picture processor (OPE, ICP firmware) is not used; see "The image processor".
 - `package/CameraProbe.cpp`: the kernel's side. The writer has its own SMMU domain with nothing but its buffers in it, so a write past a picture's end
   is stopped. It takes one frame for each address it is given.
 - `package/QcomCamCci.c`: the cameras' I2C, from UniXNU's QcomCamera.
@@ -264,6 +264,26 @@ frame, for eight seconds at most. In the next run the steps were timed, and no p
 - With `video=5`, the default for iOS, the VPU codes the photos instead (see `README.md`; `vt-encode=0` goes back). Without `armcpu-edge=1` seven of seven were saved,
   in 0.5 to 0.6 seconds from the picture to the closed file, but the first three took 2 to 4.4. With it all six of a run took 0.4 to 0.85 seconds, also
   right after the start.
+
+## The image processor
+
+The phone has hardware that turns raw pictures into finished ones (IPE and BPS, which Linux's clock driver calls OPE and BPS). A processor of its
+own drives it (ICP), with a signed firmware. The cameras do not use it yet. `package/IcpProbe.cpp` and `package/IcpWire.c` only start the firmware
+once, greet it, and stop it again; no picture goes through it.
+
+- `icp=1`: power, clocks, the processor's registers, and whether the secure world knows the firmware. `icp=2`: also loads and starts it, then
+  a hello and a ping. `icp-delay=N`: seconds after the GPU, 60 without it. Only with `camera=0`, since both use the same clocks.
+- The firmware is the phone maker's and not in this repository. The test is only in kernels built with
+  `UNIXNU_ICP_FIRMWARE=/path/to/CAMERA_ICP.mbn`.
+- The `[icp]` rows of the boot log say how far it came, what the firmware answered and what it logged itself.
+- `package/tests/icp.sh` runs the conversation against a pretended firmware.
+
+On the phone the firmware (CICP.FW.7.0-00021) is ready after 3 ms and answers both. Three things were found on the way:
+
+- The first start stopped the phone. The next one, with the processor's timer clock (0x20038) on, did not; the clock was not
+  tried on its own.
+- Without the clocks of IPE and BPS the firmware hangs at the first message, and its watchdog ends it ("ICP SS WD Timeout").
+- The gate of the camera's bus was open each time without being asked.
 
 ## Missing
 

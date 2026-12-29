@@ -1,0 +1,202 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* IcpWire.c against a stand-in for the image processor's firmware, which finds everything as the real one has to: through the addresses in the
+ * registers. */
+#include "IcpWire.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static unsigned checks;
+#define CHECK(x) do {++checks; if (!(x)) {printf("icp: line %d: %s\n", __LINE__, #x); exit(1);}} while (0)
+
+enum mode {Good, Silent, Refuses, InitFails, NoInit, WrongPing, BadSize, BadIndex, Bites, Stray, LongLog, Modes};
+static struct {
+    enum mode mode;
+    uint32_t memory[IcpMemory / 4], gp[IcpGps], mask, raw, pending, cleared, slept, lines, dog[2];
+    char line[200];
+} f;
+
+static uint32_t *seen(uint32_t iova) {CHECK(iova >= ICP_UNCACHED && iova < ICP_UNCACHED + IcpMemory && !(iova & 3)); return &f.memory[(iova - ICP_UNCACHED) / 4];}
+static uint32_t *header(unsigned ring)
+{
+    const uint32_t *table = seen(f.gp[6]);
+    CHECK(table[0] == 0xffffffff && table[1] == 0xf08 && table[2] == 0x18 && table[3] == 0x3bc && table[4] == 3 && table[5] == 3);
+    uint32_t *h = seen(f.gp[6] + table[2] + ring * table[3]);
+    CHECK(h[0x3c / 4] == 1 && h[0xbc / 4] == ring && h[0xfc / 4] == (ring == 2 ? 0x6400 : 0x800) && !h[0x13c / 4]);
+    return h;
+}
+static void put(unsigned ring, const uint32_t *packet, uint32_t words)
+{
+    uint32_t *h = header(ring), *to = seen(h[0x7c / 4]);
+    for (uint32_t i = 0; i < words; ++i) {
+        to[h[0x37c / 4]] = packet[i];
+        h[0x37c / 4] = (h[0x37c / 4] + 1) % h[0xfc / 4];
+    }
+    f.pending |= IcpIrqMessage;
+}
+static void say_log(const char *text)
+{
+    uint32_t packet[80] = {0, IcpMsgLog, 1, (uint32_t)strlen(text) + 1};
+    CHECK(strlen(text) < 290);
+    memcpy(packet + 6, text, strlen(text) + 1);
+    packet[0] = (6 + ((uint32_t)strlen(text) + 4) / 4) * 4;
+    put(2, packet, packet[0] / 4);
+}
+static void doorbell(void)
+{
+    uint32_t *h = header(0), *from = seen(h[0x7c / 4]);
+    while (h[0x33c / 4] != h[0x37c / 4]) {
+        uint32_t p[16] = {0};
+        const uint32_t words = from[h[0x33c / 4]] / 4;
+        CHECK(words >= 2 && words <= 16);
+        for (uint32_t i = 0; i < words; ++i) {p[i] = from[h[0x33c / 4]]; h[0x33c / 4] = (h[0x33c / 4] + 1) % h[0xfc / 4];}
+        if (p[1] == 0x10001) {
+            CHECK(p[0] == 8);
+            const uint32_t done[13] = {52, 0x20001, f.mode == InitFails ? 1 : 0, 1, 4, 0x02000001, 0x680, 1, 0x20000000, 0, 0, 0, 0};
+            const uint32_t event[6] = {24, 0x20008, 0, 0, 0, 0}, bad[2] = {4000, 0x20001};
+            say_log("hello from the stand-in");
+            if (f.mode == LongLog) for (unsigned i = 0; i < 100; ++i) say_log("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+                "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789");
+            if (f.mode == Stray) put(1, event, 6);
+            if (f.mode == Bites) {f.pending |= IcpIrqBite; memcpy(seen(f.gp[10]) + 1, "assert in icp.c\n", 17);}
+            else if (f.mode == BadSize) put(1, bad, 2);
+            else if (f.mode == BadIndex) header(1)[0x37c / 4] = 0x800;
+            else if (f.mode != NoInit) put(1, done, 13);
+        } else if (p[1] == 0x10003) {
+            CHECK(p[0] == 24 && p[2] == 1 && p[3] == 1 && p[4] == 0x1c && p[5] == 1);
+        } else {
+            CHECK(p[1] == 0x10005 && p[0] == 16);
+            p[1] = 0x20006;
+            if (f.mode == WrongPing) p[2] ^= 1;
+            put(1, p, 4);
+        }
+    }
+}
+static uint32_t reg_read(void *c, uint32_t region, uint32_t at)
+{
+    (void)c;
+    if (region == IcpCsr) {CHECK(at >= 0x20 && at < 0x80); return f.gp[(at - 0x20) / 4];}
+    CHECK(region == IcpIrq);
+    if (at == 0xc) return f.pending & f.mask;
+    CHECK(at == 0x128);
+    return 0;
+}
+static void reg_write(void *c, uint32_t region, uint32_t at, uint32_t value)
+{
+    (void)c;
+    if (region == IcpCsr) {
+        CHECK(at >= 0x20 && at < 0x80);
+        const unsigned n = (at - 0x20) / 4;
+        CHECK(n != 1 && n != 3 && n != 9);                       /* the firmware's own */
+        f.gp[n] = value;
+        if (n != 2) return;
+        CHECK(value == 1 && f.gp[4] == 0x4800000 && f.gp[5] == 0xfc00000 && f.gp[7] == 0x14400000 && f.gp[8] == 0x101000 && f.gp[11] == 0x14b00000 &&
+              f.gp[12] == 0x100000 && f.gp[13] == 0x14c00000 && f.gp[14] == 0xea300000 && f.gp[17] == 0x14400000 && f.gp[18] == 0x700000);
+        CHECK(*seen(f.gp[10]) == 0x1000);
+        for (unsigned ring = 0; ring < 3; ++ring) {
+            const uint32_t *h = header(ring);
+            seen(h[0x7c / 4] + h[0xfc / 4] * 4 - 4);
+            CHECK(h[0x7c / 4] >= f.gp[7] + f.gp[8] && !(h[0x7c / 4] & 4095));       /* not in the heap */
+            CHECK(h[0x1bc / 4] == 1 && h[0x1fc / 4] == (ring == 2 ? 1024 : 1) && h[0x23c / 4] == (ring != 2) && !h[0x33c / 4] && !h[0x37c / 4]);
+        }
+        f.gp[1] = 0x12345678;
+    } else if (region == IcpIrq) {
+        if (at == 0) f.mask = value;
+        else if (at == 4) f.cleared = value;
+        else if (at == 0x10) {CHECK(value == 2); f.pending &= ~f.cleared;}
+        else {CHECK(at == 0x124 && value == 1); doorbell();}
+    } else {
+        CHECK(region == IcpWatchdog && (at == 8 || at == 0xc));
+        f.dog[at == 0xc] = value + 1;
+    }
+}
+static void nap(void *c, unsigned ms)
+{
+    (void)c;
+    f.slept += ms;
+    if (f.gp[2] && f.slept >= 3 && f.mode != Silent) f.gp[3] = f.mode == Refuses ? 2 : 1;
+}
+static void say(void *c, const char *name) {(void)c; CHECK(name && *name);}
+static void line(void *c, const char *text) {(void)c; ++f.lines; snprintf(f.line, sizeof f.line, "%s", text);}
+static const struct icp_io io = {NULL, reg_read, reg_write, nap, say, line, f.memory};
+
+static struct icp_state run(enum mode mode, int expected)
+{
+    struct icp_state s = {0};
+    memset(&f, 0, sizeof f);
+    f.mode = mode;
+    icp_prepare(&io);
+    CHECK(icp_hello(&io, &s) == expected && s.error == expected);
+    return s;
+}
+static void rings(void)      /* any sizes, many times around the ring */
+{
+    uint32_t packet[64], got[64];
+    memset(&f, 0, sizeof f);
+    icp_prepare(&io);
+    f.gp[6] = ICP_UNCACHED + IcpAtTable;
+    srand(1);
+    for (unsigned n = 0; n < 5000; ++n) {
+        const uint32_t words = 2 + (uint32_t)rand() % 62;
+        for (uint32_t i = 0; i < words; ++i) packet[i] = (uint32_t)rand();
+        packet[0] = words * 4;
+        put(1 + n % 2, packet, words);
+        CHECK(icp_receive(&io, 1 + n % 2, got, 64) == (int)words && !memcmp(packet, got, words * 4));
+        CHECK(!icp_receive(&io, 1 + n % 2, got, 64));
+    }
+    packet[0] = 64 * 4;                                          /* longer than the reader's space: cut, and the next one is found */
+    put(1, packet, 64);
+    const uint32_t next[2] = {8, 77};
+    put(1, next, 2);
+    CHECK(icp_receive(&io, 1, got, 4) == 4 && icp_receive(&io, 1, got, 4) == 2 && got[1] == 77);
+}
+static void quiet_write(void *c, uint32_t region, uint32_t at, uint32_t value) {(void)c; CHECK(region == IcpIrq && at == 0x124 && value == 1);}
+static void full(void)       /* a ring nobody empties refuses, and overwrites nothing */
+{
+    struct icp_io q = io;
+    q.write = quiet_write;
+    memset(&f, 0, sizeof f);
+    icp_prepare(&q);
+    uint32_t packet[16] = {64, 5}, sent = 0;
+    while (!icp_send(&q, packet)) CHECK(++sent < 1000);
+    CHECK(sent == 127 && icp_send(&q, packet) == -55);
+    for (uint32_t at = 0; at < IcpPage / 4; ++at) CHECK(!f.memory[(IcpAtCommand + IcpCommandWords * 4) / 4 + at]);
+}
+/* The gate: opens by itself, when asked, or not at all. */
+static uint32_t top[8], how;
+static void gate_nap(void *c, unsigned ms)
+{
+    (void)c; (void)ms;
+    if (how == 0 || (how == 1 && top[5])) top[6] = 1;
+    if (how == 3 && !top[5]) top[6] = 0;
+}
+static void gate(void)
+{
+    uint32_t status;
+    how = 0; memset(top, 0, sizeof top); CHECK(!icp_gate(top, true, gate_nap, &status) && !top[5] && status == 0x10000);
+    how = 1; memset(top, 0, sizeof top); CHECK(!icp_gate(top, true, gate_nap, &status) && top[5] == 1 && status == 0x10000);
+    how = 2; memset(top, 0, sizeof top); CHECK(icp_gate(top, true, gate_nap, &status) == -60 && status == 0);
+    how = 3; top[5] = top[6] = 1;        CHECK(!icp_gate(top, false, gate_nap, &status) && !top[5] && status == 1);
+    how = 2; top[5] = 1; top[6] = 3;     CHECK(icp_gate(top, false, gate_nap, &status) == -60 && status == 0x30003);
+}
+int main(void)
+{
+    struct icp_state s = run(Good, 0);
+    CHECK(s.step == IcpStepAnswered && s.version == 0x12345678 && s.interface_version == 0x02000001 && s.device == 0x680 && s.processors == 1 && s.hardware[0] == 0x20000000);
+    CHECK(f.lines == 1 && !strcmp(f.line, "hello from the stand-in") && s.messages == 2 && s.irq == IcpIrqMessage && !f.mask && !s.crash[0]);
+    s = run(Silent, -60);     CHECK(s.step == IcpStepReady && s.waited == 1500 && s.gp[2] == 1);
+    s = run(Refuses, -5);     CHECK(s.step == IcpStepReady && s.ready == 2);
+    s = run(InitFails, -5);   CHECK(s.step == IcpStepInit && s.result == 1);
+    s = run(NoInit, -60);     CHECK(s.step == IcpStepInit && f.slept >= 5000);
+    s = run(WrongPing, -71);  CHECK(s.step == IcpStepPing);
+    s = run(BadSize, -71);    CHECK(s.step == IcpStepInit);
+    s = run(BadIndex, -22);   CHECK(s.step == IcpStepInit);
+    s = run(Bites, -5);       CHECK(!strcmp(s.crash, "assert in icp.c ") && f.dog[0] == 1 && f.dog[1] == 2);
+    s = run(Stray, 0);        CHECK(s.odd == 0x20008 && s.messages == 3);
+    s = run(LongLog, 0);      CHECK(f.lines == 101 && s.logs == 101 && strlen(f.line) == 159);
+    rings();
+    full();
+    gate();
+    printf("icp: %u checks, 0 failures\n", checks);
+    return 0;
+}

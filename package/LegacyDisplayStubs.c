@@ -166,3 +166,9 @@ boot_progress_caller_stack (uint64_t *out, unsigned limit, uint64_t *slide)
 #if !defined(__arm64e__)
 __attribute__((weak)) void asteroids_wifi_probe (void) {}
 #endif
+
+/* The image processor's start-up test (IcpProbe.cpp), only in kernels built with its firmware at hand. */
+__attribute__((weak)) void asteroids_icp_probe(void);
+__attribute__((weak)) void asteroids_icp_probe(void) {}
+__attribute__((weak)) int asteroids_icp_row(unsigned index, char *out, __SIZE_TYPE__ cap);
+__attribute__((weak)) int asteroids_icp_row(unsigned index, char *out, __SIZE_TYPE__ cap) {(void)index; (void)out; (void)cap; return 0;}
