@@ -15,8 +15,19 @@ enum {
                            * moved while this picture was taken */
     AppleCameraExpose,    /* in: units of 6.4 us in sixteenths of the gain; it shows two frames later */
     AppleCameraLog,       /* in: text (structure) for the boot log */
-    AppleCameraFocus,     /* in: where the lens shall go, 0 to 1023; 512 is its middle, where every start finds it. 128 a picture at most */
+    AppleCameraFocus = 5, /* in: where the lens shall go, 0 to 1023; 512 is its middle, where every start finds it. 128 a picture at most */
+    AppleCameraDraw,      /* in: asteroids_camera_drawing (structure); out: where the picture's brightness and colour begin in memory type 1, bytes from
+                           * row to row, milliseconds. Memory type 1, for reading and writing, is there only with the image processor (icp=7): the picture to draw
+                           * from lies at its start. Not possible just now: another error than these, and nothing is lost. */
 };
+/* A picture in 12 bits (one value in 16), red first, black 0, without a gap between its rows; to NV12. What of it, in 1/256 of a value. With curve,
+ * through hal/CameraPicture.h's picture_curve() after the first matrix. The matrices are in 1/1024, for red, green and blue; the second one's rows are
+ * brightness, blue and red difference, and add in steps of 10 bits. */
+struct asteroids_camera_drawing {
+    uint32_t width, height, left, top, across, down, out_width, out_height, curve;
+    int16_t colours[3][3], matrix[3][3], add[3], unused;
+};
+#define ASTEROIDS_CAMERA_DRAW_MOST 0x600000u     /* bytes of the picture to draw from */
 #define ASTEROIDS_CAMERA_NO_LENS 0xffffu
 #define ASTEROIDS_CAMERA_LENS_MOVED 0x10000u
 #define ASTEROIDS_CAMERA_LOG_LINE 232u
@@ -32,7 +43,14 @@ int asteroids_camera_next(const void *owner, uint64_t after, unsigned ms, uint64
 int asteroids_camera_expose(const void *owner, uint64_t exposure);
 int asteroids_camera_focus(const void *owner, uint64_t position);
 void asteroids_camera_log(const char *text, size_t length);
+int asteroids_camera_draw(const void *owner, const struct asteroids_camera_drawing *ask, uint64_t out[4]);
 void *asteroids_camera_memory(void);      /* an IOMemoryDescriptor, or null */
+/* IcpProbe.cpp, or nothing (LegacyDisplayStubs.c): the image processor beside the cameras. join: a camera is open now, so it may start, on a thread of its
+ * own; leave: the cameras' clocks go off as soon as this comes back. */
+void asteroids_icp_join(void);
+void asteroids_icp_leave(void);
+int asteroids_icp_draw(const struct asteroids_camera_drawing *ask, uint64_t out[4]);
+void *asteroids_icp_memory(void);         /* an IOMemoryDescriptor, or null */
 /* CameraService.cpp */
 void asteroids_camera_publish(void);
 #ifdef __cplusplus

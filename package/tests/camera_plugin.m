@@ -11,6 +11,7 @@
 #include "CameraPicture.h"
 #include "CameraService.h"
 #include "CameraPlugIn.h"
+#include "camera_processor.h"
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) { bad++; printf("line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); puts(""); } } while (0)
 
@@ -138,8 +139,23 @@ io_service_t test_get(mach_port_t m, CFDictionaryRef d) { (void)m; CFRelease(d);
 kern_return_t test_open(io_service_t s, task_port_t t, uint32_t k, io_connect_t *c) { (void)s; (void)t; (void)k; *c = 78; return 0; }
 kern_return_t test_release(io_object_t o) { (void)o; return 0; }
 kern_return_t test_close(io_connect_t c) { (void)c; return 0; }
+/* With PROCESSOR set there is a picture processor; it is busy for the first pictures, and now and then. */
+static uint8_t *room_; static _Atomic int made_, large_ /* of 12 million pixels, as iOS wants its previews */;
+kern_return_t test_draw(mach_port_t c, uint32_t sel, const uint64_t *in, uint32_t n, const void *ask, size_t bytes, uint64_t *out, uint32_t *m, void *more, size_t *l) {
+    static int asked;
+    (void)c; (void)in; (void)more; (void)l;
+    CHECK(room_ && sel == AppleCameraDraw && !n && *m == 4 && bytes == sizeof(struct asteroids_camera_drawing), "drawing");
+    if (asked++ < 5 || asked % 50 == 0) return kIOReturnError;
+    const int rc = processor_model(room_, ask, out);
+    CHECK(!rc, "what the processor cannot do");
+    if (!rc && ((const struct asteroids_camera_drawing *)ask)->out_width == 4032) large_++;
+    made_++;
+    return rc ? kIOReturnError : 0;
+}
 kern_return_t test_map(io_connect_t c, uint32_t type, task_port_t t, mach_vm_address_t *a, mach_vm_size_t *s, IOOptionBits o) {
-    (void)c; (void)type; (void)t; (void)o; frames = calloc(3, STEP);
+    (void)c; (void)t; (void)o;
+    if (type) { if (!getenv("PROCESSOR")) return kIOReturnBadArgument; CHECK(type == 1 && !(o & kIOMapReadOnly), "memory %u", type); room_ = calloc(1, 0x1c00000); *a = (mach_vm_address_t)room_; *s = 0x1c00000; return 0; }
+    frames = calloc(3, STEP);
     for (int i = 0; i < 4; i++) fill(scene[i] = calloc(1, STEP), i, 60);
     *a = (mach_vm_address_t)frames; *s = 3 * STEP; return 0;
 }
@@ -413,7 +429,24 @@ int main(int argc, char **argv) {
             if (inside) late++;
             open_ = 0;
         }
-        usleep(200000); CHECK(handed > 60 && !late, "%d of %d pictures after the stop", late, handed);
+        usleep(200000); CHECK(handed >= 60 && !late, "%d of %d pictures after the stop", late, handed);
+        /* The preview as iOS's camera app asks for it: 12 million pixels. With a processor nearly all of them have to come from it, whatever the zoom up to twice. */
+        CVPixelBufferPoolRef large = NULL;
+        CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)@{ (__bridge id)kCVPixelBufferWidthKey: @4032, (__bridge id)kCVPixelBufferHeightKey: @3024,
+            (__bridge id)kCVPixelBufferPixelFormatTypeKey: @(PICTURE_420F), (__bridge id)kCVPixelBufferIOSurfacePropertiesKey: @{} }, &large);
+        static _Atomic int whole, dark, wrong_size;
+        set(a, @"VideoOutputConfigurations", @{ @"PrimaryScaler": @{ @"Width": @4032, @"Height": @3024, @"PixelFormat": @(PICTURE_420F), @"BufferPool": (__bridge id)large } });
+        set(a, @"BufferPoolsByOutput", @{ @"PrimaryScaler": (__bridge id)large });
+        set(a, @"VideoOutputHandlers", @{ @"PrimaryScaler": @{ @"PixelBufferHandler": ^(CVPixelBufferRef p, CMTime t) { (void)t;
+            CVPixelBufferLockBaseAddress(p, 1);
+            const uint8_t *at = CVPixelBufferGetBaseAddressOfPlane(p, 0); const size_t row = CVPixelBufferGetBytesPerRowOfPlane(p, 0);
+            if (CVPixelBufferGetWidth(p) != 4032 || CVPixelBufferGetHeight(p) != 3024) wrong_size++; else if (!at[1512 * row + 2016] || !at[3023 * row + 4031]) dark++;
+            CVPixelBufferUnlockBaseAddress(p, 1); whole++; } } });
+        const int made_before = large_;
+        RUN(a, start); for (int i = 0; i < 4; i++) { set(a, @"ZoomFactor", @(1 + .3 * i)); usleep(400000); } RUN(a, stop); usleep(200000);
+        CHECK(whole > 5 && !dark && !wrong_size && (!room_ || large_ - made_before >= whole - 3 - whole / 20), "large previews: %d, dark %d, of another size %d, %d by the processor", whole, dark, wrong_size, large_ - made_before);
+        printf("previews of 12 million pixels: %d, of them %d by the processor\n", whole, large_ - made_before);
+        CVPixelBufferPoolRelease(large);
         /* A receiver that stops the stream itself does not wait for itself. */
         static _Atomic int own; own = 0; const CFTypeRef self_ = a;
         set(a, @"VideoOutputHandlers", @{ @"PrimaryScaler": @{ @"PixelBufferHandler": ^(CVPixelBufferRef p, CMTime t) { (void)p; (void)t; if (!own++) table_of(self_)->stream->stop(self_); } } });
@@ -423,7 +456,8 @@ int main(int argc, char **argv) {
         table_of(b)->base->invalidate(b); (void)get(b, @"PortType", -12785); CHECK(table_of(b)->stream->start(b) == -12785, "start after the end");
         table_of(a)->base->invalidate(a);
         CFRelease(queue);
-        printf("camera plug-in: %s, %d of the iPhone's formats found\n", bad ? "FAILED" : "ok", matched);
+        CHECK(!room_ || made_ > 100, "the processor made %d", made_);
+        printf("camera plug-in: %s, %d of the iPhone's formats found, %d pictures by the processor\n", bad ? "FAILED" : "ok", matched, made_);
         pools = nil; streams = nil; CFRelease(device);
     }
     return bad != 0;

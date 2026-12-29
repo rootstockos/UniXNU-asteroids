@@ -10,6 +10,7 @@
 #include <os/lock.h>
 #include <os/log.h>
 #include "CameraPlugIn.h"
+#include "CameraTurn.h"
 
 static unsigned hooked, missing;
 /* The method of this class itself: a hook on an inherited one would change every other class below the parent. */
@@ -220,6 +221,115 @@ static void diagnose(void) {
 }
 #endif
 
+/* The preview is cut out of the picture, made smaller, turned and mirrored by a scaler that is not there. VideoToolbox then does it, for the front camera in
+ * 150 ms a picture; this in a few. What it does not know goes to VideoToolbox as before. */
+typedef struct {
+    OSStatus (*get)(void *, CFStringRef, CFAllocatorRef, void *);
+    CFStringRef rotation, right, left, half, mirror, upside, histogram;
+} Turning;
+static const Turning *turning(void) {
+    static Turning t;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *box = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW);
+        const struct { const char *name; CFStringRef *to; } names[] = {
+            { "kVTPixelRotationPropertyKey_Rotation", &t.rotation }, { "kVTRotation_CW90", &t.right }, { "kVTRotation_CCW90", &t.left }, { "kVTRotation_180", &t.half },
+            { "kVTPixelRotationPropertyKey_FlipHorizontalOrientation", &t.mirror }, { "kVTPixelRotationPropertyKey_FlipVerticalOrientation", &t.upside },
+            { "kVTPixelRotationPropertyKey_EnableHistogram", &t.histogram } };
+        bool all = box != NULL;
+        for (size_t i = 0; all && i < sizeof names / sizeof *names; i++) {
+            CFStringRef *v = dlsym(box, names[i].name);
+            if (v && *v) *names[i].to = *v; else all = false;
+        }
+        t.get = all ? dlsym(box, "VTSessionCopyProperty") : NULL;
+    });
+    return &t;
+}
+static id turn_property(void *session, CFStringRef name) {
+    CFTypeRef v = NULL;
+    return turning()->get(session, name, NULL, &v) || !v ? nil : CFBridgingRelease(v);
+}
+static TurnPlane turn_plane(CVPixelBufferRef b, size_t i, CGRect r) {
+    const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(b, i), bytes = i + 1;
+    return (TurnPlane){ (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(b, i) + (size_t)r.origin.y / bytes * stride + (size_t)r.origin.x, stride, (int)r.size.width / (int)bytes, (int)r.size.height / (int)bytes, (int)bytes };
+}
+/* What it was not for, or NULL when it is done. */
+static const char *turn_quickly(void *session, CVPixelBufferRef from, CGRect part, CVPixelBufferRef to, CGRect place, bool black) {
+    const Turning *t = turning();
+    if (!t->get || !session || !from || !to) return "no session";
+    const OSType format = CVPixelBufferGetPixelFormatType(from);
+    if ((format != '420f' && format != '420v') || CVPixelBufferGetPixelFormatType(to) != format || CVPixelBufferGetPlaneCount(from) != 2 || CVPixelBufferGetPlaneCount(to) != 2) return "the format";
+    const CGRect whole = CGRectMake(0, 0, CVPixelBufferGetWidth(from), CVPixelBufferGetHeight(from)), all = CGRectMake(0, 0, CVPixelBufferGetWidth(to), CVPixelBufferGetHeight(to));
+    if (!CGRectContainsRect(CGRectInset(whole, -1, -1), part) || !CGRectContainsRect(CGRectInset(all, -1, -1), place)) return "the place";
+    part = CGRectIntersection(part, whole), place = CGRectIntersection(place, all);
+    const double left = 2 * round(CGRectGetMinX(place) / 2), top = 2 * round(CGRectGetMinY(place) / 2);
+    place = CGRectMake(left, top, 2 * round(CGRectGetMaxX(place) / 2) - left, 2 * round(CGRectGetMaxY(place) / 2) - top);
+    if (place.size.width < 16 || place.size.height < 16 || CGRectGetMaxX(place) > all.size.width || CGRectGetMaxY(place) > all.size.height) return "the size";
+    if ([turn_property(session, t->histogram) boolValue]) return "the histogram";
+    NSString *rotation = turn_property(session, t->rotation);
+    const bool upside = [turn_property(session, t->upside) boolValue], mirror = [turn_property(session, t->mirror) boolValue] != upside;
+    const int quarters = (([rotation isEqual:(__bridge id)t->right] ? 1 : [rotation isEqual:(__bridge id)t->half] ? 2 : [rotation isEqual:(__bridge id)t->left] ? 3 : 0) + (upside ? 2 : 0)) & 3;
+    /* Other colours are VideoToolbox's to make. */
+    const CFStringRef colours[] = { kCVImageBufferYCbCrMatrixKey, kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey };
+    for (int i = 0; i < 3; i++) {
+        const id a = CFBridgingRelease(CVBufferCopyAttachment(from, colours[i], NULL)), b = CFBridgingRelease(CVBufferCopyAttachment(to, colours[i], NULL));
+        if (a && b && ![a isEqual:b]) return "the colours";
+    }
+    if (CVPixelBufferLockBaseAddress(from, kCVPixelBufferLock_ReadOnly)) return "the source's memory";
+    if (CVPixelBufferLockBaseAddress(to, 0)) { CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly); return "the memory"; }
+    Turn turns[2] = { 0 };
+    const char *wrong = NULL;
+    for (size_t i = 0; i < 2 && !wrong; i++) {
+        const double s = i ? .5 : 1;
+        if (!turn_prepare(&turns[i], turn_plane(from, i, whole), (TurnRect){ part.origin.x * s, part.origin.y * s, part.size.width * s, part.size.height * s }, turn_plane(to, i, place), quarters, mirror)) wrong = "the scale";
+    }
+    if (!wrong) {
+        if (black && !CGRectEqualToRect(place, all)) for (size_t i = 0; i < 2; i++) {
+            const TurnPlane p = turn_plane(to, i, all), q = turn_plane(to, i, place);
+            const int fill = i ? 128 : format == '420v' ? 16 : 0;
+            const size_t x = (size_t)place.origin.x, wide = (size_t)place.size.width, row = (size_t)(p.width * p.bytes);
+            const int y = (int)place.origin.y / (int)(i + 1);
+            for (int j = 0; j < p.height; j++) {
+                uint8_t *line = p.data + (size_t)j * p.stride;
+                if (j < y || j >= y + q.height) memset(line, fill, row);
+                else memset(line, fill, x), memset(line + x + wide, fill, row - x - wide);
+            }
+        }
+        enum { Parts = 4 };
+        const Turn *both = turns;
+        __block _Atomic bool failed = false;
+        dispatch_apply(2 * Parts, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t n) {
+            const Turn *one = &both[n / Parts];
+            const int each = ((one->high + Parts - 1) / Parts + 7) & ~7, first = (int)(n % Parts) * each, end = MIN(first + each, one->high);
+            if (first < end && !turn_part(one, first, end)) failed = true;
+        });
+        if (failed) wrong = "memory";
+    }
+    turn_done(&turns[0]), turn_done(&turns[1]);
+    CVPixelBufferUnlockBaseAddress(to, 0), CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
+    if (wrong) return wrong;
+    NSMutableDictionary *about = [CFBridgingRelease(CVBufferCopyAttachments(from, kCVAttachmentMode_ShouldPropagate)) mutableCopy];
+    [about removeObjectsForKeys:@[ (__bridge id)kCVImageBufferCleanApertureKey, (__bridge id)kCVImageBufferPixelAspectRatioKey, (__bridge id)kCVImageBufferDisplayDimensionsKey ]];
+    if (about.count) CVBufferSetAttachments(to, (__bridge CFDictionaryRef)about, kCVAttachmentMode_ShouldPropagate);
+    return NULL;
+}
+static NSString *turn_kind(CVPixelBufferRef b) {
+    const uint32_t f = CFSwapInt32HostToBig(CVPixelBufferGetPixelFormatType(b));
+    return [NSString stringWithFormat:@"%zux%zu %.4s", CVPixelBufferGetWidth(b), CVPixelBufferGetHeight(b), (const char *)&f];
+}
+static void quick_turns(void) {
+    SEL selector = sel_registerName("doPixelRotationTransferWithSession:sourceBuffer:sourceRect:destinationBuffer:destinationRect:blackFillUnalignedEdges:");
+    __block IMP before = NULL;
+    before = replace("BWPixelBufferTransferRenderer", false, sel_getName(selector), ^int(id me, void *session, CVPixelBufferRef from, CGRect part, CVPixelBufferRef to, CGRect place, BOOL black) {
+        const char *wrong = turn_quickly(session, from, part, to, place, black);
+        const int rc = wrong ? ((int (*)(id, SEL, void *, CVPixelBufferRef, CGRect, CVPixelBufferRef, CGRect, BOOL))before)(me, selector, session, from, part, to, place, black) : 0;
+        static _Atomic unsigned others;
+        if (wrong && others++ % 300 == 0) camera_log("turn: %s (%.1f %.1f %.1f %.1f) to %s (%.1f %.1f %.1f %.1f) by VideoToolbox because of %s: %d", turn_kind(from).UTF8String, part.origin.x, part.origin.y,
+                                                     part.size.width, part.size.height, turn_kind(to).UTF8String, place.origin.x, place.origin.y, place.size.width, place.size.height, wrong, rc);
+        return rc;
+    });
+}
+
 static void uncaught(NSException *e) {
     NSArray *stack = e.callStackSymbols;
     camera_log("exception %s: %s | %s", e.name.UTF8String, e.reason.UTF8String, [[stack subarrayWithRange:NSMakeRange(0, MIN(stack.count, 8ul))] componentsJoinedByString:@" | "].UTF8String);
@@ -276,6 +386,7 @@ void camera_install_hooks(void) {
             }
             return session;
         });
+        quick_turns();
         software_encoder();
         photo_steps();
 #ifdef CAMERA_DEBUG

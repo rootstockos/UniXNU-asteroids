@@ -174,3 +174,12 @@ ICP_ABSENT void asteroids_icp_probe(void);
 ICP_ABSENT void asteroids_icp_probe(void) {}
 ICP_ABSENT int asteroids_icp_row(unsigned index, char *out, __SIZE_TYPE__ cap);
 ICP_ABSENT int asteroids_icp_row(unsigned index, char *out, __SIZE_TYPE__ cap) {(void)index; (void)out; (void)cap; return 0;}
+struct asteroids_camera_drawing;
+ICP_ABSENT void asteroids_icp_join(void);
+ICP_ABSENT void asteroids_icp_join(void) {}
+ICP_ABSENT void asteroids_icp_leave(void);
+ICP_ABSENT void asteroids_icp_leave(void) {}
+ICP_ABSENT int asteroids_icp_draw(const struct asteroids_camera_drawing *ask, unsigned long long *out);
+ICP_ABSENT int asteroids_icp_draw(const struct asteroids_camera_drawing *ask, unsigned long long *out) {(void)ask; (void)out; return -6;}
+ICP_ABSENT void *asteroids_icp_memory(void);
+ICP_ABSENT void *asteroids_icp_memory(void) {return 0;}

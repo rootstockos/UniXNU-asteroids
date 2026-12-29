@@ -31,16 +31,16 @@ public:
         IOUserClient::stop(provider);
     }
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
-        IOMemoryDescriptor *m = static_cast<IOMemoryDescriptor *>(static_cast<IOBufferMemoryDescriptor *>(asteroids_camera_memory()));
-        if (type || !m) return kIOReturnBadArgument;
+        IOMemoryDescriptor *m = static_cast<IOMemoryDescriptor *>(static_cast<IOBufferMemoryDescriptor *>(type ? asteroids_icp_memory() : asteroids_camera_memory()));
+        if (type > 1 || !m) return kIOReturnBadArgument;
         m->retain();                        // the caller consumes it
-        *options = kIOMapReadOnly;
+        *options = type ? 0 : kIOMapReadOnly;
         *memory = m;
         return kIOReturnSuccess;
     }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) override {
-        static const struct {uint8_t in, out;} shape[] = {{3, 5}, {0, 0}, {2, 5}, {1, 0}, {0, 0}, {1, 0}};
-        if (selector > AppleCameraFocus || args->scalarInputCount != shape[selector].in || args->scalarOutputCount < shape[selector].out) return kIOReturnBadArgument;
+        static const struct {uint8_t in, out;} shape[] = {{3, 5}, {0, 0}, {2, 5}, {1, 0}, {0, 0}, {1, 0}, {0, 4}};
+        if (selector > AppleCameraDraw || args->scalarInputCount != shape[selector].in || args->scalarOutputCount < shape[selector].out) return kIOReturnBadArgument;
         int rc = 0;
         switch (selector) {
         case AppleCameraStart:
@@ -50,6 +50,10 @@ public:
         case AppleCameraNext: rc = asteroids_camera_next(this, args->scalarInput[0], (unsigned)(args->scalarInput[1] & 0xffff), args->scalarOutput); break;
         case AppleCameraExpose: rc = asteroids_camera_expose(this, args->scalarInput[0]); break;
         case AppleCameraFocus: rc = asteroids_camera_focus(this, args->scalarInput[0]); break;
+        case AppleCameraDraw:
+            if (!args->structureInput || args->structureInputSize != sizeof(asteroids_camera_drawing)) return kIOReturnBadArgument;
+            rc = asteroids_camera_draw(this, static_cast<const asteroids_camera_drawing *>(args->structureInput), args->scalarOutput);
+            break;
         default:
             if (!args->structureInput) return kIOReturnBadArgument;
             asteroids_camera_log(static_cast<const char *>(args->structureInput), args->structureInputSize);

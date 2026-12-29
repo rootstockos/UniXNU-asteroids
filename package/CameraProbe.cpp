@@ -249,7 +249,8 @@ uint32_t fault(void *) {
     const Camera &c = *gCamera;
     return c.routed ? load32(c.smmu + (c.domain.pages + c.domain.bank) * 4096 + 0x58) & 0xc00001fe : 0;   // the others tell the tables' format
 }
-const camera_io kCamera = {{nullptr, read, write, delay}, nullptr, sleep, rails, reset, memory, picture, settings, fault, say};
+void closing(void *) {if (gService) asteroids_icp_leave();}
+const camera_io kCamera = {{nullptr, read, write, delay}, nullptr, sleep, rails, reset, memory, picture, settings, fault, say, closing};
 
 bool windows() {
     Camera &c = *gCamera;
@@ -302,7 +303,7 @@ unsigned turn() {
         s.stepped = true;                       // not before the first frame
         s.blurred = 0;
         clock_interval_to_deadline(100, 1000000, &s.idle);
-        if (!rc) return 1;
+        if (!rc) {asteroids_icp_join(); return 1;}
     } else if (!(rc = camera_look(&kCamera, &c.state))) {
         aim(focus);
         return 1;
@@ -483,6 +484,14 @@ int asteroids_camera_focus(const void *owner, uint64_t position) {
     }
     IOLockUnlock(s->lock);
     return his ? 0 : -ENXIO;
+}
+int asteroids_camera_draw(const void *owner, const struct asteroids_camera_drawing *ask, uint64_t out[4]) {
+    Service *s = gService;
+    if (!s) return -ENXIO;
+    IOLockLock(s->lock);
+    const bool his = s->owner == owner;
+    IOLockUnlock(s->lock);
+    return his ? asteroids_icp_draw(ask, out) : -EPERM;
 }
 void *asteroids_camera_memory(void) {return gCamera ? gCamera->memory : nullptr;}
 // The plug-in's messages: a ring that the boot log empties. A line that is overwritten while it is read is lost, and no more.

@@ -193,7 +193,7 @@ def plug_in(directory):
     subprocess.run(['xcrun', 'clang', '-target', 'arm64e-apple-ios27.0', '-isysroot', sdk, '-I', str(ROOT / 'hal'), '-I', str(ROOT / 'package'), '-O2', '-g0', '-fobjc-arc',
                     '-fvisibility=hidden', '-Wall', '-Wextra', '-Werror', '-Wno-multichar', '-dynamiclib', '-install_name', '/System/Library/MediaCapture/ISP.mediacapture',
                     *(['-DCAMERA_DEBUG'] if os.environ.get('CAMERA_DEBUG') == '1' else []),
-                    *sum((['-framework', f] for f in ('Foundation', 'CoreFoundation', 'CoreMedia', 'CoreVideo', 'IOKit')), []),
+                    *sum((['-framework', f] for f in ('Foundation', 'CoreFoundation', 'CoreGraphics', 'CoreMedia', 'CoreVideo', 'IOKit')), []),
                     str(ROOT / 'hal/CameraPlugIn.m'), str(ROOT / 'hal/CameraHooks.m'), '-o', str(binary)], check=True, env=env)
     if ' _ISPCaptureDeviceCreate' not in subprocess.check_output(['nm', '-gU', str(binary)], text=True):
         sys.exit('the plug-in does not export ISPCaptureDeviceCreate')
