@@ -272,20 +272,22 @@ own drives it (ICP), with a signed firmware. The cameras do not use it yet. `pac
 once, greet it, and stop it again. `package/IcpPicture.c` can have it send one small picture through BPS in between.
 
 - `icp=1`: power, clocks, the processor's registers, and whether the secure world knows the firmware. `icp=2`: also loads and starts it, then
-  a hello and a ping. `icp=3`: also the picture. `icp-delay=N`: seconds after the GPU, 60 without it. Only with `camera=0`, since both use the same clocks.
+  a hello and a ping. `icp=3`: also a small picture. `icp=4`: then one of the main camera's
+  size, too. `icp-delay=N`: seconds after the GPU, 60 without it. Only with `camera=0`, since both use the same clocks.
 - The firmware is the phone maker's and not in this repository. The test is only in kernels built with
   `UNIXNU_ICP_FIRMWARE=/path/to/CAMERA_ICP.mbn`.
 - The `[icp]` rows of the boot log say how far it came, what the firmware answered and what it logged itself.
 - `package/tests/icp.sh` runs the conversation and the picture against a pretended firmware.
 
-The picture is made in the code, 320x240 raw with 10 bits. In this phone BPS takes raw and gives raw (in other chips it gives finished colours),
+The pictures are made in the code, 320x240 and 4096x3072, raw with 10 bits. In this phone BPS takes raw and gives raw (in other chips it gives finished colours),
 so with all its corrections off the picture has to come out as it went in, and every pixel is compared. The order needs a table of the strips in
-which the hardware works, which the maker's software gets from a library of its own; up to 320 pixels one strip is enough, and
-`IcpPicture.c` writes its table itself. The layouts are those of the firmware CICP.FW.7.0-00021 and differ from other chips' ones.
+which the hardware works, which the maker's software gets from a library of its own; `IcpPicture.c` writes the table
+itself, one strip for the small picture and 13 for the large one. Without corrections the strips only touch; with them they may have to overlap (not looked at yet). The layouts are those of the firmware CICP.FW.7.0-00021 and differ from other chips' ones.
 
-On the phone the firmware (CICP.FW.7.0-00021) is ready after 3 ms and answers both. The picture came back with all 76800 pixels right, one to two
-milliseconds after the order (2026-12-29). The firmware wants 1 MB for its command lists even for a picture this small, and it takes an order without
-any correction data. No correction, no larger picture (more than one strip) and no camera picture has been tried. Three things were found on the way:
+On the phone the firmware (CICP.FW.7.0-00021) is ready after 3 ms and answers both. Both pictures came back with every pixel
+right (2026-12-29): the small one one to five milliseconds after the order, the large one (12582912 pixels) after 44 ms, with BPS at 300 MHz. The
+firmware wants 1 MB for its command lists whatever the size, and it takes an order without any correction data. No correction and no camera picture
+has been tried. Three things were found on the way:
 
 - The first start stopped the phone. The next one, with the processor's timer clock (0x20038) on, did not; the clock was not
   tried on its own.
