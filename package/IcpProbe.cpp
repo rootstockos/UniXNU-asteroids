@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// asteroids: the first start of the camera's image control processor (icp=N, off by default; docs/camera.md). It runs a signed firmware that
+// drives the two picture processors (IPE and BPS). This only asks whether it lives, and touches no picture: 1 switches the block on, reads the
+// processor's registers and asks the secure world whether it knows the firmware; 2 also loads the firmware, starts it, says hello
+// (IcpWire.c) and stops it again. Once, icp-delay=N seconds (60) after the GPU, on a thread of its own, and only with camera=0: it shares the
+// cameras' clocks and power, which CameraProbe.cpp would switch off under it.
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMapper.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include "AppsSmmuLock.h"
+#include "ArmSmmu4K.h"
+#include "ArmSmmu4KProgram.h"
+#include "CameraHw.h"
+#include "IcpWire.h"
+#include "QcomMdt.h"
+#include "QcomScm.h"
+#include "ShengScm.h"
+#include "Sm8550AppsSmmu.h"
+extern "C" int asteroids_video_rails(uint32_t level);   // AdspProbe.cpp: cx and mx at this level at least, and the bus clock MM1
+extern "C" void thread_set_thread_name(thread_t, const char *);
+extern "C" volatile int32_t native_gpu_addon_stage;
+extern "C" int sheng_fw_open(const char *path, void **handle, uint64_t *size);
+extern "C" int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
+extern "C" void sheng_fw_close(void *handle);
+
+namespace {
+constexpr char kFirmware[] = "/private/var/ngpu/firmware/icp/CAMERA_ICP.mbn";
+constexpr uint32_t kPas = 33, kLevel = 256;                       // the firmware's number for the secure world; nominal
+constexpr uint64_t kCarveout = 0x9eb00000, kCarveoutSize = 0x800000;   // outside the memory iOS has
+// Of the devicetree's pairs of stream ID and mask, each ID once.
+constexpr uint16_t kStreams[6] = {0x1840, 0x1860, 0x18c0, 0x18e0, 0x1820, 0x1900};
+constexpr uint32_t kTablePages = 8;
+constexpr struct {uint64_t base, size;} kWindows[IcpRegions] = {{0x0ac01000, 0x400}, {0x0ac01800, 0x400}, {0x0ac04000, 0x1000}};
+
+enum Step {StepNone, StepClocks, StepGate, StepRegisters, StepSecure, StepMemory, StepFirmware, StepHello, StepStop, StepDone};
+struct Icp {
+    unsigned level;
+    int32_t step, error, stopped;                  // stopped: how the secure world took the end, 0 good
+    int32_t scm, supported;                        // its last answer; whether it knows the firmware
+    uint32_t gate[2];                              // its status before and after: opening, closing
+    uint32_t kib, segments, relocatable, fault, faultAt, registers[4];
+    volatile uint8_t *window[IcpRegions], *gcc, *cc, *smmu, *top;
+    IOBufferMemoryDescriptor *memory;              // for good: the domain stays, too
+    uint8_t *va;
+    uint64_t pa;
+    ArmSmmu4KRange range;
+    ArmSmmu4KConfig config;
+    ArmSmmu4KResult tables;
+    ArmSmmu4KContextConfig context;
+    struct sm8550_apps_smmu_domain domain;
+    bool routed;
+    struct camera_state camera;
+    struct icp_state state;
+    char words[400];                               // what the firmware logged, for the boot log
+    size_t said;
+};
+static_assert(sizeof(Icp) <= 16384, "IOMallocType");
+Icp *gIcp;
+
+void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
+uint32_t load(const volatile uint8_t *at) {return *reinterpret_cast<const volatile uint32_t *>(at);}
+void store(volatile uint8_t *at, uint32_t value) {barrier(); *reinterpret_cast<volatile uint32_t *>(at) = value; barrier();}
+void clean(const void *start, size_t length) {
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uintptr_t line = static_cast<uintptr_t>(4) << ((ctr >> 16) & 15);
+    for (uintptr_t a = reinterpret_cast<uintptr_t>(start) & ~(line - 1); a < reinterpret_cast<uintptr_t>(start) + length; a += line)
+        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    barrier();
+}
+volatile uint8_t *mapped(uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache, IOMemoryMap **keep = nullptr) {
+    IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
+    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | cache) : nullptr;
+    if (memory) memory->release();
+    if (keep) *keep = map;
+    return map ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()) : nullptr;
+}
+// The boot log is written every two seconds: what comes next may stop the phone, and then its name has to be there already.
+void say(void *, const char *name) {IOLog("[icp] %s\n", name); IOSleep(5000);}
+// Not between the firmware's start and its answers: its watchdog wants to hear from us within seconds.
+void note(void *, const char *name) {IOLog("[icp] %s\n", name);}
+void nap(void *, unsigned ms) {IOSleep(ms);}
+void at(Step step, const char *name) {gIcp->step = step; say(nullptr, name);}
+
+// ---- the clocks, by the camera's code ----
+volatile uint8_t *cameraAt(uint32_t region, uint32_t offset) {return (region == CameraGcc ? gIcp->gcc : gIcp->cc) + offset;}
+const camera_io kCamera = {{nullptr, [](void *, uint32_t region, uint32_t offset) {return load(cameraAt(region, offset));},
+                            [](void *, uint32_t region, uint32_t offset, uint32_t value) {store(cameraAt(region, offset), value);},
+                            [](void *, uint32_t us) {IODelay(us);}},
+                           nullptr, nap, [](void *) {return asteroids_video_rails(kLevel);}, nullptr, nullptr, nullptr, nullptr, nullptr, say};
+
+// ---- the secure world ----
+struct ScmResult {int64_t x0; uint64_t x1;};
+ScmResult scm(uint32_t command, uint32_t arguments, uint64_t a, uint64_t b, uint64_t c) {
+    ScmResult result = {-1, 0};
+    for (unsigned busy = 0; busy < 20; ++busy) {
+        uint64_t function = qcom_scm_fn(QCOM_SCM_SVC_PIL, command), session = 0;
+        sheng_scm_lock();
+        for (unsigned resumes = 0;;) {
+            register uint64_t x0 __asm__("x0") = function, x1 __asm__("x1") = arguments, x2 __asm__("x2") = a, x3 __asm__("x3") = b,
+                              x4 __asm__("x4") = c, x5 __asm__("x5") = 0, x6 __asm__("x6") = session, x7 __asm__("x7") = 0;
+            __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+                             :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+            result = {(int64_t)x0, x1};
+            if ((int64_t)x0 != QCOM_SCM_INTERRUPTED || ++resumes > 100000) break;
+            function = QCOM_SCM_INTERRUPTED;
+            session = x6;
+        }
+        sheng_scm_unlock();
+        if (result.x0 != QCOM_SCM_V2_EBUSY) break;
+        IOSleep(30);
+    }
+    gIcp->scm = result.x0 ? (int32_t)result.x0 : (int32_t)result.x1;
+    return result;
+}
+bool good(const ScmResult &r) {return !r.x0 && !r.x1;}
+int stop() {return good(scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPas, 0, 0)) ? 0 : -EIO;}
+
+// ---- the firmware ----
+int fileRead(void *file, uint64_t offset, void *to, size_t length) {return sheng_fw_read(file, offset, to, length);}
+int place(const QcomMdtImage &image, void *file) {
+    constexpr size_t kChunk = 256 * 1024;
+    IOMemoryMap *map = nullptr;
+    volatile uint8_t *region = mapped(kCarveout, kCarveoutSize, kIOMapWriteCombineCache, &map);
+    uint8_t *bounce = static_cast<uint8_t *>(IOMallocData(kChunk));
+    int rc = region && bounce ? 0 : -ENOMEM;
+    for (unsigned i = 0; !rc && i < image.count; ++i) {
+        const QcomMdtSegment &s = image.segment[i];
+        uint64_t offset = 0;
+        if (!s.load) continue;
+        if (qcom_mdt_place(&image, i, kCarveout, kCarveoutSize, &offset) || s.file_size > s.memory_size) {rc = -EINVAL; break;}
+        uint8_t *to = const_cast<uint8_t *>(region) + offset;
+        for (uint64_t done = 0; !rc && done < s.file_size;) {
+            const size_t n = s.file_size - done < kChunk ? (size_t)(s.file_size - done) : kChunk;
+            if (sheng_fw_read(file, s.file_offset + done, bounce, n)) {rc = -EIO; break;}
+            memcpy(to + done, bounce, n);
+            done += n;
+        }
+        if (!rc) bzero(to + s.file_size, (size_t)(s.memory_size - s.file_size));
+    }
+    barrier();
+    if (bounce) IOFreeData(bounce, kChunk);
+    if (map) map->release();                       // before the secure world takes the memory away from us
+    return rc;
+}
+// 0: it runs. With an error it does not, and the secure world has let go of it.
+int start() {
+    Icp &c = *gIcp;
+    void *file = nullptr;
+    uint64_t size = 0;
+    if (sheng_fw_open(kFirmware, &file, &size)) return -ENOENT;
+    c.kib = (uint32_t)(size >> 10);
+    QcomMdtImage *image = IOMallocType(QcomMdtImage);
+    IOBufferMemoryDescriptor *meta = nullptr;
+    bool begun = false;
+    int rc = qcom_mdt_parse(image, size, fileRead, file) || qcom_mdt_span(image) > kCarveoutSize ? -EINVAL : 0;
+    c.segments = image->count;
+    c.relocatable = image->relocatable;
+    const uint64_t bytes = rc ? 0 : qcom_mdt_metadata_size(image);
+    if (!rc) {
+        meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (IOOptionBits)kIODirectionInOut |
+            (IOOptionBits)kIOMemoryPhysicallyContiguous, bytes, 0xfffffffffffff000ull);
+        if (!meta) rc = -ENOMEM;
+        else if (meta->prepare() != kIOReturnSuccess) {OSSafeReleaseNULL(meta); rc = -ENOMEM;}
+    }
+    if (!rc) {
+        uint8_t *va = static_cast<uint8_t *>(meta->getBytesNoCopy());
+        if (qcom_mdt_metadata(image, fileRead, file, va, bytes)) rc = -EIO;
+        else clean(va, bytes);
+    }
+    if (!rc) {
+        say(nullptr, "the secure world gets the header");
+        begun = good(scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), kPas, meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone), 0));
+        if (!begun) rc = -EACCES;
+    }
+    if (!rc) say(nullptr, "and the place");
+    if (!rc && image->relocatable && !good(scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), kPas, kCarveout, qcom_mdt_span(image)))) rc = -EACCES;
+    if (!rc) {say(nullptr, "the firmware is copied"); rc = place(*image, file);}
+    if (!rc) say(nullptr, "the secure world checks it and starts the processor");
+    if (!rc && !good(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPas, 0, 0))) rc = -EACCES;
+    if (rc && begun) {
+        const int32_t why = c.scm;
+        c.stopped = stop();
+        c.scm = why;
+    }
+    if (meta) {meta->complete(); meta->release();}
+    IOFreeType(image, QcomMdtImage);
+    sheng_fw_close(file);
+    return rc;
+}
+
+// ---- the memory both see: the processor's streams reach this and nothing else ----
+uint32_t smmuRead(void *, uint32_t offset) {return load(gIcp->smmu + offset);}
+void smmuWrite(void *, uint32_t offset, uint32_t value) {store(gIcp->smmu + offset, value);}
+const ArmSmmu4KIo kIo = {nullptr, (size_t)SM8550_APPS_SMMU_SIZE,
+    [](void *, size_t offset, uint32_t *value) {*value = load(gIcp->smmu + offset); return 0;},
+    [](void *, size_t offset, uint64_t *value) {*value = *reinterpret_cast<volatile uint64_t *>(gIcp->smmu + offset); return 0;},
+    [](void *, size_t offset, uint32_t value) {store(gIcp->smmu + offset, value); return 0;},
+    [](void *, size_t offset, uint64_t value) {barrier(); *reinterpret_cast<volatile uint64_t *>(gIcp->smmu + offset) = value; barrier(); return 0;},
+    [](void *) {barrier(); return 0;}};
+bool allocate() {                                  // early, while there is memory in one piece
+    Icp &c = *gIcp;
+    const size_t bytes = IcpMemory + kTablePages * 4096;
+    c.memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, bytes, 0xffffff000ull);
+    if (!c.memory || c.memory->prepare() != kIOReturnSuccess) return false;
+    uint8_t *cached = static_cast<uint8_t *>(c.memory->getBytesNoCopy());
+    bzero(cached, bytes);
+    clean(cached, bytes);
+    IOByteCount length = 0;
+    c.pa = c.memory->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+    if (!c.pa || c.pa & 4095 || length < bytes) return false;
+    // From here on only through this uncached mapping.
+    return (c.va = const_cast<uint8_t *>(mapped(c.pa, bytes, kIOMapWriteCombineCache))) != nullptr;
+}
+int route() {
+    Icp &c = *gIcp;
+    static const uint8_t oas[6] = {32, 36, 40, 42, 44, 48};
+    if (!(c.smmu = mapped(SM8550_APPS_SMMU_BASE, SM8550_APPS_SMMU_SIZE))) return -ENOMEM;
+    AppsSmmuLock guard;
+    if (!guard.ready()) return -EBUSY;
+    const sm8550_apps_smmu_io io = {nullptr, smmuRead, smmuWrite};
+    int rc = sm8550_apps_smmu_pick(&io, kStreams, sizeof kStreams / sizeof *kStreams, &c.domain);
+    if (rc) return rc;
+    const unsigned code = c.domain.id2 >> 4 & 15;
+    if (code > 5) return -ENOTSUP;
+    c.range = {ICP_UNCACHED, c.pa, IcpMemory, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2};
+    c.config = {32, oas[code], c.pa + IcpMemory, IcpMemory / 4096};
+    if ((rc = ArmSmmu4KBuild(&c.config, &c.range, 1, reinterpret_cast<uint64_t *>(c.va + IcpMemory), kTablePages, &c.tables))) return -1000 - rc;
+    barrier();
+    c.context.lower = &c.config;
+    c.context.lower_tables = &c.tables;
+    c.context.id0 = c.domain.id0;
+    c.context.id2 = c.domain.id2;
+    c.context.asid = c.domain.asid;
+    ArmSmmu4KProgramResult result = {};
+    if ((rc = ArmSmmu4KProgramDisabledContext(&kIo, c.domain.bank, &c.context, 100000, &result))) return -2000 - rc;
+    if ((rc = sm8550_apps_smmu_route(&io, &c.domain))) return rc;
+    c.routed = true;
+    return 0;
+}
+void faults() {
+    Icp &c = *gIcp;
+    if (!c.routed) return;
+    const volatile uint8_t *bank = c.smmu + (c.domain.pages + c.domain.bank) * 4096;
+    c.fault = load(bank + 0x58) & 0xc00001fe;
+    c.faultAt = c.fault ? load(bank + 0x60) : 0;
+}
+
+// ---- the test ----
+const icp_io &wire() {
+    static const icp_io io = {nullptr, [](void *, uint32_t region, uint32_t offset) {return load(gIcp->window[region] + offset);},
+        [](void *, uint32_t region, uint32_t offset, uint32_t value) {store(gIcp->window[region] + offset, value);}, nap, note,
+        [](void *, const char *text) {
+            IOLog("[icp-log] %s\n", text);
+            Icp &c = *gIcp;
+            for (; *text && c.said + 3 < sizeof c.words; ++text) c.words[c.said++] = *text;
+            if (c.said + 3 < sizeof c.words) {c.words[c.said++] = ' '; c.words[c.said++] = '|';}
+        }, nullptr};
+    return io;
+}
+int test() {
+    Icp &c = *gIcp;
+    at(StepClocks, "the camera block's power and clocks");
+    int rc = camera_processor_on(&kCamera, &c.camera);
+    if (rc) return rc;
+    at(StepGate, "the gate of the camera's bus");
+    rc = icp_gate(reinterpret_cast<volatile uint32_t *>(c.top), true, nap, &c.gate[0]);
+    IOLog("[icp] gate %x: %d\n", c.gate[0], rc);
+    if (rc) return rc;
+    at(StepRegisters, "the processor's registers");
+    static const struct {uint32_t region, offset; const char *name;} looks[4] = {{IcpIrq, IcpIrqStatus, "interrupt status"}, {IcpIrq, IcpFault, "fault"},
+        {IcpCsr, ICP_GP(IcpGpVersion), "version"}, {IcpCsr, ICP_GP(IcpGpReady), "ready"}};
+    for (unsigned i = 0; i < 4; ++i) {
+        say(nullptr, looks[i].name);
+        c.registers[i] = load(c.window[looks[i].region] + looks[i].offset);
+        IOLog("[icp] it is %x\n", c.registers[i]);
+    }
+    at(StepSecure, "does the secure world know the firmware");
+    const ScmResult known = scm(QCOM_SCM_PAS_IS_SUPPORTED, qcom_scm_args(1, 0, 0, 0), kPas, 0, 0);
+    c.supported = known.x0 ? -1 : (int32_t)known.x1;
+    if (c.supported != 1) return -ENOTSUP;
+    if (c.level < 2) return 0;
+    at(StepMemory, "the memory both see");
+    if (!c.va) return -ENOMEM;
+    icp_io io = wire();
+    io.memory = reinterpret_cast<volatile uint32_t *>(c.va);
+    if ((rc = route())) return rc;
+    icp_prepare(&io);
+    barrier();
+    at(StepFirmware, "the firmware");
+    if ((rc = start())) return rc;
+    c.step = StepHello;
+    note(nullptr, "hello");
+    rc = icp_hello(&io, &c.state);
+    faults();
+    IOLog("[icp] hello: %d, step %d, ready %x, fault %x at %x, crash '%s'\n", rc, c.state.step, c.state.ready, c.fault, c.faultAt, c.state.crash);
+    const int32_t reached = c.step;
+    at(StepStop, "the processor stops");
+    c.stopped = stop();
+    if (rc) c.step = reached;
+    return rc;
+}
+void run(void *, wait_result_t) {
+    Icp &c = *gIcp;
+    unsigned wait = 60;
+    PE_parse_boot_argn("icp-delay", &wait, sizeof wait);
+    thread_set_thread_name(current_thread(), "icp-start");
+    while (native_gpu_addon_stage < 1) IOSleep(1000);
+    IOSleep(wait * 1000);
+    bool ok = (c.gcc = mapped(0x00100000, 0x27000)) && (c.cc = mapped(0x0adb0000, 0x40000)) && (c.top = mapped(ICP_TOP, 0x1000));
+    for (unsigned i = 0; ok && i < IcpRegions; ++i) ok = (c.window[i] = mapped(kWindows[i].base, kWindows[i].size)) != nullptr;
+    c.error = ok ? test() : -ENOMEM;
+    // A processor that could not be stopped keeps its clocks: without them the secure world might wait for it for ever.
+    if (!c.stopped) {
+        if (c.step >= StepGate) {
+            say(nullptr, "the gate closes");
+            const int rc = icp_gate(reinterpret_cast<volatile uint32_t *>(c.top), false, nap, &c.gate[1]);
+            IOLog("[icp] gate %x: %d\n", c.gate[1], rc);
+        }
+        say(nullptr, "the clocks go off");
+        camera_processor_off(&kCamera, &c.camera);
+    }
+    if (!c.error && !c.stopped) c.step = StepDone;
+    IOLog("[icp] end: step %d error %d, stop %d\n", c.step, c.error, c.stopped);
+    thread_terminate(current_thread());
+}
+}  // namespace
+
+extern "C" void asteroids_icp_probe(void) {
+    unsigned level = 0, camera = 0;
+    if (!PE_parse_boot_argn("icp", &level, sizeof level) || !level || level > 2 || gIcp) return;
+    if (PE_parse_boot_argn("camera", &camera, sizeof camera) && camera) {IOLog("[icp] not with camera=%u\n", camera); return;}
+    Icp *c = IOMallocType(Icp);
+    if (!c) return;
+    c->level = level;
+    __atomic_store_n(&gIcp, c, __ATOMIC_RELEASE);
+    if (level > 1 && !allocate()) c->va = nullptr;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(run, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+extern "C" int asteroids_icp_row(unsigned index, char *out, size_t cap) {
+    const Icp *c = __atomic_load_n(&gIcp, __ATOMIC_ACQUIRE);
+    if (!c) return 0;
+    const icp_state &s = c->state;
+    switch (index) {
+    case 0:
+        return snprintf(out, cap, "[icp] %u st=%d err=%d stop %d | clocks st=%d err=%d at %x: %x stopped %x gdsc %x gate %x %x | regs %x %x %x %x | secure: knows %d last %x | file %u KiB, %u parts, "
+                        "movable %u | streams %d bank %u fault %x at %x", c->level, c->step, c->error, c->stopped, c->camera.step, c->camera.error, c->camera.at, c->camera.value,
+                        c->camera.stopped, c->camera.gdsc, c->gate[0], c->gate[1], c->registers[0], c->registers[1], c->registers[2], c->registers[3], c->supported, c->scm, c->kib, c->segments, c->relocatable, c->routed,
+                        c->domain.bank, c->fault, c->faultAt);
+    case 1:
+        return snprintf(out, cap, "[icp] hello st=%d err=%d ready %x after %u ms, firmware %x | interface %x device %x processors %u hw %x %x %x %x result %x | irq %x pfault %x messages %u log %u odd %x",
+                        s.step, s.error, s.ready, s.waited, s.version, s.interface_version, s.device, s.processors, s.hardware[0], s.hardware[1], s.hardware[2], s.hardware[3], s.result, s.irq,
+                        s.fault, s.messages, s.logs, s.odd);
+    case 2: return snprintf(out, cap, "[icp] said %u: %s", s.logs, c->words);
+    case 3:
+        if (!s.error) return 0;
+        return snprintf(out, cap, "[icp] crash '%s' read %u gp %x %x %x %x %x %x %x %x %x %x %x %x", s.crash, s.taken, s.gp[0], s.gp[1], s.gp[2], s.gp[3], s.gp[4], s.gp[5], s.gp[6], s.gp[7], s.gp[8], s.gp[9],
+                        s.gp[10], s.gp[23]);
+    default: return 0;
+    }
+}

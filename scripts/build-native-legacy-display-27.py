@@ -719,6 +719,11 @@ compile_cpp(KITS / 'CameraService.cpp', board_dir / 'CameraService.o', ('-I', st
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_CameraService.cpp',
      board_dir / 'CameraService.o', board_dir / 'CameraService.late.o'])
 board_objects.append(board_dir / 'CameraService.late.o')
+# The image processor's start-up test (icp=N), only with its firmware at hand: UNIXNU_ICP_FIRMWARE (stage-video-firmware.py).
+if os.environ.get('UNIXNU_ICP_FIRMWARE'):
+    compile_c(KITS / 'IcpWire.c', board_dir / 'IcpWire.board.o', extra=('-I', str(KITS), '-Oz'))
+    compile_cpp(KITS / 'IcpProbe.cpp', board_dir / 'IcpProbe.o', ('-I', str(KITS), '-I', str(smmu4k), '-Oz'))
+    board_objects += [board_dir / 'IcpWire.board.o', board_dir / 'IcpProbe.o']
 print(f'VPU (QcomIris): {len(iris_objects)} objects' + (', with the encoder and its test' if encode_test else ', with the encoder' if encoder else ''))
 # The audio DSP firmware reader (sheng_fw_*, which AdspProbe uses): a VFS reader, so with kern_exec's BSD flags, as iPadOS 17's
 # boot progress kit builds it (build-boot-progress.py).

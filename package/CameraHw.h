@@ -106,6 +106,10 @@ int camera_expose(const struct camera_io *io, struct camera_state *s, uint32_t e
 enum {LensRest = 512, LensMost = 1023, LensNone = 0xffff};
 bool camera_lens(const struct camera_io *io, struct camera_state *s, uint32_t to);
 void camera_close(const struct camera_io *io, struct camera_state *s);
+/* Only what the block with the image processor (ICP) needs, and its own clock; for IcpProbe.cpp, never beside a camera in use. Needs ops and
+ * rails of the io, and the regions CameraGcc and CameraCc. */
+int camera_processor_on(const struct camera_io *io, struct camera_state *s);
+void camera_processor_off(const struct camera_io *io, struct camera_state *s);
 /* Log rows: 0 when index is past the last. */
 int camera_row(const struct camera_state *s, unsigned index, char *out, size_t cap);
 
