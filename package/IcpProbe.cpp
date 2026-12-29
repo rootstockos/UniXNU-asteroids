@@ -2,7 +2,7 @@
 // asteroids: the first start of the camera's image control processor (icp=N, off by default; docs/camera.md). It runs a signed firmware that
 // drives the two picture processors (IPE and BPS). This only asks whether it lives: 1 switches the block on, reads the processor's registers and
 // asks the secure world whether it knows the firmware; 2 also loads the firmware, starts it, says hello (IcpWire.c) and stops it again; 3 has
-// it send one small picture, made here, through BPS in between (IcpPicture.c). Once, icp-delay=N seconds (60) after the GPU, on a thread of its own, and only with camera=0: it shares the
+// it send one small picture, made here, through BPS in between (IcpPicture.c); 4 also one of a camera's size. Once, icp-delay=N seconds (60) after the GPU, on a thread of its own, and only with camera=0: it shares the
 // cameras' clocks and power, which CameraProbe.cpp would switch off under it.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -35,7 +35,7 @@ constexpr uint32_t kPas = 33, kLevel = 256;                       // the firmwar
 constexpr uint64_t kCarveout = 0x9eb00000, kCarveoutSize = 0x800000;   // outside the memory iOS has
 // Of the devicetree's pairs of stream ID and mask, each ID once.
 constexpr uint16_t kStreams[6] = {0x1840, 0x1860, 0x18c0, 0x18e0, 0x1820, 0x1900};
-constexpr uint32_t kTablePages = 8;
+constexpr uint32_t kTablePages = 24;
 constexpr size_t kShared = IcpMemory, kOrders = IcpOrders, kPixels = IcpPixels;
 constexpr struct {uint64_t base, size;} kWindows[IcpRegions] = {{0x0ac01000, 0x400}, {0x0ac01800, 0x400}, {0x0ac04000, 0x1000}};
 constexpr uint64_t kBps = 0x0ac2c000;
@@ -61,7 +61,7 @@ struct Icp {
     bool routed;
     struct camera_state camera;
     struct icp_state state;
-    struct icp_picture picture;
+    struct icp_picture picture[2];                 // the small one, the one of a camera's size
     uint32_t bps[4];
     char words[800];                               // what the firmware logged, for the boot log; with a picture only since it began
     size_t said;
@@ -314,14 +314,15 @@ int test() {
     IOLog("[icp] hello: %d, step %d, ready %x, fault %x at %x, crash '%s'\n", rc, c.state.step, c.state.ready, c.fault, c.faultAt, c.state.crash);
     if (!rc && c.level > 2) {
         c.step = StepPicture;
-        bzero(c.words, sizeof c.words);
-        c.said = 0;
         const auto memory = [&](size_t from) {return reinterpret_cast<volatile uint32_t *>(c.va + from);};
-        const struct icp_picture &p = c.picture;
-        rc = icp_picture(&io, &c.state, memory(kShared), memory(kShared + kOrders), &c.picture);
-        faults();
-        IOLog("[icp] picture: %d, step %d, answer %x result %x, %u of %u right, fault %x at %x\n", rc, p.step, p.answer, p.result, p.equal,
-              IcpPictureWidth * IcpPictureHeight, c.fault, c.faultAt);
+        for (unsigned i = 0; !rc && i + 2 < c.level; ++i) {
+            const struct icp_picture &p = c.picture[i];
+            bzero(c.words, sizeof c.words);
+            c.said = 0;
+            rc = icp_picture(&io, &c.state, memory(kShared), memory(kShared + kOrders), i ? &icp_full : &icp_small, &c.picture[i]);
+            faults();
+            IOLog("[icp] picture %u: %d, step %d, answer %x result %x, %u right, fault %x at %x\n", i, rc, p.step, p.answer, p.result, p.equal, c.fault, c.faultAt);
+        }
         if (rc) {
             say(nullptr, "what the picture processor says");
             const volatile uint8_t *bps = mapped(kBps, 0x1000);
@@ -362,7 +363,7 @@ void run(void *, wait_result_t) {
 
 extern "C" void asteroids_icp_probe(void) {
     unsigned level = 0, camera = 0;
-    if (!PE_parse_boot_argn("icp", &level, sizeof level) || !level || level > 3 || gIcp) return;
+    if (!PE_parse_boot_argn("icp", &level, sizeof level) || !level || level > 4 || gIcp) return;
     if (PE_parse_boot_argn("camera", &camera, sizeof camera) && camera) {IOLog("[icp] not with camera=%u\n", camera); return;}
     Icp *c = IOMallocType(Icp);
     if (!c) return;
@@ -376,8 +377,8 @@ extern "C" int asteroids_icp_row(unsigned index, char *out, size_t cap) {
     const Icp *c = __atomic_load_n(&gIcp, __ATOMIC_ACQUIRE);
     if (!c) return 0;
     const icp_state &s = c->state;
-    const struct icp_picture &p = c->picture;
-    if (index > 2 && c->level < 3) index += 2;                // no picture
+    if (index > 2 && c->level < 3) index += 3;                // no picture
+    else if (index > 4 && c->level < 4) ++index;              // no second one
     switch (index) {
     case 0:
         return snprintf(out, cap, "[icp] %u st=%d err=%d stop %d | clocks st=%d err=%d at %x: %x stopped %x gdsc %x gate %x %x | regs %x %x %x %x | secure: knows %d last %x | file %u KiB, %u parts, "
@@ -389,13 +390,17 @@ extern "C" int asteroids_icp_row(unsigned index, char *out, size_t cap) {
                         s.step, s.error, s.ready, s.waited, s.version, s.interface_version, s.device, s.processors, s.hardware[0], s.hardware[1], s.hardware[2], s.hardware[3], s.result, s.irq,
                         s.fault, s.messages, s.logs, s.odd);
     case 2: return snprintf(out, cap, "[icp] said %u: %.400s", s.logs, c->words);
-    case 3:
-        return snprintf(out, cap, "[icp] picture st=%d err=%d closed %d after %u ms | handle %x answer %x result %x wants %u and %u bytes | right %u of %u, written %u, apart %u, "
-                        "first %x is %x not %x, outside %u | bps %x %x %x %x", p.step, p.error, p.closed, p.waited, p.handle, p.answer, p.result, p.commands, p.scratch, p.equal,
-                        IcpPictureWidth * IcpPictureHeight, p.written, p.apart, p.first, p.got, p.want, p.outside, c->bps[0], c->bps[1], c->bps[2], c->bps[3]);
-    case 4: return snprintf(out, cap, "[icp] and: %s", c->said > 400 ? c->words + 400 : "");
-    case 5:
-        if (!s.error && !p.error) return 0;
+    case 3: return snprintf(out, cap, "[icp] and: %s", c->said > 400 ? c->words + 400 : "");
+    case 4:
+    case 5: {
+        const struct icp_picture &p = c->picture[index - 4];
+        const struct icp_shape &shape = index == 4 ? icp_small : icp_full;
+        return snprintf(out, cap, "[icp] picture %ux%u st=%d err=%d closed %d after %u ms | handle %x answer %x result %x wants %u and %u bytes | right %u of %u, written %u words, apart %u, "
+                        "first %x is %x not %x, outside %u | bps %x %x %x %x", shape.width, shape.height, p.step, p.error, p.closed, p.waited, p.handle, p.answer, p.result, p.commands, p.scratch, p.equal,
+                        shape.width * shape.height, p.written, p.apart, p.first, p.got, p.want, p.outside, c->bps[0], c->bps[1], c->bps[2], c->bps[3]);
+    }
+    case 6:
+        if (!s.error && !c->picture[0].error && !c->picture[1].error) return 0;
         return snprintf(out, cap, "[icp] crash '%s' read %u gp %x %x %x %x %x %x %x %x %x %x %x %x", s.crash, s.taken, s.gp[0], s.gp[1], s.gp[2], s.gp[3], s.gp[4], s.gp[5], s.gp[6], s.gp[7], s.gp[8], s.gp[9],
                         s.gp[10], s.gp[23]);
     default: return 0;

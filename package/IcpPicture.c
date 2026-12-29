@@ -3,7 +3,8 @@
 #include "IcpPicture.h"
 #include <string.h>
 
-enum {Width = IcpPictureWidth, Height = IcpPictureHeight, Stride = IcpPictureStride, Raw10 = 2 /* MIPI: four pixels in five bytes */};
+enum {Raw10 = 2 /* MIPI: four pixels in five bytes */, Piece = 64 /* pixels */, PieceWords = Piece * 5 / 4 / 4};
+const struct icp_shape icp_small = {320, 240}, icp_full = {4096, 3072};
 
 static void word(volatile uint32_t *memory, uint32_t at, uint32_t value) {memory[at / 4] = value;}
 static void half(volatile uint32_t *memory, uint32_t at, uint32_t value)
@@ -11,11 +12,13 @@ static void half(volatile uint32_t *memory, uint32_t at, uint32_t value)
     const unsigned shift = 8 * (at & 2);
     memory[at / 4] = (memory[at / 4] & ~(0xffffu << shift)) | value << shift;
 }
+static uint32_t stride(const struct icp_shape *shape) {return shape->width * 5 / 4;}
 /* Every value from 0 to 1023, no two rows or colours alike, and far from flat: a pixel that moves or is smoothed is found. */
 uint32_t icp_picture_pixel(uint32_t x, uint32_t y) {return (x * 37 + y * 101 + (x / 32 + y / 32) * 300) & 1023;}
-static void row_of(uint32_t y, uint8_t *to)
+static void piece_of(uint32_t x, uint32_t y, uint32_t *words)
 {
-    for (uint32_t x = 0; x < Width; x += 4, to += 5) {
+    uint8_t *to = (uint8_t *)words;
+    for (uint32_t end = x + Piece; x < end; x += 4, to += 5) {
         to[4] = 0;
         for (unsigned i = 0; i < 4; ++i) {
             const uint32_t v = icp_picture_pixel(x + i, y);
@@ -24,50 +27,58 @@ static void row_of(uint32_t y, uint8_t *to)
         }
     }
 }
-static uint32_t pixel_in(const uint8_t *row, uint32_t x)
+static uint32_t pixel_in(const uint32_t *words, uint32_t x)
 {
-    row += x / 4 * 5;
-    return (uint32_t)row[x & 3] << 2 | (row[4] >> 2 * (x & 3) & 3);
+    const uint8_t *piece = (const uint8_t *)words + x / 4 * 5;
+    return (uint32_t)piece[x & 3] << 2 | (piece[4] >> 2 * (x & 3) & 3);
 }
 
 /* What the picture is, in and out: of twelve images of 0x60 bytes the first two. */
-static void config(volatile uint32_t *orders)
+static void config(volatile uint32_t *orders, const struct icp_shape *shape)
 {
     for (unsigned i = 0; i < 2; ++i) {
         const uint32_t at = IcpAtConfig + i * 0x60;
         word(orders, at, Raw10);
-        word(orders, at + 4, Width);
-        word(orders, at + 8, Height);
-        word(orders, at + 0x40, Stride);
-        word(orders, at + 0x44, Height);
+        word(orders, at + 4, shape->width);
+        word(orders, at + 8, shape->height);
+        word(orders, at + 0x40, stride(shape));
+        word(orders, at + 0x44, shape->height);
     }
 }
-/* The strips: a head with one pass, then what the only strip covers. All ranges are first and last. */
-static void strips(volatile uint32_t *orders)
+/* The strips: a head with one pass, then what each strip covers, the right one first. All ranges are first and last. Without corrections the
+ * strips only touch. The widths are those of the maker's library, which are the same up to the rounding to whole fours. */
+static void strips(volatile uint32_t *orders, const struct icp_shape *shape)
 {
-    const uint32_t head = IcpAtStrips, pass = head + 8, strip = head + IcpStripsHead, pixels = Width * Height;
-    word(orders, head, 1 | 2 << 16);                             /* strips used, and room for */
+    const uint32_t head = IcpAtStrips, pass = head + 8, width = shape->width, lines = shape->height, pixels = width * lines;
+    const uint32_t count = (width + IcpStripWidth - 1) / IcpStripWidth, wide = (width + count) / (2 * count) * 2;
+    word(orders, head, count | (width / 248 + 1) << 16);         /* strips used, and the most it could be */
     word(orders, head + 4, 1);                                   /* passes */
-    half(orders, pass + 2, Height - 1);                          /* the lines read */
-    half(orders, pass + 4 * 2 + 2, Height - 1);                  /* and written: the full picture */
+    half(orders, pass + 2, lines - 1);                           /* the lines read */
+    half(orders, pass + 4 * 2 + 2, lines - 1);                   /* and written: the full picture */
     half(orders, pass + 4 * 3 + 2, 0xffff);                      /* statistics: none, as the maker's library says it */
     half(orders, pass + 4 * 4 + 2, 1);
     word(orders, pass + 0x2c + 4 * 12, 1);                       /* the cut before the full picture is written: all of it */
-    half(orders, pass + 0x2c + 4 * 12 + 6, Height - 1);
-    half(orders, pass + 0x190, 1);                               /* strips in this pass, and where: from the pass on */
+    half(orders, pass + 0x2c + 4 * 12 + 6, lines - 1);
+    half(orders, pass + 0x190, count);                           /* strips in this pass, and where: from the pass on */
     word(orders, pass + 0x194, IcpStripsHead - 8);
     word(orders, head + 0x1160, pixels);                         /* sums: read, written, and all */
     word(orders, head + 0x1188 + 4, pixels);
     word(orders, head + 0x1278, pixels);
     word(orders, head + 0x127c, 1);                              /* new */
-    half(orders, strip + 2, Width - 1);
-    half(orders, strip + 4 * 2 + 2, Width - 1);
-    half(orders, strip + 0x1c, 1 | 1 << 8);                      /* the first one and the last one */
-    word(orders, strip + 0x2c + 4 * 12, 1);
-    half(orders, strip + 0x2c + 4 * 12 + 6, Width - 1);
-    word(orders, strip + 0x1dc, 1);
-    word(orders, strip + 0x1e0, 1);
-    word(orders, strip + 0x2e8, pixels);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t strip = head + IcpStripsHead + (count - 1 - i) * IcpStripSize;
+        const uint32_t from = (i * wide + 3) & ~3u, last = i + 1 == count, to = last ? width : ((i + 1) * wide + 3) & ~3u;
+        half(orders, strip, from);
+        half(orders, strip + 2, to - 1);
+        half(orders, strip + 4 * 2, from);
+        half(orders, strip + 4 * 2 + 2, to - 1);
+        half(orders, strip + 0x1c, !i | last << 8);              /* the left one, the right one */
+        word(orders, strip + 0x2c + 4 * 12, 1);
+        half(orders, strip + 0x2c + 4 * 12 + 6, to - from - 1);
+        word(orders, strip + 0x1dc, !i);
+        word(orders, strip + 0x1e0, last);
+        word(orders, strip + 0x2e8, (to - from) * lines);
+    }
 }
 static void frame(volatile uint32_t *orders)
 {
@@ -83,45 +94,50 @@ static void frame(volatile uint32_t *orders)
     word(orders, set, ICP_PIXELS + IcpAtInput);
     word(orders, out, ICP_PIXELS + IcpAtOutput);
 }
-void icp_picture_prepare(volatile uint32_t *orders, volatile uint32_t *pixels)
+void icp_picture_prepare(volatile uint32_t *orders, volatile uint32_t *pixels, const struct icp_shape *shape)
 {
-    config(orders);
+    const uint32_t size = stride(shape) * shape->height;
+    for (uint32_t at = 0; at < IcpAtCommands; at += 4) word(orders, at, 0);      /* what the picture before left */
+    config(orders, shape);
     frame(orders);
-    strips(orders);
+    strips(orders, shape);
     /* All corrections are off (zero). The limits of the full picture: none, for brightness and colour. */
     word(orders, IcpAtSettings + 0x30c, 0x3fff);
     word(orders, IcpAtSettings + 0x314, 0x3fff);
     word(orders, IcpAtSettings + 0x3cc, 0x3f800000);             /* the smallest scale: 1.0 */
-    for (uint32_t y = 0; y < Height; ++y) {
-        uint32_t row[Stride / 4];
-        row_of(y, (uint8_t *)row);
-        for (uint32_t i = 0; i < Stride / 4; ++i) word(pixels, IcpAtInput + y * Stride + 4 * i, row[i]);
+    uint32_t at = IcpAtInput;
+    for (uint32_t y = 0; y < shape->height; ++y) for (uint32_t x = 0; x < shape->width; x += Piece) {
+        uint32_t piece[PieceWords];
+        piece_of(x, y, piece);
+        for (uint32_t i = 0; i < PieceWords; ++i, at += 4) word(pixels, at, piece[i]);
     }
-    for (uint32_t at = 0; at < IcpOutputRoom; at += 4) word(pixels, IcpAtOutput + at, IcpUntouched);
+    for (at = 0; at < size + IcpBehind; at += 4) word(pixels, IcpAtOutput + at, IcpUntouched);
 }
-static void compare(volatile uint32_t *pixels, struct icp_picture *p)
+static void compare(volatile uint32_t *pixels, const struct icp_shape *shape, struct icp_picture *p)
 {
+    uint32_t at = IcpAtOutput / 4;
     p->first = ~0u;
-    for (uint32_t y = 0; y < Height; ++y) {
-        uint32_t got[Stride / 4], want[Stride / 4], untouched[Stride / 4];
-        for (uint32_t i = 0; i < Stride / 4; ++i) {
-            got[i] = pixels[(IcpAtOutput + y * Stride) / 4 + i];
-            untouched[i] = IcpUntouched;
+    for (uint32_t y = 0; y < shape->height; ++y) for (uint32_t x = 0; x < shape->width; x += Piece) {
+        uint32_t got[PieceWords], want[PieceWords], wrong = 0;
+        piece_of(x, y, want);
+        for (uint32_t i = 0; i < PieceWords; ++i) {
+            got[i] = pixels[at++];
+            p->written += got[i] != IcpUntouched;
+            wrong |= got[i] ^ want[i];
         }
-        row_of(y, (uint8_t *)want);
-        for (uint32_t x = 0; x < Width; ++x) {
-            const uint32_t is = pixel_in((uint8_t *)got, x), should = pixel_in((uint8_t *)want, x), apart = is > should ? is - should : should - is;
-            p->written += is != pixel_in((uint8_t *)untouched, x);
+        if (!wrong) {p->equal += Piece; continue;}
+        for (uint32_t i = 0; i < Piece; ++i) {
+            const uint32_t is = pixel_in(got, i), should = pixel_in(want, i), apart = is > should ? is - should : should - is;
             p->equal += !apart;
             if (apart > p->apart) p->apart = apart;
             if (apart && p->first == ~0u) {
-                p->first = y << 16 | x;
+                p->first = y << 16 | (x + i);
                 p->got = is;
                 p->want = should;
             }
         }
     }
-    for (uint32_t at = IcpPictureSize; at < IcpOutputRoom; at += 4) p->outside += pixels[(IcpAtOutput + at) / 4] != IcpUntouched;
+    for (uint32_t i = 0; i < IcpBehind / 4; ++i) p->outside += pixels[at + i] != IcpUntouched;
 }
 
 /* One order for the session, and the answer to it. Its words from the result on go to what. */
@@ -146,7 +162,8 @@ static int step(const struct icp_io *io, struct icp_picture *p, int number, cons
     io->say(io->context, name);
     return number;
 }
-static int process(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, volatile uint32_t *pixels, struct icp_picture *p)
+static int process(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, volatile uint32_t *pixels,
+                   const struct icp_shape *shape, struct icp_picture *p)
 {
     uint32_t packet[64] = {0x1c, IcpCmdCreate, IcpBpsStream, 1}, wants[2];
     int rc;
@@ -169,17 +186,19 @@ static int process(const struct icp_io *io, struct icp_state *s, volatile uint32
     const uint32_t before = s->slept;
     rc = order(io, s, p, IcpBpsFrame, ICP_ORDERS + IcpAtFrame, NULL, 3000);
     p->waited = s->slept - before;
-    compare(pixels, p);                                          /* also after an error: how far did it get */
+    compare(pixels, shape, p);                                          /* also after an error: how far did it get */
     if (rc) return rc;
     step(io, p, IcpPictureCompare, "is it right");
-    return p->equal == Width * Height && !p->outside ? 0 : -74;
+    return p->equal == shape->width * shape->height && !p->outside ? 0 : -74;
 }
-int icp_picture(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, volatile uint32_t *pixels, struct icp_picture *p)
+int icp_picture(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, volatile uint32_t *pixels, const struct icp_shape *shape,
+                struct icp_picture *p)
 {
-    icp_picture_prepare(orders, pixels);
+    if (!shape->width || shape->width % Piece || shape->width / 248 + 1 > IcpStripsMost || stride(shape) * shape->height > IcpPictureMost) return p->error = -22;
+    icp_picture_prepare(orders, pixels, shape);
     p->closed = 1;
     io->write(io->context, IcpIrq, IcpIrqMask, IcpIrqMessage | IcpIrqBite);
-    p->error = process(io, s, orders, pixels, p);
+    p->error = process(io, s, orders, pixels, shape, p);
     if (p->error) {
         const int32_t hello = s->error;
         icp_fail(io, s, p->error);

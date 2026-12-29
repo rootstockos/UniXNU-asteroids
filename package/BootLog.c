@@ -1835,7 +1835,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // asteroids: the first start of the camera's image processor (IcpProbe.cpp, icp=N).
   if (&asteroids_icp_row) {
     char row[512];
-    for (unsigned i = 0; i < 6 && asteroids_icp_row(i, row, sizeof row) > 0; ++i) at = put(out, at, cap, row, sizeof row);
+    for (unsigned i = 0; i < 7 && asteroids_icp_row(i, row, sizeof row) > 0; ++i) at = put(out, at, cap, row, sizeof row);
   }
   // asteroids: the WiFi module on the WPSS (AsteroidsWifi.cpp, wifi=5): stage and error, interrupts and vectors seen, QRTR packets in/out,
   // DMA KiB used/peak, firmware files served|refused<<16, SMMU result, dropped packets, scans asked, networks, rounds/1024, start result,

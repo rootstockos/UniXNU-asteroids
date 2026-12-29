@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* One raw picture through the camera's picture processor BPS, by way of the image control processor's firmware (IcpWire.h has to have said
  * hello). In this phone BPS takes raw and gives raw: with all its corrections off the picture has to come out as it went in. The picture is made
- * here and small enough for one of the strips (at most 320 pixels wide) in which the hardware works. Where which number goes is a fact of the
- * interface of the firmware CICP.FW.7.0-00021, and of no other; no code is from there. */
+ * here. The hardware works in strips of at most 336 pixels: a small picture is one, a camera's (4096x3072) thirteen. Where which number goes is a
+ * fact of the interface of the firmware CICP.FW.7.0-00021, and of no other; no code is from there. */
 #ifndef ICP_PICTURE_H
 #define ICP_PICTURE_H
 #include "IcpWire.h"
@@ -13,14 +13,16 @@ extern "C" {
 /* Two more pieces of memory. The orders lie in the region the firmware shares with us, the picture where only the hardware looks. */
 #define ICP_ORDERS ICP_SHARED
 #define ICP_PIXELS 0x14c00000u
-enum {IcpOrders = 0x200000, IcpPixels = 0x100000};
-enum {IcpAtConfig = 0, IcpAtFrame = 0x1000, IcpAtSettings = 0x3000, IcpAtStrips = 0x4000, IcpAtPrograms = 0x6000, IcpAtCommands = 0x10000,
+enum {IcpOrders = 0x200000, IcpPixels = 0x2000000};
+enum {IcpAtConfig = 0, IcpAtFrame = 0x1000, IcpAtSettings = 0x3000, IcpAtStrips = 0x4000, IcpAtPrograms = 0xa000, IcpAtCommands = 0x10000,
       IcpCommandsSize = IcpOrders - IcpAtCommands /* it wants 1 MB, whatever the picture */};
-enum {IcpPictureWidth = 320, IcpPictureHeight = 240, IcpPictureStride = IcpPictureWidth * 5 / 4, IcpPictureSize = IcpPictureStride * IcpPictureHeight,
-      IcpAtInput = 0, IcpAtOutput = 0x20000, IcpOutputRoom = 0x20000, IcpAtScratch = 0x40000, IcpScratchSize = IcpPixels - IcpAtScratch,
-      IcpUntouched = 0xa5a5a5a5u};
+/* The largest picture is 0xf00000 bytes. Behind the one that comes out are 64 KB that have to stay as they are. */
+enum {IcpPictureMost = 0xf00000, IcpAtInput = 0, IcpAtOutput = 0xf10000, IcpBehind = 0x10000, IcpAtScratch = 0x1e20000,
+      IcpScratchSize = IcpPixels - IcpAtScratch, IcpUntouched = 0xa5a5a5a5u};
 enum {IcpConfigSize = 0x4e0, IcpFrameSize = 0x1650, IcpSettingsSize = 0x4fc, IcpStripsHead = 0x1280, IcpStripSize = 0x350,
-      IcpStripsSize = IcpStripsHead + 2 * IcpStripSize};
+      IcpStripWidth = 336, IcpStripsMost = 17};
+struct icp_shape {uint32_t width, height;};           /* whole 64s of pixels wide */
+extern const struct icp_shape icp_small, icp_full;
 
 enum {IcpCmdCreate = 0x1010008, IcpCmdDirect = 0x101000a, IcpCmdIndirect = 0x101000e, IcpMsgCreated = 0x1020008, IcpMsgDirect = 0x102000a,
       IcpMsgIndirect = 0x102000e};
@@ -32,13 +34,15 @@ struct icp_picture {
     uint32_t handle, answer, result;                  /* the last answer's error and result, both the firmware's own numbers */
     uint32_t commands, scratch;                       /* bytes it wants for its command lists and as scratch memory */
     uint32_t waited;                                  /* ms for the picture */
-    uint32_t written, equal, apart, first, got, want; /* pixels: not as we left them, as they should be, the largest distance; the first wrong one */
+    uint32_t written;                                 /* words that are not as we left them */
+    uint32_t equal, apart, first, got, want;          /* pixels: as they should be, the largest distance; the first wrong one */
     uint32_t outside;                                 /* words changed behind the picture */
 };
 /* orders and pixels: IcpOrders and IcpPixels bytes, uncached, seen by the hardware at ICP_ORDERS and ICP_PIXELS. */
-int icp_picture(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, volatile uint32_t *pixels, struct icp_picture *p);
+int icp_picture(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, volatile uint32_t *pixels, const struct icp_shape *shape,
+                struct icp_picture *p);
 /* For the tests: what the above writes, and a pixel of the picture. */
-void icp_picture_prepare(volatile uint32_t *orders, volatile uint32_t *pixels);
+void icp_picture_prepare(volatile uint32_t *orders, volatile uint32_t *pixels, const struct icp_shape *shape);
 uint32_t icp_picture_pixel(uint32_t x, uint32_t y);
 #ifdef __cplusplus
 }
