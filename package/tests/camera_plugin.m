@@ -24,6 +24,8 @@ static bool sought_;            /* the lens was sent somewhere since the start *
 static uint64_t rear_;      /* what the rear cameras were last exposed with */
 static _Atomic uint64_t number_, exposure_ = 32000, starts, stops, quiet, exposed;
 static _Atomic bool on;
+static _Atomic int pace_ = 8000;  /* microseconds until the next frame is there */
+static _Atomic uint64_t stamps_[8];     /* when the last frames were taken */
 static _Atomic int camera_ = -1, dead = -1, silent = -1, used[4], lens_ = 512, aim_ = 512, depth_;    /* the one that runs, one that does not start, one that gives nothing */
 static const struct { uint32_t width, height, line, colours; } shape[4] = { { 1600, 1200, 2000, 0 }, { 4096, 3072, 5120, 2 }, { 4080, 3072, 5104, 1 }, { 3280, 2464, 4112, 258 } };
 #undef IOServiceGetMatchingService
@@ -185,7 +187,7 @@ kern_return_t test_scalar(mach_port_t c, uint32_t sel, const uint64_t *in, uint3
         CHECK(n == 2 && *m == 5 && on, "next %u %u", n, *m);
         if (camera_ == silent) { usleep((useconds_t)in[1] * 1000); return kIOReturnTimeout; }
         if (quiet) { quiet--; usleep(20000); return quiet % 2 ? kIOReturnTimeout : kIOReturnError; }
-        usleep(8000);
+        usleep((useconds_t)pace_);
         {
             const int was = lens_;
             lens_ = aim_ > lens_ + 128 ? lens_ + 128 : aim_ < lens_ - 128 ? lens_ - 128 : aim_;
@@ -193,7 +195,7 @@ kern_return_t test_scalar(mach_port_t c, uint32_t sel, const uint64_t *in, uint3
             if (depth_ && camera_ == 2) sharpen(frames + (number_ + 1) % 3 * STEP);
             expose((int)((number_ + 1) % 3));
         }
-        number_++; out[0] = number_ % 3, out[1] = number_, out[2] = mach_absolute_time(), out[3] = exposure_; return 0;
+        number_++; out[0] = number_ % 3, out[1] = number_, out[2] = stamps_[number_ % 8] = mach_absolute_time(), out[3] = exposure_; return 0;
     }
     CHECK(0, "selector %u", sel); return kIOReturnBadArgument;
 }
@@ -260,7 +262,7 @@ int main(int argc, char **argv) {
             CHECK([get(o, @"VideoOutputConfigurations", 0)[@"Metadata"][@"SkyMaskConfiguration"][@"Width"] intValue] == 256, "defaults");
         }
         /* A preview from two cameras at a time, a pool each. */
-        static _Atomic int seen[3], wrong; static double level, corner[3], centre[3], zoomed[3]; static _Atomic int status[3], stable[3], ended[3], place[3]; static CMTime before[3];
+        static _Atomic int seen[3], wrong; static double level, corner[3], centre[3], zoomed[3]; static _Atomic int status[3], stable[3], ended[3], place[3], command, early; static CMTime before[3];
         static const uint32_t formats[] = { PICTURE_420F, PICTURE_420V, PICTURE_BGRA };
         void (^taker)(CVPixelBufferRef, CMTime) = nil;
         NSMutableArray *pools = [NSMutableArray array];
@@ -290,6 +292,8 @@ int main(int argc, char **argv) {
                 if (!i) show(b, zoomed[0] == 2);
                 if ([m[@"FocusPeakSumArray"] count] != 16 || !m[@"AFStatus"] || !m[@"AFStable"]) wrong++;
                 status[i] = [m[@"AFStatus"] intValue], stable[i] = [m[@"AFStable"] intValue], ended[i] = status[i] == 2 ? 0 : [m[@"FocusNowCommandID"] intValue], place[i] = [m[@"LogicalFocusLensPosition"] intValue];
+                /* The first frame that knows of a request is one of its search. */
+                if (!i && [m[@"FocusNowCommandID"] intValue] != command) { command = [m[@"FocusNowCommandID"] intValue]; early += command > 70 && status[0] != 2; }
                 seen[i]++;
             };
             void (^sample)(CMSampleBufferRef) = ^(CMSampleBufferRef b) { if (!CMGetAttachment(b, CFSTR("MetadataDictionary"), NULL)) wrong++; take(CMSampleBufferGetImageBuffer(b), CMSampleBufferGetPresentationTimeStamp(b)); };
@@ -314,10 +318,10 @@ int main(int argc, char **argv) {
         if (still) CFRelease(still);
         /* Until the photo's file is finished the preview gets every third frame, and all of them again after that or when it takes too long. */
 #define COUNTED(n) do { const int from = seen[0]; usleep(600000); n = seen[0] - from; } while (0)
-        int few, all, again; COUNTED(few); camera_photo_done(); COUNTED(all);
+        int few, all, again; pace_ = 33000; COUNTED(few); camera_photo_done(); COUNTED(all);
         set(a, @"StillImageCaptureNow", @{ @"SettingsID": @42 }); usleep(200000); COUNTED(again); CHECK(few > 1 && few * 3 < all * 2 && again * 3 < all * 2, "while a photo waits %d %d, after it %d", few, again, all);
         still = (CMSampleBufferRef)CMBufferQueueDequeueAndRetain(queue); CHECK(still, "second still"); if (still) CFRelease(still);
-        usleep(2000000); COUNTED(again); CHECK(again * 2 > all, "a photo that never ends %d of %d", again, all);
+        usleep(2000000); COUNTED(again); CHECK(again * 2 > all, "a photo that never ends %d of %d", again, all); pace_ = 8000;
         /* The camera falls silent and fails, then comes back. */
         quiet = 5; usleep(900000); int then = seen[0]; usleep(200000); CHECK(seen[0] > then, "after the silence %d %d", then, seen[0]);
         /* A video: one picture for the screen, the same for the file. */
@@ -370,8 +374,11 @@ int main(int argc, char **argv) {
         set(a, @"ContinuousAutoFocusNow", nil); UNTIL(abs(lens_ - 300) < 8 && status[0] == 1);
         set(a, @"ManualFocusNow", @255); UNTIL(lens_ == 960 && place[0] == 255); FRAMES(60); CHECK(lens_ == 960, "by hand %d", lens_);
         set(a, @"FocusNow", @{ @"LockAfterFocus": @NO, @"CommandID": @78 }); UNTIL(ended[0] == 78 && abs(lens_ - 300) < 8);
-        /* To another camera and back: the lens is where it was, and no search holds anything up. One nobody asked for holds up photos for a second at most. */
-        set(a, @"ContinuousAutoFocusNow", nil); FRAMES(20); set(a, @"ZoomFactor", @2); SHOWS(1, "2x for the focus"); FRAMES(20);
+        for (int i = 0; i < 12; i++) { usleep((useconds_t)(i * 5100 % 23000)); set(a, @"FocusNow", @{ @"LockAfterFocus": @NO, @"CommandID": @(80 + i) }); UNTIL(ended[0] == 80 + i); }
+        CHECK(!early, "%d of 14 searches ended with the frame before them", early);
+        /* To another camera and back: the lens is where it was, and no search holds anything up. One nobody asked for holds up photos for a second at most.
+         * Only a few frames there: what the other camera sees here is no scene, and after its own search it would pass on a wrong exposure. */
+        set(a, @"ContinuousAutoFocusNow", nil); FRAMES(20); set(a, @"ZoomFactor", @2); UNTIL(camera_ == 1); FRAMES(3);
         set(a, @"ZoomFactor", @1); SHOWS(2, "1x for the focus"); int moved = 0;
         for (int i = 0; i < 20; i++) { FRAMES(1); moved += abs(lens_ - 300) >= 8; }
         CHECK(moved <= 6 && status[0] == 1, "searches again after 2x: %d of 20 frames, status %d", moved, status[0]);
@@ -430,6 +437,14 @@ int main(int argc, char **argv) {
             open_ = 0;
         }
         usleep(200000); CHECK(handed >= 60 && !late, "%d of %d pictures after the stop", late, handed);
+        /* While a picture is handed over the next one is made ready, but only that one. */
+        static _Atomic int slow, ahead[3];
+        set(a, @"VideoOutputHandlers", @{ @"PrimaryScaler": @{ @"PixelBufferHandler": ^(CVPixelBufferRef p, CMTime t) { (void)p;
+            usleep(150000);
+            int newer = 0; for (int i = 0; i < 8; i++) newer += stamps_[i] && CMTimeCompare(CMClockMakeHostTimeFromSystemUnits(stamps_[i]), t) > 0;
+            ahead[MIN(newer, 2)]++; slow++; } } });
+        RUN(a, start); usleep(1500000); RUN(a, stop);
+        CHECK(slow > 5 && ahead[1] == slow, "one ahead %d times of %d, none %d", ahead[1], slow, ahead[0]);
         /* The preview as iOS's camera app asks for it: 12 million pixels. With a processor nearly all of them have to come from it, whatever the zoom up to twice. */
         CVPixelBufferPoolRef large = NULL;
         CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)@{ (__bridge id)kCVPixelBufferWidthKey: @4032, (__bridge id)kCVPixelBufferHeightKey: @3024,

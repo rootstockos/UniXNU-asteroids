@@ -301,8 +301,11 @@ makes the picture up to four times as large, or down to an eighth as large. What
   bright edges had black lines.
 - This phone's IPE has no white balance of its own.
 
-On the phone (2026-12-29) a picture of 4032x3024 takes 9 to 15 ms with both processors at 600 MHz, and 1941 of them in one run came without an error. The rear
-cameras' preview has 19 to 23 frames a second: the frame is made half as large (6 to 10 ms) and averaged (8 to 12 ms) by the CPU first, one after the other.
+On the phone (2026-12-29) a picture of 4032x3024 takes 9 to 15 ms with both processors at 600 MHz, and 1941 of them in one run came without an error. Before
+that the CPU makes the frame half as large (6 to 10 ms) and averages it (8 to 12 ms). One after the other that took longer than a frame lasts, and the rear
+cameras' preview had 19 to 23 frames a second. Now the next frame is made ready while the one before is drawn and handed over (`hand_over()` in
+`hal/CameraPlugIn.m`): 29 to 30 for the main camera and 29 for the ultrawide one, once iOS's own work after the start was done. In the first minute it was
+11 to 29 for the main camera and 16 to 23 for the tele one, which has not been measured later than that.
 
 ### The tests
 

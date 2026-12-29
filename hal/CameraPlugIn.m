@@ -156,6 +156,7 @@ void camera_log(const char *format, ...) {
     /* What iOS wants of the focus, until the thread takes it: a search, or a place (0 to 255, else -1); and whether it stays there then. */
     bool search, held;
     int place, command, taken;      /* the number of its last FocusNow, and of the last one the thread knows of; 0: none */
+    int told;                   /* what taken was when the frame that is being handed over was looked at */
     uint64_t sent, dropped, waited, turn;   /* turn: when it was started, among the others; pump.lock */
 }
 @end
@@ -475,7 +476,8 @@ static NSMutableDictionary *frame_metadata(CameraStream *s, NSDictionary *kind, 
     for (int i = 0; i < 16; i++) [sums addObject:sum];
     all[@"FocusPosition"] = all[@"CurrentFocusPosition"] = all[@"LogicalFocusLensPosition"] = place;
     all[@"AFStable"] = @(!busy), all[@"AFStatus"] = busy ? @2 : @1, all[@"FocusingMethod"] = @0, all[@"FocusPeakSumArray"] = sums;
-    if (s->taken) all[@"FocusNowCommandID"] = @(s->taken);
+    const int taken = frame ? s->told : s->taken;
+    if (taken) all[@"FocusNowCommandID"] = @(taken);
     /* The zoom that is already in the picture; iOS crops the rest. */
     if (near) all[@"ZoomFactor"] = all[@"SecondaryScalerZoomFactor"] = @2.0;
     return all;
@@ -501,7 +503,7 @@ static int camera_for(CameraStream *s, int now, const bool broken[Cameras]) {
 
 
 /* The picture processor makes the preview's pictures, if there is one and it can: not a photo, which has more pixels than the frame, and not while it
- * starts. Only the pump's thread comes here. */
+ * starts. Only hand_over()'s queue comes here. */
 static struct { uint64_t fed, pictures, refused; bool did; } processor;
 static bool processor_draw(const PictureTarget *t, const Frame *frame, PictureView view) {
     const PictureSource *in = &frame->picture;
@@ -757,6 +759,31 @@ static void deliver_all(CameraStream *s, const Frame *frame) {
     if (made) CVPixelBufferRelease(made);
 }
 
+/* A frame is drawn and handed over while the thread below already makes the next one ready: one after the other took longer than a frame lasts. One is on its
+ * way at a time. The picture in it is the older of the two in Calm, which the next frame only reads; whoever takes that memory away, or writes to it, waits. */
+static struct {
+    dispatch_queue_t queue;
+    dispatch_semaphore_t idle;
+} way;
+static void way_wait(void) {
+    dispatch_semaphore_wait(way.idle, DISPATCH_TIME_FOREVER);
+    dispatch_semaphore_signal(way.idle);
+}
+static void hand_over(NSArray<CameraStream *> *streams, const Frame *frame) {
+    dispatch_semaphore_wait(way.idle, DISPATCH_TIME_FOREVER);
+    const Frame one = *frame;
+    /* As they are now: a search that begins with the next frame has not ended with this one. */
+    NSMutableArray<NSNumber *> *told = [NSMutableArray arrayWithCapacity:streams.count];
+    for (CameraStream *s in streams) [told addObject:@(s->taken)];
+    dispatch_async(way.queue, ^{
+        @autoreleasepool {
+            [streams enumerateObjectsUsingBlock:^(CameraStream *s, NSUInteger i, __unused BOOL *stop) { s->told = told[i].intValue, deliver_all(s, &one); }];
+        }
+        dispatch_semaphore_signal(way.idle);
+    });
+    if (one.there && !one.picture.calm) way_wait();     /* it is drawn from the sensor's own frame, which is gone with the next one */
+}
+
 /* One thread for all streams: a frame, then everyone who wants it. It ends when no stream runs. */
 static struct {
     os_unfair_lock lock;
@@ -827,6 +854,7 @@ static void report(const Frame *frame, uint64_t number_now, uint32_t mean, const
     if (number_then && number_now < number_then + 60) return;
     double seconds = number_then ? CMTimeGetSeconds(CMTimeSubtract(frame->time, then)) : 0, took = 0;
     CVPixelBufferRef buffer = NULL;
+    way_wait();                 /* draw() is for one at a time */
     if (!CVPixelBufferCreate(NULL, 1440, 1080, PICTURE_420F, NULL, &buffer)) {
         CFTimeInterval before = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
         bool ok = draw(buffer, frame, true, PICTURE_ALL);
@@ -858,6 +886,7 @@ typedef struct {
     bool begun;
 } Running;
 static void running_end(Running *r) {
+    way_wait();
     free(r->calm.room), free(r->half);
     *r = (Running){ .camera = NoCamera };
 }
@@ -1162,7 +1191,11 @@ static void *pump_thread(__unused void *context) {
     static TintModel models[Cameras];
     static TintSeen seen, before;       /* the last picture; the last one of the camera before this one */
     static dispatch_once_t kept;
-    dispatch_once(&kept, ^{ tint_load(models); });
+    dispatch_once(&kept, ^{
+        tint_load(models);
+        way.queue = dispatch_queue_create("asteroids.camera.way", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        way.idle = dispatch_semaphore_create(1);
+    });
     uint64_t last = 0, judged = 0;
     __unused uint32_t mean = 0;
     Running run = { .camera = NoCamera };
@@ -1175,6 +1208,14 @@ static void *pump_thread(__unused void *context) {
             return a->turn > b->turn ? NSOrderedAscending : NSOrderedDescending;
         }];
         if (!streams.count) {
+            /* Without the lock: who takes the last picture may be stopping a stream. */
+            os_unfair_lock_unlock(&pump.lock);
+            way_wait();
+            os_unfair_lock_lock(&pump.lock);
+            if (pump.streams.count) {
+                os_unfair_lock_unlock(&pump.lock);
+                continue;
+            }
             pump.thread = false;
             /* Under the lock: the next thread starts the camera after this one has stopped it. */
             if (run.camera != NoCamera) IOConnectCallScalarMethod(service.port, AppleCameraStop, NULL, 0, NULL, NULL);
@@ -1293,7 +1334,7 @@ static void *pump_thread(__unused void *context) {
             for (CameraStream *s in streams) { os_unfair_lock_lock(&s->lock); s->search = false, s->taken = s->command; os_unfair_lock_unlock(&s->lock); }
             frame.time = CMClockGetTime(CMClockGetHostTimeClock());
         }
-        for (CameraStream *s in streams) deliver_all(s, &frame);
+        hand_over(streams, &frame);
     }
 }
 
