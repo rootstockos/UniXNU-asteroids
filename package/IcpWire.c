@@ -95,7 +95,7 @@ int icp_receive(const struct icp_io *io, unsigned ring, uint32_t *packet, uint32
     return (int)(words < cap ? words : cap);
 }
 
-static int fail(const struct icp_io *io, struct icp_state *s, int error)
+int icp_fail(const struct icp_io *io, struct icp_state *s, int error)
 {
     s->error = error;
     s->fault = io->read(io->context, IcpIrq, IcpFault);
@@ -136,8 +136,7 @@ static void read_log(const struct icp_io *io, struct icp_state *s)
         io->log(io->context, text);
     }
 }
-/* Until a message of this type comes: its words, or an error. */
-static int await(const struct icp_io *io, struct icp_state *s, uint32_t type, uint32_t *packet, uint32_t cap, unsigned ms)
+int icp_await(const struct icp_io *io, struct icp_state *s, uint32_t type, uint32_t *packet, uint32_t cap, unsigned ms)
 {
     for (unsigned waited = 0; waited <= ms; ++waited) {
         const uint32_t irq = io->read(io->context, IcpIrq, IcpIrqStatus);
@@ -157,9 +156,11 @@ static int await(const struct icp_io *io, struct icp_state *s, uint32_t type, ui
         if (irq & IcpIrqBite) {                                  /* the firmware hangs */
             io->write(io->context, IcpWatchdog, IcpDogControl, 0);
             io->write(io->context, IcpWatchdog, IcpDogClear, 1);
+            ++s->bites;
             return -5;
         }
         io->sleep(io->context, 1);
+        ++s->slept;
     }
     return -60;
 }
@@ -182,8 +183,8 @@ int icp_hello(const struct icp_io *io, struct icp_state *s)
     io->write(io->context, IcpCsr, ICP_GP(IcpGpRequest), 1);
     io->say(io->context, "has it begun");
     while ((s->ready = io->read(io->context, IcpCsr, ICP_GP(IcpGpReady))) != 1) {
-        if (s->ready == 2) return fail(io, s, -5);               /* it says no */
-        if (s->waited >= 1500) return fail(io, s, -60);
+        if (s->ready == 2) return icp_fail(io, s, -5);               /* it says no */
+        if (s->waited >= 1500) return icp_fail(io, s, -60);
         io->sleep(io->context, 1);
         ++s->waited;
     }
@@ -193,10 +194,10 @@ int icp_hello(const struct icp_io *io, struct icp_state *s)
 
     step(io, s, IcpStepInit, "the first message");
     const uint32_t init[2] = {sizeof init, IcpCmdInit};
-    if ((rc = icp_send(io, init)) || (rc = await(io, s, IcpMsgInitDone, packet, 64, 5000)) < 0) return fail(io, s, rc);
-    if (rc < 3) return fail(io, s, -71);
+    if ((rc = icp_send(io, init)) || (rc = icp_await(io, s, IcpMsgInitDone, packet, 64, 5000)) < 0) return icp_fail(io, s, rc);
+    if (rc < 3) return icp_fail(io, s, -71);
     s->result = packet[2];
-    if (s->result) return fail(io, s, -5);
+    if (s->result) return icp_fail(io, s, -5);
     if (rc >= 12 && packet[3]) {                                 /* one property: its number, then what the hardware is */
         s->interface_version = packet[5];
         s->device = packet[6];
@@ -207,8 +208,8 @@ int icp_hello(const struct icp_io *io, struct icp_state *s)
     step(io, s, IcpStepPing, "a ping");
     const uint32_t log[6] = {sizeof log, IcpCmdProperty, 1, IcpPropertyLog, IcpLogHigh | IcpLogError | IcpLogFatal, IcpLogToRing};
     const uint32_t ping[4] = {sizeof ping, IcpCmdPing, (uint32_t)ICP_PING, (uint32_t)(ICP_PING >> 32)};
-    if ((rc = icp_send(io, log)) || (rc = icp_send(io, ping)) || (rc = await(io, s, IcpMsgPingAck, packet, 64, 1000)) < 0) return fail(io, s, rc);
-    if (rc < 4 || packet[2] != ping[2] || packet[3] != ping[3]) return fail(io, s, -71);
+    if ((rc = icp_send(io, log)) || (rc = icp_send(io, ping)) || (rc = icp_await(io, s, IcpMsgPingAck, packet, 64, 1000)) < 0) return icp_fail(io, s, rc);
+    if (rc < 4 || packet[2] != ping[2] || packet[3] != ping[3]) return icp_fail(io, s, -71);
     read_log(io, s);
     io->write(io->context, IcpIrq, IcpIrqMask, 0);
     s->step = IcpStepAnswered;

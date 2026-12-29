@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* IcpWire.c against a stand-in for the image processor's firmware, which finds everything as the real one has to: through the addresses in the
+/* IcpWire.c and IcpPicture.c against a stand-in for the image processor's firmware, which finds everything as the real one has to: through the addresses in the
  * registers. */
-#include "IcpWire.h"
+#include "IcpPicture.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,10 +10,13 @@ static unsigned checks;
 #define CHECK(x) do {++checks; if (!(x)) {printf("icp: line %d: %s\n", __LINE__, #x); exit(1);}} while (0)
 
 enum mode {Good, Silent, Refuses, InitFails, NoInit, WrongPing, BadSize, BadIndex, Bites, Stray, LongLog, Modes};
+enum fault {Fine, NoSession, ConfigFails, WantsMuch, FrameFails, NoPicture, PictureBites, OnePixel, OneLess, Overruns, WrongAnswer, StaysOpen};
 static struct {
     enum mode mode;
     uint32_t memory[IcpMemory / 4], gp[IcpGps], mask, raw, pending, cleared, slept, lines, dog[2];
     char line[200];
+    enum fault fault;
+    uint32_t orders[IcpOrders / 4], pixels[IcpPixels / 4], open, wants, steps;
 } f;
 
 static uint32_t *seen(uint32_t iova) {CHECK(iova >= ICP_UNCACHED && iova < ICP_UNCACHED + IcpMemory && !(iova & 3)); return &f.memory[(iova - ICP_UNCACHED) / 4];}
@@ -42,6 +45,74 @@ static void say_log(const char *text)
     packet[0] = (6 + ((uint32_t)strlen(text) + 4) / 4) * 4;
     put(2, packet, packet[0] / 4);
 }
+/* The addresses in the orders: whole, and inside what the hardware reaches. */
+static uint32_t *reach(uint32_t iova, uint32_t size)
+{
+    CHECK(!(iova & 3) && size);
+    if (iova >= ICP_PIXELS) {CHECK(iova + size <= ICP_PIXELS + IcpPixels); return &f.pixels[(iova - ICP_PIXELS) / 4];}
+    CHECK(iova >= ICP_ORDERS && iova + size <= ICP_ORDERS + IcpOrders);
+    return &f.orders[(iova - ICP_ORDERS) / 4];
+}
+static uint32_t half_at(const uint32_t *at, uint32_t offset) {return at[offset / 4] >> 8 * (offset & 2) & 0xffff;}
+static void picture(const uint32_t *order)
+{
+    const uint32_t *frame = reach(order[9], IcpFrameSize), *settings = reach(frame[6], IcpSettingsSize), *strips = reach(frame[7], IcpStripsSize);
+    const uint32_t *programs = reach(frame[8], 8);
+    CHECK(frame[0] == 1 && frame[1] && frame[5] == f.wants && frame[0x30 / 4] == 1 && !programs[1]);
+    reach(frame[4], frame[5]);
+    for (unsigned i = 0; i < IcpSettingsSize / 4; ++i) CHECK(!settings[i] || i == 0x30c / 4 || i == 0x314 / 4 || i == 0x3cc / 4);
+    CHECK(half_at(strips, 0) == 1 && half_at(strips, 2) == 2 && strips[1] == 1);
+    const uint32_t *pass = strips + 2, *strip = pass + pass[0x194 / 4] / 4;
+    CHECK(strip == strips + IcpStripsHead / 4 && half_at(pass, 0x190) == 1);
+    CHECK(half_at(pass, 2) == 239 && half_at(pass, 10) == 239 && half_at(strip, 2) == 319 && half_at(strip, 10) == 319 && strip[0x1c / 4] == 0x101);
+    CHECK(pass[0x5c / 4] == 1 && half_at(pass, 0x62) == 239 && strip[0x5c / 4] == 1 && half_at(strip, 0x62) == 319);
+    const uint32_t *set = frame + 0x34 / 4;
+    for (unsigned i = 0; i < 60; ++i) CHECK(!set[i] || i == 0 || i == 5 || i == 55);
+    const uint8_t *from = (uint8_t *)reach(set[0], 400 * 240);
+    uint8_t *to = (uint8_t *)reach(set[5], 400 * 240);
+    reach(set[55], 0x8000);
+    /* 0 to 1023 in public MIPI order: the high bits of four pixels, then their low ones */
+    for (uint32_t x = 0; x < 8; ++x) CHECK((uint32_t)(from[400 + x / 4 * 5 + x % 4] << 2 | (from[400 + x / 4 * 5 + 4] >> 2 * (x % 4) & 3)) == icp_picture_pixel(x, 1));
+    memcpy(to, from, 400 * (f.fault == OneLess ? 239 : 240));
+    if (f.fault == OnePixel) to[400 * 7 + 5] ^= 4;               /* row 7, pixel 4: 16 off */
+    if (f.fault == Overruns) to[400 * 240] ^= 1;
+}
+static void session(uint32_t *p)
+{
+    if (p[1] == IcpCmdCreate) {
+        CHECK(p[0] == 0x1c && p[2] == 1 && !f.open);
+        const uint32_t ack[8] = {32, IcpMsgCreated, f.fault == NoSession ? 2 : 0, 0x77, p[3], p[4], p[5], p[6]};
+        f.open = f.fault != NoSession;
+        put(1, ack, 8);
+        return;
+    }
+    CHECK(f.open && p[7] == 1 && p[8] == 0x77 && p[2] == p[3]);
+    uint32_t ack[12] = {0x30, p[1] == IcpCmdDirect ? IcpMsgDirect : IcpMsgIndirect, p[2], p[3], p[4], p[5], p[6]};
+    if (p[2] == IcpBpsConfig) {
+        const uint32_t *c = reach(p[9], IcpConfigSize);
+        CHECK(p[0] == 0x28 && p[1] == IcpCmdIndirect && f.steps++ == 0);
+        for (unsigned i = 0; i < IcpConfigSize / 4; ++i) {
+            const uint32_t n = i % 24, want = i >= 48 ? 0 : n == 0 ? 2 : n == 1 ? 320 : n == 2 ? 240 : n == 16 ? 400 : n == 17 ? 240 : 0;
+            CHECK(c[i] == want);
+        }
+        f.wants = f.fault == WantsMuch ? IcpOrders : 0x100000;      /* as on the phone */
+        ack[8] = f.fault == ConfigFails ? 6 : 0;
+        ack[9] = f.wants;
+        ack[10] = 0x8000;
+    } else if (p[2] == IcpBpsFrame) {
+        CHECK(p[0] == 0x28 && p[1] == IcpCmdIndirect && f.steps++ == 1);
+        if (f.fault == NoPicture) return;
+        if (f.fault == PictureBites) {f.pending |= IcpIrqBite; return;}
+        if (f.fault == FrameFails) ack[7] = 11;
+        else picture(p);
+        if (f.fault == WrongAnswer) ack[3] ^= 1;
+    } else {
+        CHECK(p[2] == IcpBpsDestroy && p[0] == 0x2c && p[1] == IcpCmdDirect);
+        f.open = 0;
+        ack[8] = f.fault == StaysOpen;
+    }
+    put(1, ack, 12);
+}
 static void doorbell(void)
 {
     uint32_t *h = header(0), *from = seen(h[0x7c / 4]);
@@ -64,6 +135,8 @@ static void doorbell(void)
             else if (f.mode != NoInit) put(1, done, 13);
         } else if (p[1] == 0x10003) {
             CHECK(p[0] == 24 && p[2] == 1 && p[3] == 1 && p[4] == 0x1c && p[5] == 1);
+        } else if (p[1] >> 24) {
+            session(p);
         } else {
             CHECK(p[1] == 0x10005 && p[0] == 16);
             p[1] = 0x20006;
@@ -128,6 +201,42 @@ static struct icp_state run(enum mode mode, int expected)
     icp_prepare(&io);
     CHECK(icp_hello(&io, &s) == expected && s.error == expected);
     return s;
+}
+static struct icp_picture take(enum fault fault, int expected, int step)
+{
+    struct icp_picture p = {0};
+    struct icp_state s = run(Good, 0);
+    f.fault = fault;
+    CHECK(icp_picture(&io, &s, f.orders, f.pixels, &p) == expected && p.error == expected && p.step == step && !s.error && !f.mask);
+    return p;
+}
+static void pictures(void)
+{
+    const uint32_t all = 320 * 240;
+    uint32_t seen_values = 0, same = 0;
+    static uint8_t value[1024];
+    for (uint32_t y = 0; y < 240; ++y) for (uint32_t x = 0; x < 320; ++x) {
+        const uint32_t v = icp_picture_pixel(x, y);
+        CHECK(v < 1024);
+        seen_values += !value[v]++;
+        same += x && v == icp_picture_pixel(x - 1, y);
+        same += y && v == icp_picture_pixel(x, y - 1);
+    }
+    CHECK(seen_values == 1024 && !same);
+    struct icp_picture p = take(Fine, 0, IcpPictureDone);
+    CHECK(p.handle == 0x77 && p.commands == 0x100000 && p.scratch == 0x8000 && p.equal == all && !p.apart && !p.outside && !p.closed && p.first == ~0u && !f.open);
+    CHECK(p.written > all * 9 / 10);                             /* a few are as we left them by chance */
+    p = take(NoSession, -5, IcpPictureSession);      CHECK(p.answer == 2 && !p.handle && p.closed == 1 && !f.steps);
+    p = take(ConfigFails, -5, IcpPictureConfig);     CHECK(p.result == 6 && !p.closed && !f.open && f.steps == 1);
+    p = take(WantsMuch, -12, IcpPictureConfig);      CHECK(p.commands == IcpOrders && !f.open && f.steps == 1);
+    p = take(FrameFails, -5, IcpPictureFrame);       CHECK(p.answer == 11 && !p.written && !p.closed && !f.open);
+    p = take(NoPicture, -60, IcpPictureFrame);       CHECK(!p.written && p.closed == 1 && p.waited >= 3000 && f.open);
+    p = take(PictureBites, -5, IcpPictureFrame);     CHECK(p.closed == 1 && f.dog[1] == 2);
+    p = take(OnePixel, -74, IcpPictureCompare);      CHECK(p.equal == all - 1 && p.first == (7 << 16 | 4) && p.apart == 16 && !p.closed);
+    p = take(OneLess, -74, IcpPictureCompare);       CHECK(p.first == 239 << 16 && p.equal < all);
+    p = take(Overruns, -74, IcpPictureCompare);      CHECK(p.equal == all && p.outside == 1);
+    p = take(WrongAnswer, -71, IcpPictureFrame);     CHECK(p.equal == all && !p.closed);
+    p = take(StaysOpen, 0, IcpPictureClose);         CHECK(p.closed == -5 && p.equal == all);
 }
 static void rings(void)      /* any sizes, many times around the ring */
 {
@@ -194,6 +303,7 @@ int main(void)
     s = run(Bites, -5);       CHECK(!strcmp(s.crash, "assert in icp.c ") && f.dog[0] == 1 && f.dog[1] == 2);
     s = run(Stray, 0);        CHECK(s.odd == 0x20008 && s.messages == 3);
     s = run(LongLog, 0);      CHECK(f.lines == 101 && s.logs == 101 && strlen(f.line) == 159);
+    pictures();
     rings();
     full();
     gate();
