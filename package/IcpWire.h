@@ -77,6 +77,7 @@ struct icp_state {
     uint32_t irq, fault, messages, logs, odd;         /* interrupt bits seen; packets; the type of the last one nobody asked for */
     uint32_t taken;                                   /* at an error: how many words of our commands it has read */
     uint32_t gp[IcpGps];                              /* at an error */
+    uint32_t slept, bites;                            /* ms waited for answers in all; the firmware's watchdog */
     char crash[96];
 };
 /* Fills the memory (all zero before). */
@@ -88,6 +89,10 @@ int icp_gate(volatile uint32_t *at, bool open, void (*sleep)(void *context, unsi
 /* For the tests: a packet into the ring of commands; the next one out of another ring: its words, 0 none, or an error. */
 int icp_send(const struct icp_io *io, const uint32_t *packet);
 int icp_receive(const struct icp_io *io, unsigned ring, uint32_t *packet, uint32_t cap);
+/* For IcpPicture.c: until a message of this type comes, with the interrupt of messages on: its words, or an error. And after an error: what the
+ * firmware left behind, into the state. */
+int icp_await(const struct icp_io *io, struct icp_state *s, uint32_t type, uint32_t *packet, uint32_t cap, unsigned ms);
+int icp_fail(const struct icp_io *io, struct icp_state *s, int error);
 #ifdef __cplusplus
 }
 #endif

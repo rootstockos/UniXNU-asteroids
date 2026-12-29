@@ -1,0 +1,46 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* One raw picture through the camera's picture processor BPS, by way of the image control processor's firmware (IcpWire.h has to have said
+ * hello). In this phone BPS takes raw and gives raw: with all its corrections off the picture has to come out as it went in. The picture is made
+ * here and small enough for one of the strips (at most 320 pixels wide) in which the hardware works. Where which number goes is a fact of the
+ * interface of the firmware CICP.FW.7.0-00021, and of no other; no code is from there. */
+#ifndef ICP_PICTURE_H
+#define ICP_PICTURE_H
+#include "IcpWire.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Two more pieces of memory. The orders lie in the region the firmware shares with us, the picture where only the hardware looks. */
+#define ICP_ORDERS ICP_SHARED
+#define ICP_PIXELS 0x14c00000u
+enum {IcpOrders = 0x200000, IcpPixels = 0x100000};
+enum {IcpAtConfig = 0, IcpAtFrame = 0x1000, IcpAtSettings = 0x3000, IcpAtStrips = 0x4000, IcpAtPrograms = 0x6000, IcpAtCommands = 0x10000,
+      IcpCommandsSize = IcpOrders - IcpAtCommands /* it wants 1 MB, whatever the picture */};
+enum {IcpPictureWidth = 320, IcpPictureHeight = 240, IcpPictureStride = IcpPictureWidth * 5 / 4, IcpPictureSize = IcpPictureStride * IcpPictureHeight,
+      IcpAtInput = 0, IcpAtOutput = 0x20000, IcpOutputRoom = 0x20000, IcpAtScratch = 0x40000, IcpScratchSize = IcpPixels - IcpAtScratch,
+      IcpUntouched = 0xa5a5a5a5u};
+enum {IcpConfigSize = 0x4e0, IcpFrameSize = 0x1650, IcpSettingsSize = 0x4fc, IcpStripsHead = 0x1280, IcpStripSize = 0x350,
+      IcpStripsSize = IcpStripsHead + 2 * IcpStripSize};
+
+enum {IcpCmdCreate = 0x1010008, IcpCmdDirect = 0x101000a, IcpCmdIndirect = 0x101000e, IcpMsgCreated = 0x1020008, IcpMsgDirect = 0x102000a,
+      IcpMsgIndirect = 0x102000e};
+enum {IcpBpsConfig = 1, IcpBpsFrame = 2, IcpBpsDestroy = 4, IcpBpsStream = 1 /* not in real time */};
+
+enum icp_picture_step {IcpPictureNone, IcpPictureSession, IcpPictureConfig, IcpPictureFrame, IcpPictureCompare, IcpPictureClose, IcpPictureDone};
+struct icp_picture {
+    int32_t step, error, closed;                      /* the step reached or failed; how the session ended, 0 good, 1 there was none */
+    uint32_t handle, answer, result;                  /* the last answer's error and result, both the firmware's own numbers */
+    uint32_t commands, scratch;                       /* bytes it wants for its command lists and as scratch memory */
+    uint32_t waited;                                  /* ms for the picture */
+    uint32_t written, equal, apart, first, got, want; /* pixels: not as we left them, as they should be, the largest distance; the first wrong one */
+    uint32_t outside;                                 /* words changed behind the picture */
+};
+/* orders and pixels: IcpOrders and IcpPixels bytes, uncached, seen by the hardware at ICP_ORDERS and ICP_PIXELS. */
+int icp_picture(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, volatile uint32_t *pixels, struct icp_picture *p);
+/* For the tests: what the above writes, and a pixel of the picture. */
+void icp_picture_prepare(volatile uint32_t *orders, volatile uint32_t *pixels);
+uint32_t icp_picture_pixel(uint32_t x, uint32_t y);
+#ifdef __cplusplus
+}
+#endif
+#endif
