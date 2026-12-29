@@ -459,6 +459,58 @@ static __attribute__((unused)) void picture_rows(const PictureSource *in, const 
     }
 }
 
+/* --- the same through the camera's picture processor (package/CameraService.h, AppleCameraDraw) --- */
+/* Rows [from, to), even ones, as it takes them: 12 bits in 16, red first, without black. The gains are in it already, and white is clipped as above:
+ * the processor could not do that before its first matrix. */
+static __attribute__((unused)) void picture_feed(const PictureSource *in, const PictureLook *look, uint16_t *out, uint32_t from, uint32_t to) {
+    uint16_t line[PICTURE_MAX_SENSOR];
+    const float lift = look->lift > 0 ? look->lift : 1;
+    const int red = (int)(look->red * lift + .5f), blue = (int)(look->blue * lift + .5f), green = (int)(256 * lift + .5f), black = PICTURE_BLACK * 16, most = 959 * 16;
+    if (in->width > PICTURE_MAX_SENSOR) return;
+    for (uint32_t y = from; y < to && y < in->height; y++) {
+        const uint16_t *v = in->calm ? in->calm + (size_t)y * in->width : line;
+        uint16_t *to_row = out + (size_t)y * in->width;
+        const int even = y & 1 ? green : red, odd = y & 1 ? blue : green;
+        if (!in->calm) {
+            picture_unpack(in->raw + (size_t)y * in->stride, line, in->width);
+            for (uint32_t x = 0; x < in->width; x++) line[x] = (uint16_t)(line[x] << 4);
+        }
+        for (uint32_t x = 0; x + 2 <= in->width; x += 2) {
+            int a = ((v[x] - black) * even) >> 8, b = ((v[x + 1] - black) * odd) >> 8;
+            a = a < 0 ? 0 : a > most ? most : a, b = b < 0 ? 0 : b > most ? most : b;
+            to_row[x] = (uint16_t)((a + 2) >> 2), to_row[x + 1] = (uint16_t)((b + 2) >> 2);
+        }
+    }
+}
+/* What of the picture picture_rows() shows, in 1/256 of a value. False: the processor cannot do that. It makes pictures an eighth to four times as large,
+ * and does not go beyond the edges. */
+typedef struct { uint32_t left, top, across, down; } PicturePart;
+static __attribute__((unused)) bool picture_part(const PictureSource *in, PictureView view, uint32_t w, uint32_t h, PicturePart *part) {
+    const float columns = (float)(in->width - 1), rows = (float)(in->height - 1);
+    if (!w || !h || (w | h) & 1 || in->width < 64 || in->height < 48 || !(view.zoom > .5f)) return false;
+    float cw = columns, ch = rows;
+    if (cw * (float)h > ch * (float)w) cw = ch * (float)w / (float)h; else ch = cw * (float)h / (float)w;
+    cw /= view.zoom, ch /= view.zoom;
+    if (fabsf(cw - (float)w) < 1) cw = (float)w, ch = (float)h;          /* both ways larger or both smaller, never one of each */
+    if (cw * 4 < (float)w || ch * 4 < (float)h || cw > (float)w * 8 || ch > (float)h * 8 || cw < 64 || ch < 48 || cw > columns || ch > rows) return false;
+    /* Its values are windows of 2x2, whose middle is half a value further. */
+    float left = (columns - cw) / 2 + view.right + .5f, top = (rows - ch) / 2 + view.down + .5f;
+    const float right = (float)in->width - cw, bottom = (float)in->height - ch;
+    if (!(left > -2 && top > -2 && left < right + 2 && top < bottom + 2)) return false;
+    left = left < 0 ? 0 : left > right ? right : left, top = top < 0 ? 0 : top > bottom ? bottom : top;
+    *part = (PicturePart){ (uint32_t)(left * 256), (uint32_t)(top * 256), (uint32_t)(cw * 256), (uint32_t)(ch * 256) };
+    return true;
+}
+/* The matrix that pulls the colours apart, with the 273/256 behind it, and the one to brightness and colour, both in 1/1024. */
+#define PICTURE_APART { { 1749, -503, -154 }, { -316, 1638, -230 }, { -111, -589, 1792 } }
+static __attribute__((unused)) void picture_matrix(const PictureTarget *out, int16_t by[3][3], int16_t add[3]) {
+    const PictureColors m = picture_colors(out);
+    const int all[3][3] = { { m.yr, m.yg, m.yb }, { m.ur, m.ug, m.ub }, { m.vr, m.vg, m.vb } };
+    for (int i = 0; i < 3; i++) for (int k = 0; k < 3; k++) by[i][k] = (int16_t)((all[i][k] + 2) >> 2);
+    by[1][2] = (int16_t)(-by[1][0] - by[1][1]), by[2][0] = (int16_t)(-by[2][1] - by[2][2]);      /* grey stays grey */
+    add[0] = (int16_t)m.y0, add[1] = add[2] = 512;
+}
+
 /* One colour everywhere: for a camera this phone's driver does not have yet. */
 static inline void picture_plain(const PictureTarget *out) {
     bool ten = out->format == PICTURE_X420 || out->format == PICTURE_XF20;

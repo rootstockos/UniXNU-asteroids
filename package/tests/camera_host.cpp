@@ -46,6 +46,12 @@ bool PE_parse_boot_argn(const char *name, void *value, size_t) {
     *(unsigned *)value = is.level;
     return true;
 }
+static unsigned joined;                                // the image processor joined the clocks this many times; it has to leave before they go off
+static bool beside;
+static bool controllerOn();
+void asteroids_icp_join(void) {CHECK(controllerOn()); ++joined; beside = true;}
+void asteroids_icp_leave(void) {CHECK(!beside || controllerOn()); beside = false;}
+int asteroids_icp_draw(const struct asteroids_camera_drawing *, uint64_t *) {return 7;}
 extern "C" int asteroids_video_rails(uint32_t level) {CHECK(level == 256); if (is.noRails) return -60; railsUp = true; return 0;}
 
 // ---- the windows ----
@@ -582,6 +588,7 @@ struct Result {int step, error; uint32_t at; bool picture; uint32_t green, lines
 static std::vector<std::string> rows;
 static long number(const char *row, const char *name) {const char *p = strstr(row, name); return p ? strtol(p + strlen(name), nullptr, 0) : -999999;}
 static void check_off() {
+    CHECK(!beside);
     for (uint32_t at = 0x26004; at <= 0x2601c; at += 4) CHECK(!(get(Gcc, at) & 1));
     CHECK(!chip[0].out && !chip[1].out);
     for (unsigned g : {40u, 41u, 42u, 43u}) CHECK(!(get(Tlmm, g * 0x1000 + 4) & 2));
@@ -596,7 +603,7 @@ static void leave(const void *owner) {
     others();
     for (auto &s : sensor) CHECK(!(s.alive && s.reg[0x100]));
     while (controllerOn() && now_us - from < 5000000) others();
-    CHECK(!controllerOn() && now_us - from >= 3000000);
+    CHECK(!controllerOn() && now_us - from >= 3000000 && joined && !beside);
 }
 static std::vector<std::pair<pid_t, const char *>> running;
 static void finish(size_t most) {
@@ -705,6 +712,9 @@ int main(int argc, char **argv) {
         }
         CHECK(held < 3 && (now_us - first) / 33000 < 60 + 3 * 60 && last >= 60);         // no frame is waited for in vain
         CHECK(asteroids_camera_next(&me, last, 5, got) == 1);
+        struct asteroids_camera_drawing ask = {};
+        uint64_t at[4];
+        CHECK(asteroids_camera_draw(&me, &ask, at) == 7 && asteroids_camera_draw(&other, &ask, at) == -EPERM);
         asteroids_camera_stop(&other);                                                   // not his
         CHECK(!asteroids_camera_next(&me, last, 100, got));
         CHECK(!asteroids_camera_start(&other, 0, 1000 * 16, 512, shape) && asteroids_camera_next(&me, last, 100, got) == -ENXIO && asteroids_camera_expose(&me, 100) == -ENXIO);

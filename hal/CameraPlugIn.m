@@ -100,6 +100,8 @@ static struct {
     io_connect_t port;
     const uint8_t *frames;
     size_t size;
+    uint8_t *drawing;           /* shared with the picture processor; NULL: there is none */
+    size_t room;
 } service = { .lock = OS_UNFAIR_LOCK_INIT };
 
 static io_connect_t service_port(void) {
@@ -112,6 +114,7 @@ static io_connect_t service_port(void) {
         if (!rc) rc = IOConnectMapMemory64(service.port, 0, mach_task_self(), &address, &size, kIOMapAnywhere | kIOMapReadOnly);
         if (!rc) service.frames = (const uint8_t *)address, service.size = (size_t)size;
         else if (service.port) IOServiceClose(service.port), service.port = 0;
+        if (!rc && !IOConnectMapMemory64(service.port, 1, mach_task_self(), &address, &size, kIOMapAnywhere)) service.drawing = (uint8_t *)address, service.room = (size_t)size;
         if (camera) IOObjectRelease(camera);
         if (rc) os_log_error(OS_LOG_DEFAULT, "[camera] service: 0x%x", rc);
     }
@@ -453,7 +456,7 @@ static void unexpected(const char *who, NSString *key) {
 
 /* --- frames --- */
 /* busy: the search for the focus goes on; place, sharp: where the lens is, 0 to 255, and what it sees there. beside: where the tele camera looks; scale 0: not known. */
-typedef struct { PictureSource picture; bool there; int camera; uint64_t exposure; CMTime time; PictureLook look; bool busy; uint32_t place; float sharp; AlignPlace beside; } Frame;
+typedef struct { PictureSource picture; bool there; int camera; uint64_t number; uint64_t exposure; CMTime time; PictureLook look; bool busy; uint32_t place; float sharp; AlignPlace beside; } Frame;
 
 /* CMCapture adds to this dictionary in place, so it has to be a mutable one. */
 static NSMutableDictionary *frame_metadata(CameraStream *s, NSDictionary *kind, double rate, CMTime time, uint64_t n, const Frame *frame, CVPixelBufferRef buffer, bool near) {
@@ -497,6 +500,41 @@ static int camera_for(CameraStream *s, int now, const bool broken[Cameras]) {
 }
 
 
+/* The picture processor makes the preview's pictures, if there is one and it can: not a photo, which has more pixels than the frame, and not while it
+ * starts. Only the pump's thread comes here. */
+static struct { uint64_t fed, pictures, refused; bool did; } processor;
+static bool processor_draw(const PictureTarget *t, const Frame *frame, PictureView view) {
+    const PictureSource *in = &frame->picture;
+    PicturePart part;
+    if (!service.drawing || (t->format != PICTURE_420F && t->format != PICTURE_420V) || !picture_part(in, view, t->width, t->height, &part)) return false;
+    if ((size_t)in->width * in->height * 2 > ASTEROIDS_CAMERA_DRAW_MOST || service.room < ASTEROIDS_CAMERA_DRAW_MOST) return false;
+    const dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    if (processor.fed != frame->number) {
+        const uint32_t step = (in->height / 8 + 2) & ~1u;
+        const PictureLook *look = &frame->look;
+        dispatch_apply(8, queue, ^(size_t i) { picture_feed(in, look, (uint16_t *)(void *)service.drawing, MIN((uint32_t)i * step, in->height), MIN(((uint32_t)i + 1) * step, in->height)); });
+        processor.fed = frame->number;
+    }
+    struct asteroids_camera_drawing ask = { in->width, in->height, part.left, part.top, part.across, part.down, t->width, t->height, 1, PICTURE_APART, { { 0 } }, { 0 }, 0 };
+    picture_matrix(t, ask.matrix, ask.add);
+    uint64_t out[4] = { 0 };
+    uint32_t count = 4;
+    const kern_return_t rc = IOConnectCallMethod(service.port, AppleCameraDraw, NULL, 0, &ask, sizeof(ask), out, &count, NULL, NULL);
+    const bool ok = !rc && count == 4 && out[2] >= t->width && out[0] + out[2] * t->height <= service.room && out[1] + out[2] * (t->height / 2) <= service.room;
+    if (!ok) {
+        if ((processor.refused++ % 300) == 0) camera_log("picture processor: 0x%x, %llu refused so far, %llu made", rc, processor.refused, processor.pictures);
+        return false;
+    }
+    const uint64_t *from = out;
+    const uint32_t step = (t->height / 8 + 2) & ~1u;
+    dispatch_apply(8, queue, ^(size_t part) {
+        for (uint32_t i = 0; i < 2; i++) for (uint32_t y = (uint32_t)part * step >> i; y < MIN(((uint32_t)part + 1) * step, t->height) >> i; y++)
+            memcpy(t->plane[i] + y * t->stride[i], service.drawing + from[i] + y * from[2], t->width);
+    });
+    processor.pictures++;
+    return true;
+}
+
 static bool draw(CVPixelBufferRef buffer, const Frame *frame, bool picture, PictureView view) {
     static uint16_t curve[1024];
     static dispatch_once_t once;
@@ -508,7 +546,9 @@ static bool draw(CVPixelBufferRef buffer, const Frame *frame, bool picture, Pict
     if (bgra) t.plane[0] = CVPixelBufferGetBaseAddress(buffer), t.stride[0] = CVPixelBufferGetBytesPerRow(buffer);
     else for (size_t i = 0; i < 2; i++) t.plane[i] = CVPixelBufferGetBaseAddressOfPlane(buffer, i), t.stride[i] = CVPixelBufferGetBytesPerRowOfPlane(buffer, i);
     bool ok = t.plane[0] && (bgra || t.plane[1]) && t.stride[0] >= (size_t)t.width * (bgra ? 4 : ten ? 2 : 1);
-    if (ok && picture && frame->there) {
+    processor.did = ok && picture && frame->there && processor_draw(&t, frame, view);
+    if (processor.did) ;
+    else if (ok && picture && frame->there) {
         const PictureTarget *target = &t;
         uint32_t parts = 8, step = (t.height / parts + 2) & ~1u;
         dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) {
@@ -638,7 +678,7 @@ static bool deliver(CameraStream *s, uint32_t run, NSString *name, NSDictionary 
         mach_timebase_info(&base);
         double ms = (double)base.numer / base.denom / 1e6;
         camera_log("%s: frame %llu to %s, %s %dx%d%s, %s in %.1f ms, taken in %.1f ms, exposure %llu, gains %.0f %.0f, lift %.2f", [s->about[@"Name"] UTF8String], n, name.UTF8String,
-                   text4(format).UTF8String, width, height, still ? ", still" : "", again ? "copied" : "drawn", (drawn - began) * ms, (mach_absolute_time() - drawn) * ms, frame->exposure, frame->look.red, frame->look.blue, frame->look.lift);
+                   text4(format).UTF8String, width, height, still ? ", still" : "", again ? "copied" : processor.did ? "made by the processor" : "drawn", (drawn - began) * ms, (mach_absolute_time() - drawn) * ms, frame->exposure, frame->look.red, frame->look.blue, frame->look.lift);
     }
     if (*made) CVPixelBufferRelease(*made);
     *made = buffer;
@@ -1210,7 +1250,7 @@ static void *pump_thread(__unused void *context) {
             last = out[1];
             lost[camera] = 0;
             __unused uint64_t began = mach_absolute_time();
-            frame.there = true;
+            frame.there = true, frame.number = last;
             frame.picture = running_picture(&run, service.frames + out[0] * run.step);
             frame.exposure = out[3];
             /* Before the rest: the sooner the lens moves, the less of the next frame shows it. */
@@ -1267,6 +1307,8 @@ static void pump_set(CameraStream *s, bool on) {
         pthread_attr_init(&attributes);
         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&attributes, 1 << 20);
+        /* As the parts it hands out and then waits for: it takes one of them itself, and everything waits when others push it aside. */
+        pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INTERACTIVE, 0);
         pump.thread = !pthread_create(&thread, &attributes, pump_thread, NULL);
         pthread_attr_destroy(&attributes);
     }

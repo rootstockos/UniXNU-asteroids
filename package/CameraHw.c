@@ -923,6 +923,7 @@ static int system_on(const struct camera_io *io, struct camera_state *s)
 }
 static void system_off(const struct camera_io *io, struct camera_state *s)
 {
+    if (io->closing) io->closing(io->context);
     if (s->bus_up) bus_off(io);
     if (s->clocks_up) clocks_off(io, s);
     supplies_off(io, s);
@@ -932,12 +933,9 @@ static void system_off(const struct camera_io *io, struct camera_state *s)
  * firmware's start stopped the phone, probably for that reason; before the clocks of both blocks were on, the firmware hung at the first message. */
 static const struct root processor_roots[] = {{0x20014, 1, 5}, {0x1a004, 6, 3}, {0x1b004, 6, 3}};      /* 400 MHz, 300, 300 */
 static const uint32_t processor_branches[] = {0x20038, 0x1a064, 0x1a048, 0x1a01c, 0x1b034, 0x1b030, 0x1b01c, 0x2002c};
-int camera_processor_on(const struct camera_io *io, struct camera_state *s)
+int camera_processor_join(const struct camera_io *io, struct camera_state *s)
 {
     memset(s, 0, sizeof *s);
-    for (size_t i = 0; i < COUNT(gcc_camera); ++i) s->gcc[1 + i] = rd(io, CameraGcc, gcc_camera[i]);
-    s->clocks_up = true;
-    if (clocks_on(io, s)) return s->error;
     for (size_t i = 0; i < COUNT(processor_roots); ++i) {
         const struct root *r = &processor_roots[i];
         if (!root_set(io, r->at, r->source, r->divider, 0)) return fail(s, CameraStepClocks, -61, r->at, rd(io, CameraCc, r->at));
@@ -946,13 +944,30 @@ int camera_processor_on(const struct camera_io *io, struct camera_state *s)
     for (size_t i = 0; !rc && i < COUNT(processor_branches); ++i) rc = branch_on(io, s, CameraCc, processor_branches[i], true);
     return rc;
 }
+int camera_processor_on(const struct camera_io *io, struct camera_state *s)
+{
+    struct camera_state joined;
+    memset(s, 0, sizeof *s);
+    for (size_t i = 0; i < COUNT(gcc_camera); ++i) s->gcc[1 + i] = rd(io, CameraGcc, gcc_camera[i]);
+    s->clocks_up = true;
+    if (clocks_on(io, s)) return s->error;
+    if (camera_processor_join(io, &joined)) return fail(s, CameraStepClocks, joined.error, joined.at, joined.value);
+    return 0;
+}
+void camera_processor_leave(const struct camera_io *io)
+{
+    for (size_t i = COUNT(processor_branches); i--;) update(io, CameraCc, processor_branches[i], 1, 0);
+    for (size_t i = COUNT(processor_roots); i--;) root_set(io, processor_roots[i].at, 0, 1, 0);
+}
+bool camera_processor_speed(const struct camera_io *io, bool fast)
+{
+    const bool bps = root_set(io, 0x1a004, 6, fast ? 1 : 3, 0), ipe = root_set(io, 0x1b004, 6, fast ? 1 : 3, 0);
+    return bps && ipe;
+}
 void camera_processor_off(const struct camera_io *io, struct camera_state *s)
 {
     if (!s->clocks_up) return;
-    if (!(rd(io, CameraGcc, gcc_camera[0]) & OFF)) {
-        for (size_t i = COUNT(processor_branches); i--;) update(io, CameraCc, processor_branches[i], 1, 0);
-        for (size_t i = COUNT(processor_roots); i--;) root_set(io, processor_roots[i].at, 0, 1, 0);
-    }
+    if (!(rd(io, CameraGcc, gcc_camera[0]) & OFF)) camera_processor_leave(io);
     clocks_off(io, s);
     s->clocks_up = false;
 }

@@ -6,12 +6,8 @@
 enum {Raw10 = 2 /* MIPI: four pixels in five bytes */, Piece = 64 /* pixels */, PieceWords = Piece * 5 / 4 / 4};
 const struct icp_shape icp_small = {320, 240}, icp_full = {4096, 3072};
 
-static void word(volatile uint32_t *memory, uint32_t at, uint32_t value) {memory[at / 4] = value;}
-static void half(volatile uint32_t *memory, uint32_t at, uint32_t value)
-{
-    const unsigned shift = 8 * (at & 2);
-    memory[at / 4] = (memory[at / 4] & ~(0xffffu << shift)) | value << shift;
-}
+#define word icp_word
+#define half icp_half
 static uint32_t stride(const struct icp_shape *shape) {return shape->width * 5 / 4;}
 /* Every value from 0 to 1023, no two rows or colours alike, and far from flat: a pixel that moves or is smoothed is found. */
 uint32_t icp_picture_pixel(uint32_t x, uint32_t y) {return (x * 37 + y * 101 + (x / 32 + y / 32) * 300) & 1023;}
@@ -94,6 +90,37 @@ static void frame(volatile uint32_t *orders)
     word(orders, set, ICP_PIXELS + IcpAtInput);
     word(orders, out, ICP_PIXELS + IcpAtOutput);
 }
+/* The registers' values as commands, which the hardware's command reader runs before each strip. */
+uint32_t icp_commands(volatile uint32_t *orders, uint32_t at, uint32_t *tables, const struct icp_run *runs, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        const struct icp_run *run = &runs[i];
+        if (!run->table != !tables) continue;
+        if (tables) {                                            /* the commands grow from the front, the tables from the end */
+            *tables -= 4 * run->count;
+            for (uint32_t n = 0; n < run->count; ++n) word(orders, *tables + 4 * n, run->words[n]);
+            word(orders, at, IcpWriteTable | IcpTablePorts | (4 * run->count - 1));
+            word(orders, at + 4, ICP_ORDERS + *tables);
+            word(orders, at + 8, run->table << 24 | run->at);
+            at += 12;
+            continue;
+        }
+        word(orders, at, IcpWriteRun | run->count);
+        word(orders, at + 4, run->at);
+        for (uint32_t n = 0; n < run->count; ++n) word(orders, at + 8 + 4 * n, run->words[n]);
+        at += 8 + 4 * run->count;
+    }
+    return at;
+}
+void icp_program(volatile uint32_t *orders, uint32_t list, uint32_t from, uint32_t to, uint32_t kind)
+{
+    if (from == to) return;
+    const uint32_t count = orders[(list + 4) / 4], at = list + 8 + count * 24;
+    word(orders, list + 4, count + 1);
+    word(orders, at, ICP_ORDERS + from);
+    word(orders, at + 4, (to - from - 1) << 12);
+    word(orders, at + 8, kind);
+}
 void icp_picture_prepare(volatile uint32_t *orders, volatile uint32_t *pixels, const struct icp_shape *shape)
 {
     const uint32_t size = stride(shape) * shape->height;
@@ -141,9 +168,8 @@ static void compare(volatile uint32_t *pixels, const struct icp_shape *shape, st
 }
 
 /* One order for the session, and the answer to it. Its words from the result on go to what. */
-static int order(const struct icp_io *io, struct icp_state *s, struct icp_picture *p, uint32_t opcode, uint32_t address, uint32_t *what, unsigned ms)
+static int order(const struct icp_io *io, struct icp_state *s, struct icp_picture *p, bool direct, uint32_t opcode, uint32_t address, uint32_t *what, unsigned ms)
 {
-    const bool direct = opcode == IcpBpsDestroy;
     uint32_t packet[64] = {direct ? 0x2c : 0x28, direct ? IcpCmdDirect : IcpCmdIndirect, opcode, opcode, 0, 0, 0, 1, p->handle, address, 0};
     int rc = icp_send(io, packet);
     if (rc || (rc = icp_await(io, s, direct ? IcpMsgDirect : IcpMsgIndirect, packet, 64, ms)) < 0) return rc;
@@ -156,17 +182,17 @@ static int order(const struct icp_io *io, struct icp_state *s, struct icp_pictur
     }
     return p->answer || p->result ? -5 : 0;
 }
-static int step(const struct icp_io *io, struct icp_picture *p, int number, const char *name)
+static void step(const struct icp_io *io, struct icp_picture *p, enum icp_picture_step to, const char *name)
 {
-    p->step = number;
+    p->step = to;
     io->say(io->context, name);
-    return number;
 }
-static int process(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, volatile uint32_t *pixels,
-                   const struct icp_shape *shape, struct icp_picture *p)
+int icp_open(const struct icp_io *io, struct icp_state *s, const struct icp_job *job, struct icp_picture *p)
 {
-    uint32_t packet[64] = {0x1c, IcpCmdCreate, IcpBpsStream, 1}, wants[2];
+    uint32_t packet[64] = {0x1c, IcpCmdCreate, job->stream, 1}, wants[2];
     int rc;
+    p->closed = 1;
+    io->write(io->context, IcpIrq, IcpIrqMask, IcpIrqMessage | IcpIrqBite);
     step(io, p, IcpPictureSession, "a session for the picture");
     if ((rc = icp_send(io, packet)) || (rc = icp_await(io, s, IcpMsgCreated, packet, 64, 5000)) < 0) return rc;
     if (rc < 4) return -71;
@@ -175,30 +201,24 @@ static int process(const struct icp_io *io, struct icp_state *s, volatile uint32
     if (!p->handle) return -5;
 
     step(io, p, IcpPictureConfig, "what the picture is");
-    if ((rc = order(io, s, p, IcpBpsConfig, ICP_ORDERS + IcpAtConfig, wants, 5000))) return rc;
-    p->commands = wants[0];
-    p->scratch = wants[1];
-    if (p->commands > IcpCommandsSize || p->scratch > IcpScratchSize) return -12;
-    word(orders, IcpAtFrame + 0x14, p->commands);
-    if (p->scratch) word(orders, IcpAtFrame + 0x34 + 11 * 0x14, ICP_PIXELS + IcpAtScratch);
+    if ((rc = order(io, s, p, false, job->config, ICP_ORDERS + IcpAtConfig, wants, 5000))) return rc;
+    p->commands = wants[job->scratch_first];
+    p->scratch = wants[!job->scratch_first];
+    return p->commands > job->commands || p->scratch > job->scratch_size ? -12 : 0;
+}
+int icp_frame(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, const struct icp_job *job, struct icp_picture *p)
+{
+    word(orders, job->frame_at + job->size_at, p->commands);
+    if (p->scratch) word(orders, job->frame_at + job->scratch_at, ICP_PIXELS + job->scratch);
 
     step(io, p, IcpPictureFrame, "the picture");
     const uint32_t before = s->slept;
-    rc = order(io, s, p, IcpBpsFrame, ICP_ORDERS + IcpAtFrame, NULL, 3000);
+    const int rc = order(io, s, p, false, job->frame, ICP_ORDERS + job->frame_at, NULL, 3000);
     p->waited = s->slept - before;
-    compare(pixels, shape, p);                                          /* also after an error: how far did it get */
-    if (rc) return rc;
-    step(io, p, IcpPictureCompare, "is it right");
-    return p->equal == shape->width * shape->height && !p->outside ? 0 : -74;
+    return rc;
 }
-int icp_picture(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, volatile uint32_t *pixels, const struct icp_shape *shape,
-                struct icp_picture *p)
+int icp_finish(const struct icp_io *io, struct icp_state *s, const struct icp_job *job, struct icp_picture *p)
 {
-    if (!shape->width || shape->width % Piece || shape->width / 248 + 1 > IcpStripsMost || stride(shape) * shape->height > IcpPictureMost) return p->error = -22;
-    icp_picture_prepare(orders, pixels, shape);
-    p->closed = 1;
-    io->write(io->context, IcpIrq, IcpIrqMask, IcpIrqMessage | IcpIrqBite);
-    p->error = process(io, s, orders, pixels, shape, p);
     if (p->error) {
         const int32_t hello = s->error;
         icp_fail(io, s, p->error);
@@ -209,7 +229,7 @@ int icp_picture(const struct icp_io *io, struct icp_state *s, volatile uint32_t 
         const int32_t reached = p->step;
         const uint32_t answer = p->answer, result = p->result;
         step(io, p, IcpPictureClose, "the session ends");
-        p->closed = order(io, s, p, IcpBpsDestroy, 0, NULL, 2000);
+        p->closed = order(io, s, p, true, job->destroy, 0, NULL, 2000);
         if (p->error) {
             p->step = reached;
             p->answer = answer;
@@ -219,4 +239,18 @@ int icp_picture(const struct icp_io *io, struct icp_state *s, volatile uint32_t 
     io->write(io->context, IcpIrq, IcpIrqMask, 0);
     if (!p->error && !p->closed) p->step = IcpPictureDone;
     return p->error;
+}
+int icp_picture(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, volatile uint32_t *pixels, const struct icp_shape *shape,
+                struct icp_picture *p)
+{
+    static const struct icp_job job = {IcpBpsStream, IcpBpsConfig, IcpBpsFrame, IcpBpsDestroy, IcpAtFrame, 0x14, 0x34 + 11 * 0x14, IcpCommandsSize, IcpAtScratch, IcpScratchSize, false};
+    if (!shape->width || shape->width % Piece || shape->width / 248 + 1 > IcpStripsMost || stride(shape) * shape->height > IcpPictureMost) return p->error = -22;
+    icp_picture_prepare(orders, pixels, shape);
+    if (!(p->error = icp_open(io, s, &job, p))) p->error = icp_frame(io, s, orders, &job, p);
+    if (p->step == IcpPictureFrame) compare(pixels, shape, p);          /* also after an error: how far did it get */
+    if (!p->error) {
+        step(io, p, IcpPictureCompare, "is it right");
+        if (p->equal != shape->width * shape->height || p->outside) p->error = -74;
+    }
+    return icp_finish(io, s, &job, p);
 }

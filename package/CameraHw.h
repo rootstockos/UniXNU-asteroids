@@ -36,6 +36,7 @@ struct camera_io {
     const uint16_t *(*settings)(void *context, uint16_t id, uint32_t *count);   /* a sensor's settings, null: there are none */
     uint32_t (*fault)(void *context);                 /* the writer's translation faults, 0: none */
     void (*say)(void *context, const char *step);     /* before each step, so that a hang has a name */
+    void (*closing)(void *context);                   /* may be null: the clocks go off next; whoever joined them leaves now */
 };
 
 /* What a camera gives: RAW10, `line` bytes of pixels a line; whether the writer adds some to the end of a line is for the reader to see. */
@@ -109,6 +110,11 @@ void camera_close(const struct camera_io *io, struct camera_state *s);
 /* Only what the block with the image processor (ICP) needs, and its own clock; for IcpProbe.cpp, never beside a camera in use. Needs ops and
  * rails of the io, and the regions CameraGcc and CameraCc. */
 int camera_processor_on(const struct camera_io *io, struct camera_state *s);
+/* The same beside a camera that is open, whose clocks run already; and off again, before the camera closes. */
+int camera_processor_join(const struct camera_io *io, struct camera_state *s);
+void camera_processor_leave(const struct camera_io *io);
+/* BPS and IPE at 600 instead of 300 MHz. False: a clock did not take it. */
+bool camera_processor_speed(const struct camera_io *io, bool fast);
 void camera_processor_off(const struct camera_io *io, struct camera_state *s);
 /* Log rows: 0 when index is past the last. */
 int camera_row(const struct camera_state *s, unsigned index, char *out, size_t cap);

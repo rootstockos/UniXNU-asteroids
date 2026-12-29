@@ -23,6 +23,13 @@ enum {IcpConfigSize = 0x4e0, IcpFrameSize = 0x1650, IcpSettingsSize = 0x4fc, Icp
       IcpStripWidth = 336, IcpStripsMost = 17};
 struct icp_shape {uint32_t width, height;};           /* whole 64s of pixels wide */
 extern const struct icp_shape icp_small, icp_full;
+/* What differs from the usual: the firmware's settings (from the start of them), and what goes into which registers of a picture processor. table: not 0
+ * for a run that fills the module's memory with this number instead, through the register at `at`. */
+struct icp_setting {uint32_t at, value;};
+struct icp_run {uint32_t at, count; const uint32_t *words; uint32_t table;};
+struct icp_recipe {const struct icp_setting *settings; uint32_t setting_count; const struct icp_run *runs; uint32_t run_count;};
+enum {IcpProgramGeneric = 72, IcpProgramCurve = 41, IcpWriteRun = 3 << 24, IcpWriteTable = 1 << 24,
+      IcpTablePorts = 0x21 << 16 /* from the register it names, the place's number goes 4 bytes further, the values 8 */};
 
 enum {IcpCmdCreate = 0x1010008, IcpCmdDirect = 0x101000a, IcpCmdIndirect = 0x101000e, IcpMsgCreated = 0x1020008, IcpMsgDirect = 0x102000a,
       IcpMsgIndirect = 0x102000e};
@@ -41,6 +48,23 @@ struct icp_picture {
 /* orders and pixels: IcpOrders and IcpPixels bytes, uncached, seen by the hardware at ICP_ORDERS and ICP_PIXELS. */
 int icp_picture(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, volatile uint32_t *pixels, const struct icp_shape *shape,
                 struct icp_picture *p);
+/* What it shares with IcpColour.c: numbers into the orders, registers' values as commands (the end of them comes back), and a session: open, then as
+ * many pictures of one size as one likes, then finish, also after an error. One found in a picture goes into p->error before that. */
+struct icp_job {uint32_t stream, config, frame, destroy /* the firmware's numbers of these */, frame_at /* the picture's order; in it: */,
+                size_at, scratch_at, commands /* bytes there are for them */, scratch, scratch_size /* its place in the pixels' memory */; bool scratch_first /* in the answer */;};
+static inline void icp_word(volatile uint32_t *memory, uint32_t at, uint32_t value) {memory[at / 4] = value;}
+static inline void icp_half(volatile uint32_t *memory, uint32_t at, uint32_t value)
+{
+    const unsigned shift = 8 * (at & 2);
+    memory[at / 4] = (memory[at / 4] & ~(0xffffu << shift)) | value << shift;
+}
+/* icp_commands(): the runs that are tables if there is a place for those (it moves down), else the others. icp_program() adds what lies between two
+ * places to a list of programs: registers are of one kind, and every module's tables are of their own. */
+uint32_t icp_commands(volatile uint32_t *orders, uint32_t at, uint32_t *tables, const struct icp_run *runs, uint32_t count);
+void icp_program(volatile uint32_t *orders, uint32_t list, uint32_t from, uint32_t to, uint32_t kind);
+int icp_open(const struct icp_io *io, struct icp_state *s, const struct icp_job *job, struct icp_picture *p);
+int icp_frame(const struct icp_io *io, struct icp_state *s, volatile uint32_t *orders, const struct icp_job *job, struct icp_picture *p);
+int icp_finish(const struct icp_io *io, struct icp_state *s, const struct icp_job *job, struct icp_picture *p);
 /* For the tests: what the above writes, and a pixel of the picture. */
 void icp_picture_prepare(volatile uint32_t *orders, volatile uint32_t *pixels, const struct icp_shape *shape);
 uint32_t icp_picture_pixel(uint32_t x, uint32_t y);

@@ -35,7 +35,7 @@ Go up one number at a time and look at the `[camera]` rows first:
 | Front (3) | Samsung S5KKD1, PHY 1, CCI 0 bus 1; 3280x2464, mounted upside down compared with the iPhone's |
 
 - `package/CameraHw.c`: the steps, with a table of the four cameras. One runs at a time, RAW10, 30 frames a second: sensor, its PHY, CSID 0, TFE 0's raw path, memory. The
-  picture processor (OPE, ICP firmware) is not used; see "The image processor".
+  picture processor (OPE, ICP firmware) is only used for the preview, and only in test images; see "The image processor".
 - `package/CameraProbe.cpp`: the kernel's side. The writer has its own SMMU domain with nothing but its buffers in it, so a write past a picture's end
   is stopped. It takes one frame for each address it is given.
 - `package/QcomCamCci.c`: the cameras' I2C, from UniXNU's QcomCamera.
@@ -96,6 +96,12 @@ On the phone the plug-in alone got 30 frames a second from the ultrawide camera 
 With the Camera app open (2026-12-25) both rear cameras showed the right picture, with much grain, and the front camera grey. The app asks for a preview of
 4032x3024, which took 77 ms a frame, so 13 frames a second. Making the colours once for each value of the sensor before enlarging brought that to
 15 to 40 ms, about 25 frames a second.
+
+iOS then cuts the preview out of that picture, makes it smaller and turns it, on Apple's scaler. Without one VideoToolbox did it, for the front camera in
+146 ms a picture (why so much longer than the 11 for the rear ones is not known), so its preview had 7 frames a second and was half a second late.
+`hal/CameraTurn.h` does all of it in one pass on the CPU: 4 ms for the front camera, 7 for the rear ones. The front camera's preview has
+28 to 30 frames a second since then, 30 ms old (2026-12-29). What it is not made for (other formats, making larger, other colours) still goes
+to VideoToolbox; `turn:` in the `[camera-log]` rows then says why. `package/tests/camera_turn.m` compares it with the Mac's VideoToolbox.
 
 The plug-in averages the frames against the grain. The first way to do that left a trail in a dark room when the phone moved: with the gain at 16
 it took movement for grain. Now it measures how far the whole picture moved, averages each block with where it was, and learns how strong the grain
@@ -268,26 +274,49 @@ frame, for eight seconds at most. In the next run the steps were timed, and no p
 ## The image processor
 
 The phone has hardware that turns raw pictures into finished ones (IPE and BPS, which Linux's clock driver calls OPE and BPS). A processor of its
-own drives it (ICP), with a signed firmware. The cameras do not use it yet. `package/IcpProbe.cpp` and `package/IcpWire.c` only start the firmware
-once, greet it, and stop it again. `package/IcpPicture.c` can have it send one small picture through BPS in between.
+own drives it (ICP), with a signed firmware. With it, `icp=7` has IPE make the pictures of the Camera app's preview; `icp=1` to `4` are tests at
+the start. The firmware is the phone maker's and not in this repository, and nothing puts it into a normal image yet: all of this is only in kernels
+built with `UNIXNU_ICP_FIRMWARE=/path/to/CAMERA_ICP.mbn`, and off without `icp=N`. Without it the CPU makes the pictures, as before.
+
+- `package/IcpWire.c`: the conversation with the firmware. `package/IcpPicture.c`: a session with one of the picture processors, and the test
+  picture for BPS. `package/IcpColour.c`: raw to colour with IPE. `package/IcpProbe.cpp`: the kernel's side, clocks, memory and the firmware's start.
+- `package/tests/icp.sh` runs all but the last against a pretended firmware, which works through the orders as the hardware does.
+- The `[icp]` rows of the boot log say how far it came, what the firmware answered and what it logged itself.
+- The layouts are those of the firmware CICP.FW.7.0-00021 and differ from other chips' ones.
+
+### The preview (`icp=7`, with `camera=6`)
+
+The firmware starts beside a camera when that is opened and stops before its clocks go off. After three failures it stays off until the next start of the
+phone. The plug-in (`processor_draw()` in `hal/CameraPlugIn.m`) puts the raw picture, already without black, with the gains of the white balance and
+averaged against the grain, into memory it shares with the kernel, asks for a picture (`AppleCameraDraw` in `package/CameraService.h`) and copies the
+result. When that is not possible just now it draws the picture itself. Photos are always drawn by the CPU.
+
+IPE interpolates the missing colours, pulls the colours apart, puts them through the same curve as the CPU does, turns them into brightness and colour, and
+makes the picture up to four times as large, or down to an eighth as large. What there was to find out:
+
+- The hardware works in strips of at most 336 pixels, from the right, and wants a table that says for each what it reads, cuts and gives. The maker's
+  software gets that from a library of its own; `icp_colour_strips()` writes it. The strips overlap by four pixels.
+- When one strip gives an odd number of lines of a larger picture, the hardware waits for ever before the next.
+- The largest value that goes to memory has to be set (255 for 8 bits). Next to a hard edge the enlarging step goes beyond white, and 256 was written as 0:
+  bright edges had black lines.
+- This phone's IPE has no white balance of its own.
+
+On the phone (2026-12-29) a picture of 4032x3024 takes 9 to 15 ms with both processors at 600 MHz, and 1941 of them in one run came without an error. The rear
+cameras' preview has 19 to 23 frames a second: the frame is made half as large (6 to 10 ms) and averaged (8 to 12 ms) by the CPU first, one after the other.
+
+### The tests
 
 - `icp=1`: power, clocks, the processor's registers, and whether the secure world knows the firmware. `icp=2`: also loads and starts it, then
-  a hello and a ping. `icp=3`: also a small picture. `icp=4`: then one of the main camera's
+  a hello and a ping. `icp=3`: also a small picture through BPS. `icp=4`: then one of the main camera's
   size, too. `icp-delay=N`: seconds after the GPU, 60 without it. Only with `camera=0`, since both use the same clocks.
-- The firmware is the phone maker's and not in this repository. The test is only in kernels built with
-  `UNIXNU_ICP_FIRMWARE=/path/to/CAMERA_ICP.mbn`.
-- The `[icp]` rows of the boot log say how far it came, what the firmware answered and what it logged itself.
-- `package/tests/icp.sh` runs the conversation and the picture against a pretended firmware.
 
 The pictures are made in the code, 320x240 and 4096x3072, raw with 10 bits. In this phone BPS takes raw and gives raw (in other chips it gives finished colours),
-so with all its corrections off the picture has to come out as it went in, and every pixel is compared. The order needs a table of the strips in
-which the hardware works, which the maker's software gets from a library of its own; `IcpPicture.c` writes the table
-itself, one strip for the small picture and 13 for the large one. Without corrections the strips only touch; with them they may have to overlap (not looked at yet). The layouts are those of the firmware CICP.FW.7.0-00021 and differ from other chips' ones.
+so with all its corrections off the picture has to come out as it went in, and every pixel is compared. Without corrections the strips only touch.
 
-On the phone the firmware (CICP.FW.7.0-00021) is ready after 3 ms and answers both. Both pictures came back with every pixel
+On the phone the firmware is ready after 3 ms and answers both. Both pictures came back with every pixel
 right (2026-12-29): the small one one to five milliseconds after the order, the large one (12582912 pixels) after 44 ms, with BPS at 300 MHz. The
-firmware wants 1 MB for its command lists whatever the size, and it takes an order without any correction data. No correction and no camera picture
-has been tried. Three things were found on the way:
+firmware wants 1 MB for its command lists whatever the size, and it takes an order without any correction data. BPS has not had a camera's picture yet;
+its corrections (bad pixels, the lens, grain) are not used. Three things were found on the way:
 
 - The first start stopped the phone. The next one, with the processor's timer clock (0x20038) on, did not; the clock was not
   tried on its own.
@@ -300,4 +329,4 @@ Video: the encoder in use is iOS's software one (VCPHEVC), which is far too slow
 ten seconds of work left, and iOS starts cameracaptured again; the video is lost.
 
 The microphones, the flash, the sensors' full
-resolution, and pictures made on the GPU or the OPE instead of the CPU.
+resolution, the image processor's firmware in normal images, and its own means against grain and the lens's shadows.

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* hal/CameraPicture.h on the Mac: colours, ranges, edges and the exposure loop, with a sensor that is made up here. */
 #include "../../hal/CameraPicture.h"
+#include "camera_processor.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -224,6 +225,55 @@ static void large_tests(void) {
     free(small), free(frame);
 }
 
+/* The processor's picture is that of picture_rows(). */
+static void processor_tests(const PictureSource *in, const uint16_t curve[1024]) {
+    static const uint32_t formats[] = { PICTURE_420F, PICTURE_420V };
+    static const PictureView views[] = { { 1, 0, 0 }, { 1.1f, 30, -20 }, { 1.05f, -30, 15 }, { 1.3f, 60, 40 }, { 1.5f, 0, 0 } };
+    static const double shades[][3] = { { .5, 1, .625 }, { .9, .3, .1 }, { .1, .5, .9 }, { .2, .9, .2 }, { .5, .55, .1 }, { 2.4, 5, 3 } };
+    static const uint32_t sizes[][2] = { { 1440, 1080 }, { 4032, 3024 } };
+    uint8_t *room = malloc(ASTEROIDS_CAMERA_DRAW_MOST + 4032 * 3024 * 3 / 2 + 4096);
+    for (int calm = 0; calm < 2; calm++) for (unsigned c = 0; c < 6; c++) {
+        const PictureLook look = { .red = 512, .blue = 410, .lift = c == 4 ? 1.7f : 0 };
+        scene(300, shades[c], shades[(c + 1) % 6]);
+        PictureSource from = *in;
+        uint16_t *values = NULL;
+        if (calm) { values = malloc(W * H * 2); for (uint32_t y = 0; y < H; y++) { picture_unpack(raw + y * S, values + y * W, W); for (uint32_t x = 0; x < W; x++) values[y * W + x] = (uint16_t)(values[y * W + x] << 4); } }
+        from.calm = values;
+        picture_feed(&from, &look, (uint16_t *)(void *)room, 0, 600), picture_feed(&from, &look, (uint16_t *)(void *)room, 600, H);
+        for (unsigned f = 0; f < 2; f++) for (unsigned v = 0; v < 5; v++) for (unsigned z = 0; z < 2; z++) {
+            if (z && c > 1) continue;
+            PictureTarget t = target(formats[f], sizes[z][0], sizes[z][1]);
+            PicturePart p;
+            uint64_t out[4];
+            t.matrix709 = f;
+            picture_rows(&from, &look, views[v], curve, &t, 0, t.height);
+            CHECK(picture_part(&from, views[v], t.width, t.height, &p), "view %u", v);
+            struct asteroids_camera_drawing ask = { W, H, p.left, p.top, p.across, p.down, t.width, t.height, 1, PICTURE_APART, { { 0 } }, { 0 }, 0 };
+            picture_matrix(&t, ask.matrix, ask.add);
+            for (int i = 1; i < 3; i++) CHECK(ask.matrix[i][0] + ask.matrix[i][1] + ask.matrix[i][2] == 0, "row %d", i);
+            CHECK(!processor_model(room, &ask, out), "refused");
+            int most[3] = { 0, 0, 0 };
+            uint32_t edge[2] = { 0, 0 };
+            for (uint32_t y = 0; y < t.height; y += 2) for (uint32_t x = 0; x < t.width; x += 2) {
+                const uint8_t *a = room + out[0] + y * out[2] + x, *b = t.plane[0] + y * t.stride[0] + x, *k = room + out[1] + y / 2 * out[2] + x, *l = t.plane[1] + y / 2 * t.stride[1] + x;
+                /* Where the two halves meet both are the same place; around it the filters differ. */
+                if (y == t.height / 2 && x > 2) for (int i = 0; i < 2; i++) { const uint8_t *q = i ? b : a; if (!edge[i] && abs(q[0] - q[-2]) > 6) edge[i] = x; }
+                const int across = (int)(((float)p.left + (float)x * (float)p.across / (float)t.width) / 256);
+                if (abs(across - W / 2) < 16) continue;
+                if (abs(a[0] - b[0]) > most[0]) most[0] = abs(a[0] - b[0]);
+                for (int i = 0; i < 2; i++) if (abs(k[i] - l[i]) > most[1 + i]) most[1 + i] = abs(k[i] - l[i]);
+            }
+            CHECK(most[0] <= 3 && most[1] <= 3 && most[2] <= 3, "colours %u, format %u, view %u: %d %d %d apart", c, f, v, most[0], most[1], most[2]);
+            CHECK(abs((int)edge[0] - (int)edge[1]) <= (int)(4 + 3 * t.width * 256 / p.across), "colours %u, view %u: the edge is at %u and at %u", c, v, edge[0], edge[1]);
+            done(&t);
+        }
+        free(values);
+    }
+    PicturePart p;
+    CHECK(picture_part(in, (PictureView){ 1.3f, 0, 0 }, 1440, 1080, &p) && picture_part(in, PICTURE_ALL, 4032, 3024, &p) && !picture_part(in, (PictureView){ 4, 0, 0 }, 4032, 3024, &p) && !picture_part(in, (PictureView){ 1, 40, 0 }, 1440, 1080, &p) &&
+          !picture_part(in, PICTURE_ALL, 160, 120, &p) && picture_part(in, PICTURE_ALL, 1440, 810, &p), "parts");
+    free(room);
+}
 int main(void) {
     large_tests();
     uint16_t curve[1024]; picture_curve(curve);
@@ -267,6 +317,7 @@ int main(void) {
     p = t.plane[1] + 150 * t.stride[1] + 600; CHECK(p[1] > 170 && p[0] < 120, "red's chroma %d %d", p[0], p[1]); done(&t);
     t = target(PICTURE_420F, 800, 600); picture_rows(&in, &look, ((PictureView){ 4, 0, 0 }), curve, &t, 0, 600); done(&t);
     for (unsigned f = 0; f < 5; f++) { t = target(formats[f], 642, 362); picture_plain(&t); done(&t); }
+    processor_tests(&in, curve);
     /* Highlights stay neutral. */
     scene(5000, grey, grey); t = target(PICTURE_BGRA, 800, 600); picture_rows(&in, &look, PICTURE_ALL, curve, &t, 0, 600);
     p = t.plane[0] + 4 * 100; CHECK(p[0] > 250 && p[1] > 250 && p[2] > 250, "white is %d %d %d", p[2], p[1], p[0]); done(&t);
