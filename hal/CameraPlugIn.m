@@ -972,7 +972,7 @@ static void focus_turn(Focus *f, Running *run, Frame *frame, uint64_t lens, NSAr
     if (run->begun && (focus_busy(f) || (run->frames & 1))) {
         const bool moved = lens & ASTEROIDS_CAMERA_LENS_MOVED;
         const FocusWindow w = run->window = window_of(window, frame->camera == Tele);
-        FocusSharp sharp = moved ? (FocusSharp){ 0, 0, 0 } : focus_sharp(&frame->picture, w);
+        FocusSharp sharp = moved ? (FocusSharp){ 0, 0, 0, 0, 0, 0, 0 } : focus_sharp(&frame->picture, w);
         /* What is there, and not the exposure, which changes as soon as a search is over: that is no reason for the next one. */
         __unused const float light = sharp.light;
         if (frame->exposure) sharp.light *= 256000.f / (float)frame->exposure;
@@ -987,7 +987,7 @@ static void focus_turn(Focus *f, Running *run, Frame *frame, uint64_t lens, NSAr
             [way setString:@""];
         }
 #endif
-        if (ended) camera_log("camera %d, focus %s at %u, search %u%s, %u frames", frame->camera, f->sure ? "found" : "not found", f->want, f->searches, run->wanted ? " (asked for)" : "", f->frames), run->wanted = false;
+        if (ended) camera_log("camera %d, focus %s at %u, search %u%s, %u frames, light %.1f, contrast %.0f, grain %.0f", frame->camera, f->sure ? "found" : "not found", f->want, f->searches, run->wanted ? " (asked for)" : "", f->frames, sharp.light, sharp.coarse, sharp.doubt), run->wanted = false;
         if (!moved) frame->sharp = sharp.fine;
     }
     if (run->begun && f->want != run->aimed) {
