@@ -590,6 +590,8 @@ kernel_args = ["offline-legacy-unit-scale=3", "debug=0x14e", "kt_fixed_zones=120
                # keep off (disable-jobs in package/BootWatchdogPolicy.c; com.apple.none is no job, so nothing else changes).
                # Without them: camera=0 disable-jobs=com.apple.cameracaptured.
                "camera=6", "disable-jobs=com.apple.none",
+               # The camera's image processor makes the preview's pictures (docs/camera.md); without it, or with icp=0, the CPU does.
+               "icp=7",
                # wpa_supplicant (an owner-trusted binary at /usr/libexec) fails AMFI's launch constraints, which only platform binaries
                # meet; UniXNU's zzyc-owner-skip-launch-constraints patch skips the check with this (sheng's board runs with it too).
                "no-lc=1"]

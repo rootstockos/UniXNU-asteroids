@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// asteroids: the first start of the camera's image control processor (icp=N, off by default; docs/camera.md). It runs a signed firmware that
+// asteroids: the first start of the camera's image control processor (icp=N; board.toml has 7 for iOS; docs/camera.md). It runs a signed firmware that
 // drives the two picture processors (IPE and BPS). This only asks whether it lives: 1 switches the block on, reads the processor's registers and
 // asks the secure world whether it knows the firmware; 2 also loads the firmware, starts it, says hello (IcpWire.c) and stops it again; 3 has
 // it send one small picture, made here, through BPS in between (IcpPicture.c); 4 also one of a camera's size. Once, icp-delay=N seconds (60)
@@ -35,7 +35,7 @@ extern "C" int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t len
 extern "C" void sheng_fw_close(void *handle);
 
 namespace {
-constexpr char kFirmware[] = "/private/var/ngpu/firmware/icp/CAMERA_ICP.mbn";
+const char kFirmware[] = "/private/var/ngpu/firmware/icp/CAMERA_ICP.mbn";
 constexpr uint32_t kPas = 33, kLevel = 256;                       // the firmware's number for the secure world; nominal
 constexpr uint64_t kCarveout = 0x9eb00000, kCarveoutSize = 0x800000;   // outside the memory iOS has
 // Of the devicetree's pairs of stream ID and mask, each ID once.
