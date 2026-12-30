@@ -521,7 +521,16 @@ root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 #   iOS decodes in hardware only: YouTube in Safari sent AV1 and no picture ever came (seen in iOS's own log, 2026-12-27). Now it always reads
 #   "Default", as without the name: the call goes over the branch for missing arguments, which no caller needs, to
 #   _FigCreateModelSpecificPropertyListForModelAndBundleIdentifier with "Default" for the model. The three lines belong together.
+# No HDR video in the Camera app, one place in CameraUI (dyld_shared_cache_arm64e.15):
+# - -[CAMCaptureCapabilities isHDR10BitVideoSupported] (0x1bec42090) says no. D48 films in HDR unless told otherwise, so the app looked for a
+#   10-bit format; these cameras give 8 bits. It found none and filmed in the photo's format, 4032x3024, more than the VPU takes (2026-12-30).
+# No compressed picture memory in cameracaptured, two places in CMCapture (dyld_shared_cache_arm64e.13): only Apple's own chips have it.
+# - _FigCapturePlatformSupportsUniversalLossyCompression (0x1b0457840) and _FigCapturePlatformSupportsUniversalCompression (0x1b047f648) say no.
+#   They go by the chip of the model name, so the step that scales a video asked for '-8v0' buffers, got none, and dropped every picture.
 text_fixups = ["dyld_shared_cache_arm64e.01,4061928,08060037,1f2003d5",
+               "dyld_shared_cache_arm64e.13,57854,00cd4139,00008052",
+               "dyld_shared_cache_arm64e.13,7f65c,00094239,00008052",
+               "dyld_shared_cache_arm64e.15,6842090,00944039,00008052",
                "dyld_shared_cache_arm64e.38,2660138,c0030054,1f2003d5",
                "dyld_shared_cache_arm64e.38,25f3290,e8079f1a,08008052",
                "dyld_shared_cache_arm64e.67,4a06e64,09a55339,29008052",
@@ -583,8 +592,8 @@ kernel_args = ["offline-legacy-unit-scale=3", "debug=0x14e", "kt_fixed_zones=120
                # sheng's iPadOS 27 board: the kernel starts the controller and the OS's own bluetoothd (native-routed, from the add-on's
                # bluetooth-bin/) talks to it. log-bluetooth=1 adds the controller's log lines; 2 the boot capture rows.
                "bluetooth=1",
-               # The video processor (drivers/QcomIris): VideoToolbox decodes H.264, HEVC and VP9 on it, and the Camera app's HEIC photos are coded
-               # by it (vt-encode=0 leaves those to iOS's software encoder; porting.toml video).
+               # The video processor (drivers/QcomIris): VideoToolbox decodes H.264, HEVC and VP9 on it, and the Camera app's HEIC photos and
+               # its videos are coded by it (vt-encode=1 the photos alone, 0 neither: iOS's software encoder; porting.toml video).
                "video=5",
                # The cameras (docs/camera.md): the driver for iOS's Camera app, and its service, cameracaptured, which the kernel's own arguments
                # keep off (disable-jobs in package/BootWatchdogPolicy.c; com.apple.none is no job, so nothing else changes).

@@ -340,9 +340,11 @@ void camera_install_hooks(void) {
     dispatch_once(&once, ^{
         NSSetUncaughtExceptionHandler(uncaught);
         dlopen("/System/Library/PrivateFrameworks/CMImaging.framework/CMImaging", RTLD_LAZY);
-        /* The scaler that is not there says it can scale by 0, and every preview frame is dropped before VideoToolbox could scale it. */
+        /* The scaler that is not there says it can scale by 0, and every preview frame is dropped before VideoToolbox could scale it.
+         * Both are how many times: the smallest scale is 1 / maxDownscale. With 1/16 here a video went through a picture of 120x66 pixels, since nothing
+         * but making larger seemed possible. */
         replace("FigM2MController", true, "maxUpscale", ^CGSize(__unused id me) { return CGSizeMake(16, 16); });
-        replace("FigM2MController", true, "maxDownscale", ^CGSize(__unused id me) { return CGSizeMake(.0625, .0625); });
+        replace("FigM2MController", true, "maxDownscale", ^CGSize(__unused id me) { return CGSizeMake(16, 16); });
         for (NSString *name in @[ @"minSourceWidth", @"minSourceHeight", @"minDestinationWidth", @"minDestinationHeight" ])
             replace("FigM2MController", true, name.UTF8String, ^int(__unused id me) { return 16; });
         replace("FigCaptureSourceVideoFormat", false, "configureForSoftISPSupport", ^BOOL(__unused id me) { return NO; });

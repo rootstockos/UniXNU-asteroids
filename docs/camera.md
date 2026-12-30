@@ -1,6 +1,6 @@
 # Cameras
 
-State of 2026-12-26. **iOS's Camera app shows live pictures from all four cameras** (see "The Camera app"): ultrawide, main, tele and front, at 20 to 30 frames a second. **Recording a video does not work yet.**
+State of 2026-12-30. **iOS's Camera app shows live pictures from all four cameras** (see "The Camera app"): ultrawide, main, tele and front, at 20 to 30 frames a second. It records video at 1080p, without sound (see "Video").
 
 On iOS 27 the cameras are on: `board.toml` sets `camera=6 disable-jobs=com.apple.none`. To turn them off, add
 `camera=0 disable-jobs=com.apple.cameracaptured`. Without `camera=N`, as on iPadOS, nothing touches the hardware. Levels 1 to 5 are for the bring-up; they run once, `camera-delay` seconds (60) after the GPU, and switches everything off again:
@@ -35,7 +35,7 @@ Go up one number at a time and look at the `[camera]` rows first:
 | Front (3) | Samsung S5KKD1, PHY 1, CCI 0 bus 1; 3280x2464, mounted upside down compared with the iPhone's |
 
 - `package/CameraHw.c`: the steps, with a table of the four cameras. One runs at a time, RAW10, 30 frames a second: sensor, its PHY, CSID 0, TFE 0's raw path, memory. The
-  picture processor (OPE, ICP firmware) is only used for the preview, and only in test images; see "The image processor".
+  picture processor (OPE, ICP firmware) is only used for the preview; see "The image processor".
 - `package/CameraProbe.cpp`: the kernel's side. The writer has its own SMMU domain with nothing but its buffers in it, so a write past a picture's end
   is stopped. It takes one frame for each address it is given.
 - `package/QcomCamCci.c`: the cameras' I2C, from UniXNU's QcomCamera.
@@ -216,6 +216,10 @@ search at first (see below); since the correction tap to focus works on the phon
   around the best. The sensors' phase pixels and the maker's calibration (in the EEPROM) are not used. A search takes one to two seconds; the
   exposure stands still meanwhile, so a search waits until it is right, but not longer than 30 frames. The first one on the phone did not wait, and
   searched a dark picture for three seconds.
+- The contrast is what the two greens of every four pixels agree on; the grain is in each alone and does not count. In little light a place gets up to three
+  frames, and what is no clearer than the grain may make it is not taken for a result. Before (2026-12-30) the grain in a dark room hid the
+  contrast of a lit telephone, and the lens stayed where a room is sharp. On the phone the search
+  as it is now found its place five times out of five in normal light. In a dark room it still gave up the one time it was asked.
 - It searches when a camera starts, when the picture has become another one and is still, and when iOS asks (`FocusNow`, a tap) in the part iOS names
   (`AFWindowParams`). `LockAFNow`, `ContinuousAutoFocusNow` and `ManualFocusNow` work too.
 - For a tap CMCapture sends `LockAFNow`, the window and then `FocusNow`, the last only when the camera also has the property `AutoFocusNow`. Without it
@@ -274,9 +278,9 @@ frame, for eight seconds at most. In the next run the steps were timed, and no p
 ## The image processor
 
 The phone has hardware that turns raw pictures into finished ones (IPE and BPS, which Linux's clock driver calls OPE and BPS). A processor of its
-own drives it (ICP), with a signed firmware. With it, `icp=7` has IPE make the pictures of the Camera app's preview; `icp=1` to `4` are tests at
-the start. The firmware is the phone maker's and not in this repository, and nothing puts it into a normal image yet: all of this is only in kernels
-built with `UNIXNU_ICP_FIRMWARE=/path/to/CAMERA_ICP.mbn`, and off without `icp=N`. Without it the CPU makes the pictures, as before.
+own drives it (ICP), with a signed firmware. `icp=7`, the default for iOS since 2026-12-29, has IPE make the pictures of the Camera app's preview;
+`icp=1` to `4` are tests at the start. The firmware, `CAMERA_ICP.mbn`, is the phone maker's and not in this repository; it is in
+`proprietary-files.txt` and comes with the other files above. Without it, or with `icp=0`, the CPU makes the pictures.
 
 - `package/IcpWire.c`: the conversation with the firmware. `package/IcpPicture.c`: a session with one of the picture processors, and the test
   picture for BPS. `package/IcpColour.c`: raw to colour with IPE. `package/IcpProbe.cpp`: the kernel's side, clocks, memory and the firmware's start.
@@ -326,10 +330,22 @@ its corrections (bad pixels, the lens, grain) are not used. Three things were fo
 - Without the clocks of IPE and BPS the firmware hangs at the first message, and its watchdog ends it ("ICP SS WD Timeout").
 - The gate of the camera's bus was open each time without being asked.
 
+## Video
+
+The Camera app records 1920x1080 at 30 pictures a second, and the VPU codes them as HEVC (`video=5`; `vt-encode=1` leaves the VPU the photos alone).
+Four things stood in the way:
+
+- iOS films in HDR on this model unless told otherwise, and these cameras give 8 bits. The app found no such format and filmed in the photo's, 4032x3024.
+- The step that scales a video asked for Apple's compressed picture memory, got none, and dropped every picture. The movies were empty.
+- iOS sets the encoder up differently for a recording than for photos: properties, key pictures, and the last pictures at the end (`drivers/QcomIris/kernel/VtHost.cpp`).
+- `hal/CameraHooks.m` told iOS that the missing scaler could make a picture 1/16 times smaller instead of 16 times. So iOS went through a picture of
+  120x66 pixels, and the video had 1920x1080 pixels but no detail.
+
+The first two are text fixups in `board.toml`. On the phone (2026-12-30) the last of a run's recordings had 53 pictures at an even 30 a second and
+readable text, although it was filmed in the dark and the lens had not found its place. Not measured yet: how sharp a video in daylight is. The VPU took
+about 21 pictures a second in 4K, so 4K is too slow. `package/VtRecord.m` codes drawn pictures as a recording does and says how much of their fine
+detail is left.
+
 ## Missing
 
-Video: the encoder in use is iOS's software one (VCPHEVC), which is far too slow for these pictures on all cores. When a recording ends it has more than
-ten seconds of work left, and iOS starts cameracaptured again; the video is lost.
-
-The microphones, the flash, the sensors' full
-resolution, the image processor's firmware in normal images, and its own means against grain and the lens's shadows.
+The microphones (so videos are silent), the flash, the sensors' full resolution, and the image processor's own means against grain and the lens's shadows.
