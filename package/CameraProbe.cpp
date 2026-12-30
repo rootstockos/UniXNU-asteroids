@@ -26,6 +26,7 @@
 #include "ArmSmmu4K.h"
 #include "ArmSmmu4KProgram.h"
 #include "CameraHw.h"
+#include "CameraLight.h"
 #include "CameraProbe.h"
 #define KERNEL_CAMERA 1
 #include "CameraService.h"
@@ -91,6 +92,11 @@ struct Service {
     uint64_t soon;                              // later than this, and the next frame but one is one of them
     int error;
     struct camera_state last;                   // of the last failure
+    const void *lit;                            // who switched the lights on
+    struct camera_light light;
+    uint64_t flashed;                           // when the last flash began
+    uint32_t flashes;
+    int dark;                                   // what the last change of the lights came to
     Line *line;
     volatile uint32_t lines;
     uint32_t told;
@@ -117,28 +123,39 @@ volatile uint32_t *mapped(uint64_t base, uint64_t size, IOMemoryMap **keep) {
     if (memory) memory->release();
     return *keep ? reinterpret_cast<volatile uint32_t *>((*keep)->getVirtualAddress()) : nullptr;
 }
-// The regulator chips' reset lines: PMR735B (SPMI SID 5) GPIO 3 and 4, an output that is high when the chip may run. As AsteroidsWifi.cpp
-// drives GPIO 1 of the same chip.
-int pmicGpio(unsigned gpio, bool high) {
-    const uint32_t ppid = 0x588 + gpio - 1;
-    IOMemoryMap *map[3] = {};
-    br_arbiter arb = {mapped(0xc400000, 0x3000, &map[0]), mapped(0xc42d000, 0x4000, &map[1]), 0};
-    int rc = -ENOMEM, apid = -1;
-    if (arb.core && arb.cnfg) {
+// One peripheral of a power chip, by its SID and number, if it is ours to write.
+struct Pmic {
+    IOMemoryMap *map[4] = {};
+    br_arbiter arb = {nullptr, nullptr, 0};
+    volatile uint32_t *channel = nullptr, *watched = nullptr;
+    int apid = -1;
+    int open(uint32_t ppid) {
+        arb.core = mapped(0xc400000, 0x3000, &map[0]);
+        arb.cnfg = mapped(0xc42d000, 0x4000, &map[1]);
+        if (!arb.core || !arb.cnfg) return -ENOMEM;
         const uint32_t apids = arb.core[BR_FEATURES / 4] & BR_FEATURES_APIDS_MASK;
         for (uint32_t i = 0; i < apids && i < 1024; ++i) {
             const uint32_t entry = arb.core[(BR_APID_MAP + 4 * i) / 4];
             if (entry && (entry >> 8 & 0xfff) == ppid && (arb.cnfg[(BR_CNFG_OWNER + 4 * i) / 4] & 7u) == arb.ee) apid = (int)i;
         }
-        rc = -ENXIO;   // not ours to write
-        volatile uint32_t *channel = apid < 0 ? nullptr : mapped(0xc500000 + (uint64_t)BR_CHNL_APID_STRIDE * (unsigned)apid, BR_CHNL_APID_STRIDE, &map[2]);
-        if (channel) {
-            const uint8_t writes[3][2] = {{0x44, (uint8_t)(high ? 0x80 : 0)}, {0x40, 1}, {0x46, 0x80}};   // level, output, enabled
-            rc = 0;
-            for (unsigned i = 0; i < 3 && !rc; ++i) rc = br_write8(channel, 0, writes[i][0], writes[i][1]) ? -EIO : 0;
-        }
+        if (apid < 0) return -ENXIO;
+        channel = mapped(0xc500000 + (uint64_t)BR_CHNL_APID_STRIDE * (unsigned)apid, BR_CHNL_APID_STRIDE, &map[2]);
+        return channel ? 0 : -ENOMEM;
     }
-    for (IOMemoryMap *m : map) if (m) m->release();
+    int write(uint8_t at, uint8_t value) {return br_write8(channel, 0, at, value) ? -EIO : 0;}
+    int read(uint8_t at, uint8_t *value) {
+        if (!watched) watched = mapped(0xc440000, 0x8000, &map[3]);
+        return !watched ? -ENOMEM : br_read8(watched, &arb, apid, at, value) ? -EIO : 0;
+    }
+    ~Pmic() {for (IOMemoryMap *m : map) if (m) m->release();}
+};
+// The regulator chips' reset lines: PMR735B (SPMI SID 5) GPIO 3 and 4, an output that is high when the chip may run. As AsteroidsWifi.cpp
+// drives GPIO 1 of the same chip.
+int pmicGpio(unsigned gpio, bool high) {
+    Pmic pmic;
+    int rc = pmic.open(0x588 + gpio - 1);
+    const uint8_t writes[3][2] = {{0x44, (uint8_t)(high ? 0x80 : 0)}, {0x40, 1}, {0x46, 0x80}};   // level, output, enabled
+    for (unsigned i = 0; i < 3 && !rc; ++i) rc = pmic.write(writes[i][0], writes[i][1]);
     return rc;
 }
 #endif
@@ -493,6 +510,36 @@ int asteroids_camera_draw(const void *owner, const struct asteroids_camera_drawi
     IOLockUnlock(s->lock);
     return his ? asteroids_icp_draw(ask, out) : -EPERM;
 }
+// The lights: they need no camera, and one that stops leaves them on, as iOS's torch does. They go off with whoever switched them on.
+static int light(Service *s, unsigned ma, unsigned ms) {
+    Pmic pmic;
+    const int rc = pmic.open(LightPeripheral);
+    if (rc) return rc;
+    s->light.context = &pmic;
+    s->light.read = [](void *p, uint8_t at, uint8_t *value) {return static_cast<Pmic *>(p)->read(at, value);};
+    s->light.write = [](void *p, uint8_t at, uint8_t value) {return static_cast<Pmic *>(p)->write(at, value);};
+    return camera_light_set(&s->light, ma, ms);
+}
+int asteroids_camera_light(const void *owner, uint64_t ma, uint64_t ms) {
+    Service *s = gService;
+    if (!s) return -ENXIO;
+    uint64_t pause = 0;
+    clock_interval_to_deadline(LightPause, 1000000, &pause);
+    IOLockLock(s->lock);
+    const uint64_t now = mach_absolute_time();
+    int rc = -EBUSY;
+    if (ma && ms && s->flashed && now - s->flashed < pause - now) ;       // the lights have to cool down
+    else if (ma || s->lit == owner) {
+        rc = s->dark = light(s, (unsigned)(ma > 10000 ? 10000 : ma), (unsigned)(ms > 10000 ? 10000 : ms));
+        if (ma && ms && !rc) {
+            s->flashed = now;
+            ++s->flashes;
+        }
+        if (ma || !rc) s->lit = ma ? owner : nullptr;      // until they are off for certain
+    } else rc = 0;
+    IOLockUnlock(s->lock);
+    return rc;
+}
 void *asteroids_camera_memory(void) {return gCamera ? gCamera->memory : nullptr;}
 // The plug-in's messages: a ring that the boot log empties. A line that is overwritten while it is read is lost, and no more.
 void asteroids_camera_log(const char *text, size_t length) {
@@ -555,8 +602,9 @@ int asteroids_camera_row(unsigned index, char *out, size_t cap) {
     const Camera *c = __atomic_load_n(&gCamera, __ATOMIC_ACQUIRE);
     const Service *s = __atomic_load_n(&gService, __ATOMIC_ACQUIRE);
     if (!c || !s) return c ? camera_row(&c->state, index, out, cap) : 0;
-    if (!index) return snprintf(out, cap, "[camera] service: wanted %d camera %u open %d starts %u err %d | frames %llu taken %llu slots %u %u %u exposure %u of %u | log %u", s->owner != nullptr, s->which, s->open,
-                                s->starts, s->error, s->number, s->taken, s->writing, s->latest, s->held, c->state.exposure, s->exposure, s->lines);
+    if (!index) return snprintf(out, cap, "[camera] service: wanted %d camera %u open %d starts %u err %d | frames %llu taken %llu slots %u %u %u exposure %u of %u | log %u | light %u mA, %u flashes, state %x %x: %d", s->owner != nullptr, s->which, s->open,
+                                s->starts, s->error, s->number, s->taken, s->writing, s->latest, s->held, c->state.exposure, s->exposure, s->lines,
+                                s->light.steady, s->flashes, s->light.state, s->light.faults, s->dark);
     return index < 4 ? camera_row(&c->state, index - 1, out, cap) : index < 7 && s->last.error ? camera_row(&s->last, index - 4, out, cap) : 0;
 }
 #ifndef KERNEL

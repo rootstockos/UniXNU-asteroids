@@ -11,6 +11,7 @@
 #include <vector>
 #include "camera_host.h"
 #include "CameraHw.h"
+#include "CameraLight.h"
 #include "CameraProbe.h"
 #define KERNEL_CAMERA 1
 #include "CameraService.h"
@@ -165,6 +166,31 @@ int pmicGpio(unsigned gpio, bool high) {
     if (high && !c.out) {c = {true, 0x35, {}, now_us}; c.reg[0] = 0x0d; c.reg[1] = 0x03; c.reg[3] = 0x80;}   // as on the phone
     c.out = high;
     CHECK(!(chip[0].out && chip[1].out && chip[0].address == chip[1].address));     // two of one address
+    return 0;
+}
+// ---- the lights' chip ----
+static struct {uint8_t reg[256]; uint64_t since; bool gone, silent, shorted; unsigned opened, gaps;} lamp;
+static bool shining(unsigned i) {
+    const uint8_t timer = lamp.reg[LightTimer + i];
+    return lamp.reg[LightModule] & 0x80 && lamp.reg[LightOn] >> i & 1 && (!(timer & 0x80) || now_us - lamp.since < (timer & 0x7f) * 10000u);
+}
+static double milliamps(unsigned i) {return shining(i) ? ((lamp.reg[LightCurrent + i] & 0x7f) + 1) * (lamp.reg[LightStep] >> i & 1 ? 5 : 12.5) : 0;}
+int Pmic::open(uint32_t peripheral) {CHECK(peripheral == 0x1ee); ++lamp.opened; return lamp.gone ? -ENXIO : 0;}
+int Pmic::read(uint8_t at, uint8_t *value) {
+    CHECK(at == LightType || at == LightType + 1 || at == LightFaults || at == LightState);
+    lamp.reg[LightFaults] = lamp.shorted && milliamps(3) > 0 ? 1 << 6 : 0;
+    *value = lamp.reg[at];
+    return lamp.silent ? -EIO : 0;
+}
+int Pmic::write(uint8_t at, uint8_t value) {
+    const bool was = shining(0);
+    if (lamp.silent) return -EIO;
+    CHECK((at >= LightTimer && at < LightModule + 1) || (at >= LightStep && at <= LightOn) || (at == LightClamp && value == 29));
+    lamp.reg[at] = value;
+    if (at == LightOn || at == LightModule) lamp.since = now_us;
+    CHECK(!(lamp.reg[LightOn] & 6));                                    // nothing is connected there
+    for (unsigned i = 0; i < 4; i += 3) CHECK(milliamps(i) <= (lamp.reg[LightTimer + i] & 0x80 ? 600 : 150));
+    if (was && !shining(0)) ++lamp.gaps;
     return 0;
 }
 static double volts(unsigned c, unsigned output) {
@@ -907,6 +933,64 @@ int main(int argc, char **argv) {
         char row[512];
         CHECK(asteroids_camera_row(0, row, sizeof row) > 0 && strstr(row, "wanted 0 camera 0 open 0 starts 3 err -60"));
         CHECK(asteroids_camera_row(4, row, sizeof row) > 0 && strstr(row, "[camera] 6 st=10 err=-60"));
+    });
+    test("the lights", [] {is.level = 6; lamp.reg[LightType] = 0x18; lamp.reg[LightType + 1] = 7;}, [&](Result) {
+        const auto both = [](double ma) {return milliamps(0) == ma && milliamps(3) == ma;};
+        CHECK(!asteroids_camera_light(&me, 0, 0) && !lamp.opened);                     // they were never on
+        CHECK(!asteroids_camera_light(&me, 50, 0) && both(50));
+        CHECK(!asteroids_camera_light(&me, 100, 0) && both(100) && !lamp.gaps);        // brighter without a gap
+        CHECK(!asteroids_camera_light(&me, 5000, 0) && both(150) && !lamp.gaps);
+        CHECK(!asteroids_camera_light(&me, 1, 0) && both(5) && !lamp.gaps);
+        now_us += 60000000;
+        CHECK(both(5));
+        CHECK(!asteroids_camera_light(&other, 0, 0) && both(5));                       // not his
+        pictures(0, 3);
+        leave(&me);
+        CHECK(both(5));                                                                // iOS's torch goes on without a camera
+        CHECK(!asteroids_camera_light(&me, 600, 300) && both(600));
+        now_us += 299000;
+        CHECK(both(600));
+        now_us += 2000;
+        CHECK(both(0));                                                                // by itself
+        CHECK(asteroids_camera_light(&me, 600, 300) == -EBUSY && both(0));
+        CHECK(!asteroids_camera_light(&me, 100, 0) && both(100));                      // the torch does not wait for that,
+        CHECK(asteroids_camera_light(&me, 600, 300) == -EBUSY && both(100));           // and stays
+        now_us += 1000000;
+        CHECK(!asteroids_camera_light(&me, 100000, 100000) && both(600));
+        now_us += 639000;
+        CHECK(both(600));
+        now_us += 2000;
+        CHECK(both(0));
+        CHECK(!asteroids_camera_light(&me, 0, 0) && !lamp.reg[LightOn] && !lamp.reg[LightModule]);
+        now_us += 1000000;
+        lamp.reg[LightState] = LightWarm;
+        CHECK(!asteroids_camera_light(&me, 600, 300) && both(300));
+        CHECK(!asteroids_camera_light(&me, 100, 0) && both(50));
+        for (uint8_t hot : {1, 0x10, 0x40}) {
+            lamp.reg[LightState] = 0;
+            CHECK(!asteroids_camera_light(&me, 100, 0) && both(100));
+            lamp.reg[LightState] = hot;
+            CHECK(asteroids_camera_light(&me, 100, 0) && both(0) && !lamp.reg[LightModule]);
+        }
+        lamp.reg[LightState] = 0;
+        lamp.shorted = true;
+        CHECK(asteroids_camera_light(&me, 100, 0) == LightBroken && both(0));
+        lamp.shorted = false;
+        char row[512];
+        CHECK(asteroids_camera_row(0, row, sizeof row) > 0 && strstr(row, "light 0 mA, 3 flashes, state 0 40: -4"));
+        lamp.reg[LightType + 1] = 4;                                                   // another chip: nothing is written
+        lamp.reg[LightCurrent] = 0x55;
+        CHECK(asteroids_camera_light(&me, 100, 0) == LightNoChip && lamp.reg[LightCurrent] == 0x55);
+        lamp.reg[LightType + 1] = 7;
+        CHECK(!asteroids_camera_light(&me, 100, 0) && both(100));
+        lamp.silent = true;
+        CHECK(asteroids_camera_light(&me, 0, 0) == LightNoAnswer && both(100));        // it did not go off,
+        lamp.silent = false;
+        CHECK(!asteroids_camera_light(&me, 0, 0) && both(0));                          // so the next one tries again
+        lamp.silent = true;
+        CHECK(asteroids_camera_light(&me, 100, 0) == LightNoAnswer);
+        lamp.gone = true;
+        CHECK(asteroids_camera_light(&me, 100, 0) == -ENXIO);
     });
     test("working mode, no camera", [] {is.level = 6; is.noWide = true;}, [&](Result) {
         CHECK(!asteroids_camera_start(&me, 0, 1000 * 16, 512, shape));

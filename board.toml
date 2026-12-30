@@ -702,10 +702,11 @@ display-corner-radius = "6400000003000000"
 
 # What the Camera app may offer (names as on the iPhone17,4, DeviceTree.d48ap). With this node the kernel also tells iOS that there are a rear and
 # a front camera (package/CameraProbe.cpp), and SpringBoard shows the app. The pictures need camera=6 (kernel_args above, docs/camera.md).
-# Left out: 'flash', a button that would do nothing, and what needs Apple's image processor.
+# flash is the button in the app and the torch in Control Center, too (package/CameraLight.h). Left out: what needs Apple's image processor.
 [os_overrides."ios-27.0.1-24A446".adt.product.camera.u32]
 auto-focus = 1
 camera-ui-version = 2
+flash = 1
 front-max-video-fps-720p = 30
 front-max-video-fps-1080p = 30
 rear-max-video-fps-720p = 30

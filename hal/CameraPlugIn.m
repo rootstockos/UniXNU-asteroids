@@ -21,6 +21,7 @@
 #include <pthread.h>
 #include <ptrauth.h>
 #include "CameraAlign.h"
+#include "CameraFlash.h"
 #include "CameraFocus.h"
 #include "CameraPicture.h"
 #include "CameraPlugIn.h"
@@ -137,6 +138,52 @@ void camera_log(const char *format, ...) {
         size_t part = length - at < ASTEROIDS_CAMERA_LOG_LINE ? length - at : ASTEROIDS_CAMERA_LOG_LINE;
         IOConnectCallStructMethod(port, AppleCameraLog, text + at, part, NULL, NULL);
     }
+}
+
+/* --- the lights beside the rear cameras --- */
+/* The torch is on for as long as iOS says; a photo's light takes its place meanwhile. */
+static struct {
+    os_unfair_lock lock;
+    unsigned torch, photo;      /* mA for each of the two */
+    uint64_t turn;              /* of the torch */
+} lamp = { .lock = OS_UNFAIR_LOCK_INIT };
+static kern_return_t lamp_shine(void) {     /* locked */
+    const unsigned ma = lamp.photo ?: lamp.torch;
+    const uint64_t in[2] = { ma, ma > (unsigned)FLASH_TORCH_MA ? FLASH_MS : 0 };
+    const io_connect_t port = service_port();
+    const kern_return_t rc = port ? IOConnectCallScalarMethod(port, AppleCameraLight, in, 2, NULL, NULL) : kIOReturnNoDevice;
+    if (rc) camera_log("light, %u mA: 0x%x", ma, rc);
+    return rc;
+}
+/* The driver looks after the chip's heat and the battery whenever it is asked for light: so it is asked every two seconds. */
+static void lamp_watch(uint64_t turn) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        os_unfair_lock_lock(&lamp.lock);
+        const bool on = lamp.torch && lamp.turn == turn;
+        if (on && !lamp.photo && lamp_shine()) lamp.torch = 0;
+        const bool more = on && lamp.torch;
+        os_unfair_lock_unlock(&lamp.lock);
+        if (more) lamp_watch(turn);
+    });
+}
+static bool lamp_torch(float level) {
+    os_unfair_lock_lock(&lamp.lock);
+    lamp.torch = level > 0 ? (unsigned)(10 + (FLASH_TORCH_MA - 10) * fminf(level, 1)) : 0;
+    const uint64_t turn = ++lamp.turn;
+    const bool ok = lamp.photo || !lamp_shine() || !lamp.torch;
+    if (!ok) lamp.torch = 0;
+    const bool watch = lamp.torch;
+    os_unfair_lock_unlock(&lamp.lock);
+    if (watch) lamp_watch(turn);
+    return ok;
+}
+static bool lamp_photo(unsigned ma) {
+    os_unfair_lock_lock(&lamp.lock);
+    lamp.photo = ma;
+    const bool ok = !lamp_shine();
+    if (!ok) lamp.photo = 0;
+    os_unfair_lock_unlock(&lamp.lock);
+    return ok;
 }
 
 /* --- a camera --- */
@@ -329,7 +376,7 @@ typedef struct { NSString *__unsafe_unretained name, *__unsafe_unretained type, 
     P(@"FocusMode", @"Number", @"ReadWrite", @2) P(@"FocusNow", @"Collection", @"WriteOnly", nil) \
     P(@"AutoFocusNow", @"Collection", @"WriteOnly", nil) P(@"ContinuousAutoFocusNow", @"Collection", @"WriteOnly", nil) P(@"LockAFNow", @"Collection", @"WriteOnly", nil) P(@"ManualFocusNow", @"Number", @"WriteOnly", nil) \
     P(@"AFWindowParams", @"Collection", @"ReadWrite", @[]) P(@"AFSearchPositions", @"Collection", @"ReadWrite", @[]) P(@"MatrixFocusParams", @"Collection", @"ReadWrite", @{}) \
-    P(@"AutoFocusMode", @"String", @"ReadWrite", @"AutoFocusModeMatrix") P(@"Apply3AWindowSettings", @"Boolean", @"ReadWrite", @NO) P(@"WhiteBalanceMode", @"Number", @"ReadWrite", @2) P(@"FlashMode", @"String", @"ReadWrite", @"ForceFlashOff") \
+    P(@"AutoFocusMode", @"String", @"ReadWrite", @"AutoFocusModeMatrix") P(@"Apply3AWindowSettings", @"Boolean", @"ReadWrite", @NO) P(@"WhiteBalanceMode", @"Number", @"ReadWrite", @2) P(@"FlashMode", @"String", @"ReadWrite", @"ForceFlashOff") P(@"TorchLevel", @"Number", @"ReadWrite", @0.0f) \
     P(@"AEStability", @"Number", @"ReadWrite", @0) P(@"AEConvergenceSpeed", @"Number", @"ReadWrite", @0) P(@"ExposureBias", @"Number", @"ReadWrite", @0) \
     P(@"HistogramParams", @"Collection", @"ReadWrite", @{}) P(@"VideoStabilizationStrength", @"Number", @"ReadWrite", @0) \
     P(@"FrameMetadataEnabled", @"Boolean", @"ReadWrite", @YES) P(@"CameraChannelIndex", @"Number", @"ReadOnly", about[@"Channel"]) \
@@ -345,6 +392,20 @@ static NSDictionary *stream_properties(void) {
 #undef DESCRIBE
     });
     return all;
+}
+
+/* The light is beside the rear cameras. */
+static bool lit_side(CameraStream *s) { return ![s->about[@"PortType"] isEqual:@"PortTypeFront"]; }
+static NSDictionary *properties_of(CameraStream *s) {
+    if (lit_side(s)) return stream_properties();
+    static NSDictionary *front;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableDictionary *some = [stream_properties() mutableCopy];
+        [some removeObjectForKey:@"TorchLevel"];
+        front = [some copy];
+    });
+    return front;
 }
 
 /* One line for each property that nobody expected. */
@@ -399,9 +460,9 @@ static void unexpected(const char *who, NSString *key) {
     OSStatus rc = invalid ? ErrorInvalidated : noErr;
     id value = nil;
     if (!rc) {
-        NSDictionary *known = stream_properties()[key];
+        NSDictionary *known = properties_of(self)[key];
         value = [known[@"ReadWriteStatus"] isEqualToString:@"ReadOnly"] || [key isEqualToString:@"VideoOutputConfigurations"] ? nil : values[key];
-        if ([key isEqualToString:@"SupportedPropertiesDictionary"]) value = stream_properties();
+        if ([key isEqualToString:@"SupportedPropertiesDictionary"]) value = properties_of(self);
         else if (!value && known) {
 #define ANSWER(name, type, access, answer) if (!value && [key isEqualToString:name]) value = answer;
             EVERY_STREAM_PROPERTY(ANSWER)
@@ -444,20 +505,24 @@ static void unexpected(const char *who, NSString *key) {
         old = values[key];
         values[key] = value;
         if ([key isEqualToString:@"FormatIndex"]) line = [NSString stringWithFormat:@"%@ %@", value, [[self.kind description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
-        else if ([key hasSuffix:@"FrameRate"] || [key isEqualToString:@"ZoomFactor"] || [key isEqualToString:@"VideoRecordingInProgress"]) line = [value description];
+        else if ([key hasSuffix:@"FrameRate"] || [key isEqualToString:@"TorchLevel"] || [key isEqualToString:@"ZoomFactor"] || [key isEqualToString:@"VideoRecordingInProgress"]) line = [value description];
         else if ([key isEqualToString:@"VideoOutputsEnabled"]) line = [[value description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
         else if ([key isEqualToString:@"VideoOutputHandlers"] || [key isEqualToString:@"BufferPoolsByOutput"]) line = [[dictionary(value) allKeys] componentsJoinedByString:@" "];
     }
     os_unfair_lock_unlock(&lock);
     if (line) camera_log("%s: %s = %s", [about[@"Name"] UTF8String], key.UTF8String, line.UTF8String);
     else if (!stream_properties()[key]) unexpected("stream, set", key);
+    if ([key isEqualToString:@"TorchLevel"] && lit_side(self) && !lamp_torch([value respondsToSelector:@selector(floatValue)] ? [value floatValue] : 0)) return ErrorNotSupported;
     return noErr;
 }
 @end
+/* Whether this photo is to be lit; locked. */
+static bool wants_light(CameraStream *s, NSDictionary *still) { return lit_side(s) && [still[@"FlashMode"] ?: s->values[@"FlashMode"] isEqual:@"ForceFlashOn"]; }
 
 /* --- frames --- */
-/* busy: the search for the focus goes on; place, sharp: where the lens is, 0 to 255, and what it sees there. beside: where the tele camera looks; scale 0: not known. */
-typedef struct { PictureSource picture; bool there; int camera; uint64_t number; uint64_t exposure; CMTime time; PictureLook look; bool busy; uint32_t place; float sharp; AlignPlace beside; } Frame;
+/* busy: the search for the focus goes on; place, sharp: where the lens is, 0 to 255, and what it sees there. beside: where the tele camera looks; scale 0: not known. dark: enough for
+ * iOS to want the light; stills: whether those that want it have to wait, or this is their frame, or there is none for them. */
+typedef struct { PictureSource picture; bool there; int camera; uint64_t number; uint64_t exposure; CMTime time; PictureLook look; bool busy; uint32_t place; float sharp; AlignPlace beside; bool dark; enum { StillsWait, StillsLit, StillsUnlit } stills; } Frame;
 
 /* CMCapture adds to this dictionary in place, so it has to be a mutable one. */
 static NSMutableDictionary *frame_metadata(CameraStream *s, NSDictionary *kind, double rate, CMTime time, uint64_t n, const Frame *frame, CVPixelBufferRef buffer, bool near) {
@@ -467,7 +532,7 @@ static NSMutableDictionary *frame_metadata(CameraStream *s, NSDictionary *kind, 
     NSMutableDictionary *all = [@{ @"PortType": s->about[@"PortType"], @"SensorID": s->about[@"SensorID"], @"RawSensorWidth": kind[@"SensorWidth"], @"RawSensorHeight": kind[@"SensorHeight"],
                @"QuadraBinningFactor": @1, @"FinalCropRect": whole(), @"TotalSensorCropRect": whole(),
                @"ValidBufferRect": [@{ @"X": @0, @"Y": @0, @"Width": @(CVPixelBufferGetWidth(buffer)), @"Height": @(CVPixelBufferGetHeight(buffer)) } mutableCopy],
-               @"ExposureTime": @(exposure ? lines * 6.4e-6 : 1 / 30.), @"CurrentFrameRate": @(rate), @"Gain": @(gain), @"NormalizedSNR": @25.0, @"LuxLevel": @500,
+               @"ExposureTime": @(exposure ? lines * 6.4e-6 : 1 / 30.), @"CurrentFrameRate": @(rate), @"Gain": @(gain), @"NormalizedSNR": frame && frame->dark ? @10.0 : @25.0, @"LuxLevel": @500,
                @"FocalLenIn35mmFilm": s->about[@"Focal35"], @"Timestamp": @((int64_t)(CMTimeGetSeconds(time) * 1e9)), @"FrameCount": @(n), @"AEStable": @YES, @"AWBStable": @YES } mutableCopy];
     /* CMCapture takes a search as ended with a frame that has the number of its request and a status other than 2, and looks at neither without the sums. */
     const bool busy = frame && frame->busy;
@@ -659,6 +724,10 @@ static bool deliver(CameraStream *s, uint32_t run, NSString *name, NSDictionary 
     CVBufferSetAttachments(buffer, (__bridge CFDictionaryRef)color_of(format, width, height, number(output[@"ColorSpace"], 0)), kCVAttachmentMode_ShouldPropagate);
     NSMutableDictionary *metadata = frame_metadata(s, kind, rate, frame->time, s->sent + 1, frame, buffer, frame->there && frame->camera == Tele && s->about[@"Tele"]);
     for (NSString *key in @[ @"SettingsID", @"CaptureSettingsID", @"StillImageCaptureType", @"CaptureType" ]) if (still[key]) metadata[key] = still[key];
+    os_unfair_lock_lock(&s->lock);
+    const bool lit = still && frame->stills == StillsLit && wants_light(s, still);
+    os_unfair_lock_unlock(&s->lock);
+    if (lit) metadata[@"GlobalShutterFlag"] = @1;       /* CMCapture's Exif then says that the flash fired */
     CVBufferSetAttachment(buffer, CFSTR("MetadataDictionary"), (__bridge CFTypeRef)metadata, kCVAttachmentMode_ShouldPropagate);
     PixelHandler pixels = handlers[@"PixelBufferHandler"];
     SampleHandler samples = handlers[@"SampleBufferHandler"] ?: handlers[@"DataBufferHandler"];
@@ -732,8 +801,11 @@ static void deliver_all(CameraStream *s, const Frame *frame) {
     id queue = s->values[@"StillImageBufferQueue"];
     double rate = MIN([s->values[@"MaximumFrameRate"] ?: @30 doubleValue], [s->values[@"MaximumAllowedFrameRate"] ?: @60 doubleValue]);
     rate = MIN(MAX(rate, 1), 30);
-    NSArray *stills = active ? [s->stills copy] : @[];
-    if (active) [s->stills removeAllObjects];
+    NSIndexSet *ready = !active ? nil : [s->stills indexesOfObjectsPassingTest:^BOOL(NSDictionary *still, __unused NSUInteger i, __unused BOOL *stop) {
+        return frame->stills != StillsWait || !wants_light(s, still);
+    }];
+    NSArray *stills = ready.count ? [s->stills objectsAtIndexes:ready] : @[];
+    if (ready.count) [s->stills removeObjectsAtIndexes:ready];
     /* The camera gives 30 frames a second; a stream with a lower rate gets those that keep to it. */
     bool due = !CMTIME_IS_VALID(s->last) || CMTimeGetSeconds(CMTimeSubtract(frame->time, s->last)) > .95 / rate - .005;
     if (due && !stills.count && waits && ++s->spared % 3) due = false;
@@ -1177,6 +1249,26 @@ static void tint_learned(TintModel models[Cameras], const TintSeen *left, int ca
                expf(m.shift.red), expf(m.shift.blue), expf(m.shift.light), expf(told.red), expf(told.blue), expf(told.light), m.like, models[other].seen, seconds_since(began) * 1000);
 }
 
+/* The light for a photo goes out, and the camera's look is as before. */
+static void shot_end(CameraFlash *shot, PictureLook *look) {
+    if (shot->step == FlashNone) return;
+    lamp_photo(0);
+    shot->step = FlashNone;
+    *look = shot->kept;
+    const uint64_t exposure = picture_exposure(look);
+    IOConnectCallScalarMethod(service.port, AppleCameraExpose, &exposure, 1, NULL, NULL);
+}
+static bool light_wanted(NSArray<CameraStream *> *streams) {
+    for (CameraStream *s in streams) {
+        bool wants = false;
+        os_unfair_lock_lock(&s->lock);
+        for (NSDictionary *still in s->stills) wants = wants || wants_light(s, still);
+        os_unfair_lock_unlock(&s->lock);
+        if (wants) return true;
+    }
+    return false;
+}
+
 static void *pump_thread(__unused void *context) {
     pthread_setname_np("asteroids.camera");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1190,6 +1282,8 @@ static void *pump_thread(__unused void *context) {
     static double balanced[Cameras];    /* when the colours of each were looked at last */
     static TintModel models[Cameras];
     static TintSeen seen, before;       /* the last picture; the last one of the camera before this one */
+    static CameraFlash shot;            /* a photo with the light */
+    static bool dark;
     static dispatch_once_t kept;
     dispatch_once(&kept, ^{
         tint_load(models);
@@ -1217,6 +1311,7 @@ static void *pump_thread(__unused void *context) {
                 continue;
             }
             pump.thread = false;
+            if (run.camera != NoCamera) shot_end(&shot, &looks[run.camera]);
             /* Under the lock: the next thread starts the camera after this one has stopped it. */
             if (run.camera != NoCamera) IOConnectCallScalarMethod(service.port, AppleCameraStop, NULL, 0, NULL, NULL);
             running_end(&run);
@@ -1232,7 +1327,8 @@ static void *pump_thread(__unused void *context) {
         CameraStream *chosen = nil;
         for (int i = 0; i < Cameras; i++) broken[i] = lost[i] >= most[i];
         for (CameraStream *s in streams) if ((camera = camera_for(s, run.camera, broken)) != NoCamera) { chosen = s; break; }
-        Frame frame = { .camera = camera };
+        Frame frame = { .camera = camera, .stills = camera == NoCamera || camera == Front ? StillsUnlit : StillsWait };
+        if (camera != run.camera && run.camera != NoCamera) shot_end(&shot, &looks[run.camera]);
         if (camera == NoCamera && run.camera != NoCamera) {
             IOConnectCallScalarMethod(service.port, AppleCameraStop, NULL, 0, NULL, NULL);
             running_end(&run);
@@ -1276,6 +1372,7 @@ static void *pump_thread(__unused void *context) {
             kern_return_t rc = IOConnectCallScalarMethod(service.port, AppleCameraNext, in, 2, out, &count);
             /* iOS gives a camera ten seconds for its first picture: another one has to come in time. */
             bool late = rc == kIOReturnTimeout && camera != Ultrawide && run.since && seconds_since(run.since) > 7;
+            if (shot.step != FlashNone && (rc == kIOReturnTimeout ? now_seconds() - shot.since > 4 : rc != 0)) shot_end(&shot, look);
             if (rc == kIOReturnTimeout && !late) continue;
             if (rc || count != 5 || (out[0] + 1) * run.step > service.size) {
                 camera_log("camera %d, next frame: 0x%x", camera, rc);
@@ -1306,8 +1403,24 @@ static void *pump_thread(__unused void *context) {
             }
             if (camera == Main) frame.beside = align_place(chosen ? zoom_of(chosen) : 1, &focus[Main]);
             frame.time = CMClockMakeHostTimeFromSystemUnits(out[2]);
+            FlashTurn turn = { .light = -1 };
+            const bool wanted = camera != Front && light_wanted(streams), lit = shot.step != FlashNone;
+            if (lit && !wanted) shot_end(&shot, look);      /* its stream has stopped */
+            else if (lit) {
+                Focus *f = &focus[camera];
+                turn = flash_frame(&shot, &frame.picture, frame.exposure, look, run.level, focus_busy(f) || !run.begun, (out[4] & 0xffff) != ASTEROIDS_CAMERA_NO_LENS && !f->sure && !f->held, now_seconds());
+                if (turn.search) run.begun = false, run.asked = 0;
+                if (turn.expose) IOConnectCallScalarMethod(service.port, AppleCameraExpose, &turn.expose, 1, NULL, NULL);
+                /* Another light is no other place: the lens stays. And the frames that were lit in part are not to be in the picture. */
+                if (shot.step == FlashNow) f->quiet = 0;
+                if (shot.step != FlashNone && shot.frames <= FLASH_SETTLE) run.calm.frames = 0;
+                if (turn.photo) *look = shot.kept, frame.stills = StillsLit;
+            } else if (wanted) turn = flash_begin(&shot, &frame.picture, frame.exposure, look, now_seconds());
+            if (turn.light >= 0 && !lamp_photo((unsigned)turn.light) && turn.light) shot_end(&shot, look), frame.stills = StillsUnlit;
+            if (turn.light >= 0) camera_log("photo with light: %d mA, exposure %llu%s", turn.light, frame.exposure, turn.photo ? ", this one" : "");
+            const bool shone = lit || shot.step != FlashNone;
             /* The exposure stays during a search: a brighter picture is a sharper one, by the numbers. */
-            if ((!judged || last >= judged + 3) && !focus_busy(&focus[camera])) {
+            if ((!judged || last >= judged + 3) && !focus_busy(&focus[camera]) && shot.step != FlashNow && !turn.photo) {
                 const uint64_t before = picture_exposure(look);
                 picture_judge(&frame.picture, frame.exposure, look, &mean);
                 const uint64_t after = picture_exposure(look);
@@ -1316,7 +1429,10 @@ static void *pump_thread(__unused void *context) {
                 if (look->judged) balanced[camera] = now_seconds();
                 judged = last;
             }
-            if (camera != Front) {
+            if (!shone && camera != Front) dark = flash_dark(dark, look->exposure);
+            frame.dark = dark && camera != Front;
+            if (shone) before.time = seen.time = 0;
+            else if (camera != Front) {
                 seen.camera = camera, seen.time = now_seconds(), seen.still = run.calm.frames >= 3 && align_still(&run.calm), seen.red = look->red, seen.blue = look->blue, seen.exposure = frame.exposure;
                 tint_look(&frame.picture, &seen.tint);
                 if (before.time > 0 && run.calm.frames >= 2) {
@@ -1326,6 +1442,7 @@ static void *pump_thread(__unused void *context) {
                 }
             }
             frame.look = *look, frame.look.lift = picture_lift(look, frame.exposure);
+            if (turn.photo || shot.step == FlashNow) frame.look = turn.look;
 #ifdef CAMERA_DEBUG
             report(&frame, last, mean, &run.calm, work);
 #endif
