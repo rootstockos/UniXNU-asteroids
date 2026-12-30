@@ -60,9 +60,12 @@ Notes on iOS 27:
 - HEIC photos on the VPU (2026-12-26, on by default for iOS): `video=5` also lets the Camera app's photos be coded by the VPU,
   in 0.2 to 0.3 s. In the last two runs all 13 photos were saved. Known problem: before that, once in 11 photos the VPU's firmware stopped with an
   error, which loses the photo; the ones after it are coded in software until the next start. `vt-encode=0` goes back to iOS's software encoder,
-  and a kernel built with `UNIXNU_VIDEO_ENCODER=0` has no encoder. It does not record video.
+  and a kernel built with `UNIXNU_VIDEO_ENCODER=0` has no encoder.
+- Video recording (2026-12-30, on by default for iOS): the Camera app records 1080p at 30 pictures a second, coded by the VPU, without sound. 4K is too
+  slow. `vt-encode=1` leaves the VPU the photos alone.
 - Cameras (2026-12-25, on by default for iOS 27 since 2026-12-26): iOS's Camera app shows live pictures from all four cameras:
-  0.5x ultrawide, 1x main, 2x tele, and front. Main and tele focus, by themselves and by a tap; no sound; video does not record yet. `docs/camera.md`.
+  0.5x ultrawide, 1x main, 2x tele, and front. Main and tele focus, by themselves and by a tap; no sound.
+  The camera's image processor draws the preview (`icp=7`, the default). `docs/camera.md`.
 - Bluetooth (2026-11-14): the WCN6750 through sheng's QcaBluetooth (`drivers/QcaBluetooth`), firmware read from the
   `bluetooth_a/b` partition, iOS 27 only: the controller starts and scanning works. Pairing, Bluetooth audio and sleep/wake
   are untested.

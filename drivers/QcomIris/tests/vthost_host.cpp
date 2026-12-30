@@ -298,6 +298,7 @@ static bool gNextLargeEnc = false;
 /* Tiles: the firmware codes every picture alone when the GOP is 0 (as the VPU does), or takes pictures and never answers; the pictures
  * it was given and the fixed QP. */
 static bool gFwIntra = false, gFwStall = false;
+static unsigned gFwDrains = 0;
 static std::vector<std::vector<uint8_t>> gFwPictures;
 static uint32_t gFwQp;
 
@@ -666,6 +667,7 @@ static void fwHandleCmd(const void *message, uint32_t size) {
             break;
         }
         case HFI_CMD_DRAIN: {
+            ++gFwDrains;
             uint8_t msg[256];
             struct qcom_iris_hfi_writer w;
             qcom_iris_hfi_begin(&w, msg, sizeof msg, s->session_id, 1);
@@ -750,6 +752,7 @@ struct GuestHarness {
     std::vector<uint8_t> lastEemtSbuf;
     int32_t lastEemtErr = 0;
     uint32_t eemtChunks = 0;
+    uint32_t full = 0;       /* so many pieces of coded frames find the queue full */
     int64_t lastTile = -1;
     std::vector<std::pair<int64_t, int32_t>> tiles;   /* TEem: tile, error */
 
@@ -768,6 +771,10 @@ struct GuestHarness {
         auto *self = static_cast<GuestHarness *>(ctx);
         Header h;
         CHECK(header(bytes, size, h));
+        if (h.type == cc("Eemt")) {
+            std::lock_guard<std::mutex> lk(self->mu);
+            if (self->full) { --self->full; return false; }
+        }
         GuestMsg gm;
         gm.h = h;
         gm.raw.assign(bytes, bytes + size);
@@ -1292,6 +1299,10 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
     {
         const uint64_t req = g.sendSimple(cc("esup"), uuid);
         GuestMsg rep = g.waitReply(cc("esup"), req);
+        /* A property missing here is refused by VideoToolbox itself: it would never come. */
+        for (const char *name : {"AverageBitRate", "ExpectedFrameRate", "MaxKeyFrameInterval", "ProfileLevel", "RealTime"})
+            CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>(name), strlen(name)));
+        CHECK(!containsBytes(rep.raw, reinterpret_cast<const uint8_t *>("Quality"), 7));
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
 
         Plist p;
@@ -1358,9 +1369,7 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
     };
     const bool isHevc = (codec == cc("hvc1"));
-    sendEsetInt("AverageBitRate", isHevc ? 12000000 : 8000000);
-    sendEsetInt("MaxKeyFrameInterval", 60);
-    sendEsetInt("ExpectedFrameRate", 60);
+    sendEsetInt("AverageBitRate", 1000000);
     /* Request AllowFrameReordering=true (and integer 1): must still force B-frames=0 to preserve invalid-DTS contract. */
     sendEsetBool("AllowFrameReordering", true);
     sendEsetInt("AllowFrameReordering", 1);
@@ -1387,30 +1396,22 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         CHECK(containsBytes(g.lastEpbaRaw, fmt420f, sizeof fmt420f));
     }
 
-    /* Check firmware got aligned stride/scanline + bitrate/GOP/fps/clamped-profile/B-frames=0/default limited color range */
-    const uint32_t expectStride = (w + 127u) & ~127u;
-    const uint32_t expectScanline = (h + 31u) & ~31u;
+    /* As VideoToolbox has it: the properties after esta. The device has not started yet, so they hold from the first frame. */
     {
-        for (int tries = 0; tries < 200; ++tries) {
-            bool ready = false;
-            IOLockLock(&gDeviceLock);
-            if (gFwSessions.size() == 1 && gFwSessions.begin()->second.outputStarted) ready = true;
-            IOLockUnlock(&gDeviceLock);
-            if (ready) break;
-            IOSleep(5);
-        }
         IOLockLock(&gDeviceLock);
-        CHECK(gFwSessions.size() == 1);
-        const FwSession &fw = gFwSessions.begin()->second;
-        CHECK(fw.encoder);
-        CHECK(fw.sawStrideScanline == ((expectStride << 16) | expectScanline));
-        CHECK(fw.sawBitrate == (isHevc ? 12000000u : 8000000u));
-        CHECK(fw.sawGop == 60u);
-        CHECK(fw.sawFrameRate == (60u << 16));
-        CHECK(fw.sawProfile == (isHevc ? 0u : 4u));
-        CHECK(fw.sawMaxBFrames == 0u);
-        CHECK(fw.sawSignalColorInfo == 0x34000003u);   /* limited range ('420v') default */
+        CHECK(gFwSessions.size() == 1 && !gFwSessions.begin()->second.outputStarted);
         IOLockUnlock(&gDeviceLock);
+        sendEsetInt("AverageBitRate", isHevc ? 12000000 : 8000000);
+        Plist all;   /* all at once, and the key frames by time: 1 s of 60 frames comes before 300 */
+        const int keys[3] = {all.string("ExpectedFrameRate"), all.string("MaxKeyFrameInterval"), all.string("MaxKeyFrameIntervalDuration")};
+        const int values[3] = {all.integer(60), all.integer(isHevc ? 300 : 60), all.integer(isHevc ? 1 : 5)};
+        uint8_t buf[512];
+        const uint64_t req = g.nextReq++;
+        Writer wr(buf, sizeof buf);
+        wr.header(cc("emul"), FlagRequest, uuid, req);
+        wr.plist(cc(",pro"), all, all.dict(keys, values, 3));
+        CHECK(vt_host_message(g.host, buf, wr.size(), nullptr, 0) == 0);
+        CHECK(errorOf(g.waitReply(cc("emul"), req)) == 0);
     }
 
     /* Create initial NV12 source surface: '420v' for H.264, '420f' (Camera full-range!) for HEVC Frame 1; requirePort=true tests XPC holder path too! */
@@ -1464,6 +1465,31 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
     g.waitCondition([&] { return g.eemtCount >= 1; });
     CHECK(g.lastEemtErr == 0 && g.efdsCount == 1);
 
+    /* Check firmware got aligned stride/scanline + bitrate/GOP/fps/clamped-profile/B-frames=0/default limited color range */
+    const uint32_t expectStride = (w + 127u) & ~127u;
+    const uint32_t expectScanline = (h + 31u) & ~31u;
+    {
+        for (int tries = 0; tries < 200; ++tries) {
+            bool ready = false;
+            IOLockLock(&gDeviceLock);
+            if (gFwSessions.size() == 1 && gFwSessions.begin()->second.outputStarted) ready = true;
+            IOLockUnlock(&gDeviceLock);
+            if (ready) break;
+            IOSleep(5);
+        }
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.size() == 1);
+        const FwSession &fw = gFwSessions.begin()->second;
+        CHECK(fw.encoder);
+        CHECK(fw.sawStrideScanline == ((expectStride << 16) | expectScanline));
+        CHECK(fw.sawBitrate == (isHevc ? 12000000u : 8000000u));
+        CHECK(fw.sawGop == 59u);
+        CHECK(fw.sawFrameRate == (60u << 16));
+        CHECK(fw.sawProfile == (isHevc ? 0u : 4u));
+        CHECK(fw.sawMaxBFrames == 0u);
+        IOLockUnlock(&gDeviceLock);
+    }
+
     /* Verify firmware received NV12 with exact aligned stride/scanline chroma offset, matching color range, + CAPTURE DMA cache invalidation! */
     uint32_t colorCountAfterF1 = 0;
     {
@@ -1472,8 +1498,8 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         const uint32_t yBytes = expectStride * expectScanline;
         CHECK(fw.sawSignalColorInfo == (isHevc ? 0x36000003u : 0x34000003u));
         colorCountAfterF1 = fw.signalColorInfoCount;
-        if (isHevc) CHECK(colorCountAfterF1 == colorCountBeforeF1 + 1);
-        else CHECK(colorCountAfterF1 == colorCountBeforeF1);
+        /* said at the start as 420v, and again when the first frame is 420f */
+        CHECK(colorCountAfterF1 == colorCountBeforeF1 + (isHevc ? 2 : 1));
         CHECK(fw.lastInputData.size() >= yBytes + expectStride * (expectScanline / 2));
         CHECK(fw.lastInputData[0] == 0x33 && fw.lastInputData[w - 1] == 0x33);
         CHECK(fw.lastInputData[yBytes] == 0xCC && fw.lastInputData[yBytes + w - 1] == 0xCC);
@@ -1579,9 +1605,10 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         }
         /* Frame 6: Large 24 KiB bitstream -> multi-chunk Eemt (> 16 KiB) */
         const uint32_t chunksBefore = g.eemtChunks;
+        { std::lock_guard<std::mutex> lk(g.mu); g.full = 9; }   /* no piece may be lost when the queue is full */
         sendEfrm(6, 500, false);
         g.waitCondition([&] { return g.eemtCount >= eemtBase + 2; });
-        CHECK(g.eemtChunks - chunksBefore >= 2 && g.lastEemtSbuf.size() > 24000);
+        CHECK(g.eemtChunks - chunksBefore >= 2 && g.lastEemtSbuf.size() > 24000 && !g.full);
 
         /* Surface cache LRU eviction test: > 50 unique surface IDs must trigger SurfaceRelease! */
         const uint32_t relBefore = gSurfaceReleases.load();
@@ -1592,6 +1619,30 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
             g.waitCondition([&] { return g.eemtCount >= eemtBase + 3 + i; });
         }
         CHECK(gSurfaceReleases.load() > relBefore);
+    }
+
+    /* The end while a frame is still at the device: it is awaited, not drained (which stops the Milos firmware). */
+    {
+        const unsigned drains = gFwDrains;
+        const uint32_t before = g.eemtCount;
+        gFwStall = true;
+        sendEfrm(100, 500, false);
+        const uint64_t rFin = g.sendSimple(finishFourcc, uuid);
+        usleep(300000);
+        CHECK(gFwDrains == drains && g.eemtCount == before);
+        IOLockLock(QcomIrisDeviceLock());
+        gFwStall = false;
+        struct qcom_iris_core *core = QcomIrisDeviceCore();
+        for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
+            if (core->sessions[i]) fwProcessPending(core->sessions[i], gFwSessions.begin()->second);
+        IOLockUnlock(QcomIrisDeviceLock());
+        CHECK(errorOf(g.waitReply(finishFourcc, rFin)) == 0 && gFwDrains == drains && g.eemtCount == before + 1 && g.lastEemtErr == 0);
+        /* A device that keeps it back is drained in the end, and the frame handed over as dropped. */
+        gFwStall = true;
+        sendEfrm(101, 500, false);
+        CHECK(errorOf(g.waitReply(finishFourcc, g.sendSimple(finishFourcc, uuid))) == 0);
+        CHECK(gFwDrains == drains + 1 && g.eemtCount == before + 2 && g.lastEemtErr != 0);
+        gFwStall = false;
     }
 
     /* Drain with efin or ecfr -> reply with matching FourCC */

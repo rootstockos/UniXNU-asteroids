@@ -500,9 +500,9 @@ struct Session {
     bool describedToGuest = false;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
     uint32_t encStride = 0, encScanline = 0;
-    uint32_t encBitrate = 0, encGopSize = 0, encFrameRate = 0;
+    uint32_t encBitrate = 0, encKeyFrames = 0, encKeySeconds = 0, encFrameRate = 0;   // 0: not said
     uint32_t encFinishType = cc("ecfr");
-    int32_t encProfile = -1, encLevel = -1, encAllowBFrames = 0, encFullRange = -1;
+    int32_t encProfile = -1, encLevel = -1, encFullRange = -1;
     // A tile session (ests): every frame a tile of a photo, coded alone. tilesDone: ecti answered, the worker lets the device go;
     // tilesFailed: the device stopped answering, the tiles left are refused; tileProgress: when it last did anything.
     bool tiles = false, tilesDone = false, tilesFailed = false;
@@ -510,6 +510,8 @@ struct Session {
     int32_t encQuality = -1;    // kVTCompressionPropertyKey_Quality in thousandths, -1 not said
     bool tilesLimited = false;  // InputPixelFormat was 420v: limited range
     uint64_t tileDeadline = 0;
+    uint64_t drainAt = 0;       // a video's end: when the device is asked for what is left (answerEncodeFinish)
+    uint32_t finishLeft = 0;    // and the frames that were left when finishDeadline was last set
     uint64_t tilesBegan = 0;    // for the photo's line in the log
     uint32_t tileCount = 0, tileBytes = 0;
     IOMemoryDescriptor *photo = nullptr;   // the photo's surface mapped, kept from tile to tile
@@ -1716,6 +1718,15 @@ bool plistNodeInt(const uint8_t *p, uint32_t n, uint64_t off, int64_t &out) {
         out = int64_t(plistReadBE(p + off + 1, bytes));
         return true;
     }
+    if (m == 0x22) {   // a float
+        if (off + 5 > n - 32) return false;
+        const uint32_t bits = be32(p + off + 1);
+        const int exp = int((bits >> 23) & 0xffu) - 127;
+        if (exp > 30) return false;
+        const uint32_t mant = (bits & 0x7fffff) | 0x800000, mag = exp < 0 ? 0 : exp >= 23 ? mant << (exp - 23) : mant >> (23 - exp);
+        out = (bits >> 31) ? -int64_t(mag) : int64_t(mag);
+        return true;
+    }
     if ((m & 0xf0) == 0x20) {
         const uint32_t bytes = 1u << (m & 0x0f);
         if (bytes != 8 || off + 9 > n - 32) return false;
@@ -1731,18 +1742,12 @@ bool plistNodeInt(const uint8_t *p, uint32_t n, uint64_t off, int64_t &out) {
     return false;
 }
 
-bool plistInt(const uint8_t *p, uint32_t n, int64_t &out) {
-    uint32_t offsetSize, refSize; uint64_t objects, top, table, off;
-    if (!plistMeta(p, n, offsetSize, refSize, objects, top, table)) return false;
-    if (!plistObjOffset(p, n, offsetSize, objects, table, top, off)) return false;
-    return plistNodeInt(p, n, off, out);
-}
-
-// Whether the object at `off` is the ASCII string `text`.
-bool plistNodeIs(const uint8_t *p, uint32_t n, uint64_t off, const char *text) {
+// Whether the object at `off` is the ASCII string `text`, or begins with it.
+bool plistNodeIs(const uint8_t *p, uint32_t n, uint64_t off, const char *text, bool begins = false) {
     uint64_t at = off + 1, length = 0;
-    return (p[off] & 0xf0) == 0x50 && plistLength(p, n, at, p[off], length) && length == strlen(text) && at + length <= n - 32 &&
-           !memcmp(p + at, text, length);
+    const size_t want = strlen(text);
+    return (p[off] & 0xf0) == 0x50 && plistLength(p, n, at, p[off], length) && length <= n - 32 - at &&
+           (length == want || (begins && length > want)) && !memcmp(p + at, text, want);
 }
 
 // The offset of a dictionary's value of `key`, or of the property list's one object (`key` null).
@@ -1801,6 +1806,14 @@ void setEncoderCtrl(Session *s, uint32_t cid, uint32_t val) {
     (void)ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
 }
 
+// The firmware counts the frames between two key frames, VideoToolbox from one to the next; the sooner of its two limits holds.
+void applyKeyFrames(Session *s) {
+    uint64_t frames = s->encKeyFrames;
+    const uint64_t timed = uint64_t(s->encKeySeconds) * (s->encFrameRate ? s->encFrameRate : 30);
+    if (timed && (!frames || timed < frames)) frames = timed;
+    if (frames) setEncoderCtrl(s, CidGopSize, frames > 0x7fffffff ? 0x7fffffffu : uint32_t(frames - 1));
+}
+
 void applyEncoderControls(Session *s) {
     if (s->encFrameRate) {
         uint32_t parm[51] = {};
@@ -1820,7 +1833,7 @@ void applyEncoderControls(Session *s) {
         return;
     }
     if (s->encBitrate) setEncoderCtrl(s, CidBitrate, s->encBitrate);
-    if (s->encGopSize) setEncoderCtrl(s, CidGopSize, s->encGopSize);
+    applyKeyFrames(s);
 }
 
 // --- Photos: tile sessions
@@ -1857,50 +1870,40 @@ void setTileProperties(Session *s, const uint8_t *p, uint32_t n, const char *nam
     if (have("InputPixelFormat") && plistNodeInt(p, n, off, format)) s->tilesLimited = format == int64_t(cc("420v"));
 }
 
+// The same for a video. What arrives before the first frame is what the device starts with (streamEncoder); later, the bit rate and
+// the key frames still change.
+void setVideoProperties(Session *s, const uint8_t *p, uint32_t n, const char *name) {
+    uint64_t off;
+    int64_t iv = 0;
+    auto have = [&](const char *key) { return name ? !strcmp(name, key) && plistFind(p, n, nullptr, off) : plistFind(p, n, key, off); };
+    auto number = [&](const char *key, uint32_t most, uint32_t &to) {
+        if (!have(key) || !plistNodeInt(p, n, off, iv) || iv < 0) return false;
+        to = iv > most ? most : uint32_t(iv);
+        return true;
+    };
+    if (number("AverageBitRate", 100000000, s->encBitrate) && s->encBitrate && s->outputStreaming) setEncoderCtrl(s, CidBitrate, s->encBitrate);
+    bool keys = number("ExpectedFrameRate", 240, s->encFrameRate);
+    keys = number("MaxKeyFrameInterval", 0x7fffffff, s->encKeyFrames) || keys;
+    keys = number("MaxKeyFrameIntervalDuration", 0x7fffffff, s->encKeySeconds) || keys;
+    if (keys && s->outputStreaming) applyKeyFrames(s);
+    if (have("ProfileLevel")) {
+        // HEVC: Main whatever is asked, until 10-bit P010 input is wired: hvcC (bit_depth=8), HFI_COLOR_FMT_NV12 and feedFrame() agree.
+        if (hevcSession(s)) s->encProfile = 0;
+        else if (plistNodeIs(p, n, off, "H264_Baseline", true)) s->encProfile = 0;
+        else if (plistNodeIs(p, n, off, "H264_Main", true)) s->encProfile = 2;
+        else if (plistNodeIs(p, n, off, "H264_High", true)) s->encProfile = 4;
+    }
+}
+
+// An eset (one property) or an emul (all of a dictionary).
 void setEncoderProperty(Session *s, const uint8_t *m, uint32_t n) {
     if (!s || !s->encoder) return;
-    if (s->tiles) {
-        Param all, one, value;
-        char property[64];
-        if (param(m, n, cc(",pro"), all)) setTileProperties(s, all.value, all.size, nullptr);
-        else if (param(m, n, cc(",key"), one) && plistString(one.value, one.size, property, sizeof property) && param(m, n, cc(",val"), value))
-            setTileProperties(s, value.value, value.size, property);
-        return;
-    }
-    Param key, val;
-    char name[96] = "";
-    if (!param(m, n, cc(",key"), key) || !plistString(key.value, key.size, name, sizeof name)) return;
-    if (!param(m, n, cc(",val"), val)) return;
-    int64_t iv = 0;
-    if (!strcmp(name, "AverageBitRate") && plistInt(val.value, val.size, iv) && iv > 0) {
-        s->encBitrate = iv > 245000000 ? 245000000u : uint32_t(iv);
-        if (s->open) setEncoderCtrl(s, CidBitrate, s->encBitrate);
-    } else if (!strcmp(name, "MaxKeyFrameInterval") && plistInt(val.value, val.size, iv) && iv > 0) {
-        s->encGopSize = iv > 0x7fffffff ? 0x7fffffffu : uint32_t(iv);
-        if (s->open) setEncoderCtrl(s, CidGopSize, s->encGopSize);
-    } else if (!strcmp(name, "ExpectedFrameRate") && plistInt(val.value, val.size, iv) && iv > 0) {
-        s->encFrameRate = iv > 240 ? 240u : uint32_t(iv);
-    } else if (!strcmp(name, "AllowFrameReordering") && plistInt(val.value, val.size, iv)) {
-        // emitEncoded() always sends invalid DTS (no reordering); force B-frames off even when requested.
-        (void)iv;
-        s->encAllowBFrames = 0;
-        if (s->open && !s->outputStreaming && !s->captureStreaming) setEncoderCtrl(s, CidBFrames, 0);
-    } else if (!strcmp(name, "ProfileLevel")) {
-        char prof[64] = "";
-        if (plistString(val.value, val.size, prof, sizeof prof)) {
-            if (!hevcSession(s)) {
-                if (!strncmp(prof, "H264_Baseline", 13)) s->encProfile = 0;
-                else if (!strncmp(prof, "H264_Main", 9)) s->encProfile = 2;
-                else if (!strncmp(prof, "H264_High", 9)) s->encProfile = 4;
-            } else if (!strncmp(prof, "HEVC_Main10", 11) || !strncmp(prof, "HEVC_Main", 9)) {
-                // Clamp HEVC_Main10 to HEVC_Main (0) until 10-bit P010 encoder input is wired,
-                // keeping hvcC (bit_depth=8), HFI_COLOR_FMT_NV12, and feedFrame() consistent.
-                s->encProfile = 0;
-            }
-            if (s->open && !s->outputStreaming && !s->captureStreaming && s->encProfile >= 0)
-                setEncoderCtrl(s, hevcSession(s) ? CidHevcProfile : CidH264Profile, uint32_t(s->encProfile));
-        }
-    }
+    auto *set = s->tiles ? setTileProperties : setVideoProperties;
+    Param all, one, value;
+    char name[96];
+    if (param(m, n, cc(",pro"), all)) set(s, all.value, all.size, nullptr);
+    else if (param(m, n, cc(",key"), one) && plistString(one.value, one.size, name, sizeof name) && param(m, n, cc(",val"), value))
+        set(s, value.value, value.size, name);
 }
 #endif
 constexpr uint32_t MaxGuestMessage = 16384;
@@ -2058,6 +2061,20 @@ bool describeToGuest(Session *s) {
     return sent;
 }
 
+// One piece of a coded frame. A key frame can be longer than all the guest's queue: the piece waits until the guest has made room.
+bool sendPiece(Session *s, const uint8_t *message, uint32_t length) {
+    uint64_t deadline;
+    clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+    while (!s->client->send(s->client->transport, message, length)) {
+        IOLockLock(s->lock);
+        const bool stopping = s->stopping;
+        IOLockUnlock(s->lock);
+        if (stopping || mach_absolute_time() >= deadline) return false;
+        IOSleep(1);
+    }
+    return true;
+}
+
 // Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
 void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint32_t size, bool key, int32_t error) {
     const uint32_t capacity = size + 4096;
@@ -2172,11 +2189,11 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
             s->replied = false;
             IOLockUnlock(s->lock);
             vt_host_replies = vt_host_replies + 1;
-            s->client->send(s->client->transport, message, length);
+            const bool gone = sendPiece(s, message, length);
             IOLockLock(s->lock);
             AbsoluteTime deadline;
             clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
-            while (!s->replied && !s->stopping)
+            while (gone && !s->replied && !s->stopping)
                 if (IOLockSleepDeadline(s->lock, &s->replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
             const bool replied = s->replied;
             s->awaitedRequest = 0;
@@ -2186,7 +2203,7 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
             break;
         }
         vt_host_replies = vt_host_replies + 1;
-        s->client->send(s->client->transport, message, length);
+        if (!sendPiece(s, message, length)) { failed(83, int32_t(request)); break; }
     }
     IOFree(sbuf, capacity);
     IOFree(message, MaxGuestMessage);
@@ -2492,10 +2509,24 @@ int encoderCommand(Session *s, uint32_t command) {
     return ioctl(s, IocEncoderCmd, cmd, sizeof cmd, sizeof cmd);
 }
 
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+// FinishMs from the last frame handed over; the drain after half of it.
+void finishProgress(Session *s) {
+    s->finishLeft = s->frameHead - s->frameTail;
+    clock_interval_to_deadline(FinishMs / 2, kMillisecondScale, &s->drainAt);
+    clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+}
+#endif
 // ecfr's answer, once every frame given is handed over: a codec that keeps frames back is drained; at the deadline the frames
 // still out are handed over dropped. The lock held.
 void answerEncodeFinish(Session *s) {
     if (!s->finishWanted) return;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    // A video has no B frames: each frame comes out by itself. The Milos firmware stopped (HFI_SYS_ERROR_FATAL) at the end of every
+    // video that was drained with a frame still at the device, so it is asked only when nothing comes any more.
+    if (!s->tiles && s->frameHead - s->frameTail < s->finishLeft) finishProgress(s);
+    if (!s->tiles && s->frameTail != s->frameHead && !s->draining && mach_absolute_time() < s->drainAt) return;
+#endif
     bool fedAll = true;
     for (unsigned i = s->frameTail; i != s->frameHead; ++i) if (!s->frames[i % 64].fed) fedAll = false;
     const bool pending = s->frameTail != s->frameHead;
@@ -2615,6 +2646,10 @@ void encoderWorkerMain(void *argument, wait_result_t) {
             answerEncodeFinish(s);
             if (s->stopping || s->eventHead != s->eventTail) break;
 #endif
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+            if (s->finishWanted && !s->draining && mach_absolute_time() < s->drainAt) IOLockSleepDeadline(s->lock, &s->events, s->drainAt, THREAD_UNINT);
+            else
+#endif
             if (s->finishWanted) IOLockSleepDeadline(s->lock, &s->events, s->finishDeadline, THREAD_UNINT);
             else IOLockSleep(s->lock, &s->events, THREAD_UNINT);
         }
@@ -2703,6 +2738,29 @@ void encoderPixelBufferAttributes(Session *s) {
 
 // esta: the encoder's iris media session, both queues streaming.
 // `probe`: only whether the device takes a session of the size (ests).
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+// The device started. For a video with its first frame: VideoToolbox sets the properties after esta, and bit rate, frame rate and key
+// frames are to hold from the first frame on.
+int streamEncoder(Session *s) {
+    auto refuse = [s](int error) { closeDevice(s); return error; };
+    if (!s->tiles) applyEncoderControls(s);
+    uint32_t type = TypeOutputMplane;
+    int r = ioctl(s, IocStreamon, &type, 4, 0);
+    if (r) { failed(95, r); return refuse(-12911); }
+    s->outputStreaming = true;
+    type = TypeCaptureMplane;
+    r = ioctl(s, IocStreamon, &type, 4, 0);
+    if (r) { failed(96, r); return refuse(-12911); }
+    s->captureStreaming = true;
+    s->stopping = false;
+    s->workerRunning = true;
+    if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return refuse(-12904); }
+    thread_deallocate(s->worker);
+    if (!s->tiles) trace("encoder %u: %u bit/s, %u fps, key %u or %u s", s->v4l2, s->encBitrate, s->encFrameRate, s->encKeyFrames, s->encKeySeconds);
+    return 0;
+}
+#endif
+
 int startEncoder(Session *s, uint32_t width, uint32_t height, bool probe = false) {
     if (!VtEncoder) return -12906;
     if (!width || !height || (width & 1) || (height & 1)) return -12902;
@@ -2778,17 +2836,7 @@ int startEncoder(Session *s, uint32_t width, uint32_t height, bool probe = false
         if (!mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return refuse(-12904);
         requeueCapture(s, i);
     }
-    uint32_t type = TypeOutputMplane;
-    r = ioctl(s, IocStreamon, &type, 4, 0);
-    if (r) { failed(95, r); return refuse(-12911); }
-    s->outputStreaming = true;
-    type = TypeCaptureMplane;
-    r = ioctl(s, IocStreamon, &type, 4, 0);
-    if (r) { failed(96, r); return refuse(-12911); }
-    s->captureStreaming = true;
-    s->stopping = false;
-    s->workerRunning = true;
-    if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return refuse(-12904); }
+    if (tileSession(s)) return streamEncoder(s);
 #else
     if (r || request[0] < OutputBuffers) { failed(93, r ? r : int32_t(request[0])); return -12904; }
     for (unsigned i = 0; i < OutputBuffers; ++i)
@@ -2813,7 +2861,9 @@ int startEncoder(Session *s, uint32_t width, uint32_t height, bool probe = false
     s->workerRunning = true;
     if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }
 #endif
+#ifndef QCOM_IRIS_ENABLE_ENCODER
     thread_deallocate(s->worker);
+#endif
     if (!tileSession(s)) encoderPixelBufferAttributes(s);
     trace("encoder session %u %ux%u %c%c%c%c", s->v4l2, width, height, s->codec >> 24, s->codec >> 16, s->codec >> 8, s->codec);
     return 0;
@@ -2878,6 +2928,9 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
         if (failedBefore) return -12911;
         if (done) if (const int r = prepareTiles(s, nullptr, 0)) return r;   // another photo without an epti
     }
+#endif
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    if (!s->tiles && s->open && !s->outputStreaming) if (const int r = streamEncoder(s)) return r;
 #endif
     if (!s->outputStreaming || !surfaceCount || (!tileSession(s) && (!paramS64(m, n, cc(",frm"), frame) || !param(m, n, cc(",pts"), pts) ||
         pts.size < 24)) || !param(m, n, cc(",uui"), uuid) || uuid.size < 16) return -12902;
@@ -3103,17 +3156,21 @@ void teardown(Session *s) {
 // dsup/esup: the properties the codec has, by name, each {PropertyType, ReadWriteStatus} (as macOS's host lists its
 // hardware codecs'). VideoToolbox answers a property missing here itself (kVTPropertyNotSupportedErr) and sends no dcop/ecop
 // or dset/eset for it: only that the codec runs on hardware, which dcop/ecop answer, is listed.
-void supportedProperties(Client *c, const Header &h, bool tiles) {
+void supportedProperties(Client *c, const Header &h, bool video, bool tiles) {
     Plist *p = new Plist();
     uint8_t buffer[768];
     if (!p) return;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
-    if (tiles) {
-        static const char *const listed[] = {"Quality", "YCbCrMatrix", "InputPixelFormat", "ProfileLevel", "MaxKeyFrameInterval",
-                                             "AllowTemporalCompression", "AllowFrameReordering", "RealTime"};
-        constexpr int count = sizeof listed / sizeof listed[0];
+    if (tiles || video) {
+        // A video's are those from ProfileLevel on, a photo's the first eight.
+        static const char *const names[] = {"Quality", "InputPixelFormat", "YCbCrMatrix", "ProfileLevel", "MaxKeyFrameInterval",
+                                            "AllowTemporalCompression", "AllowFrameReordering", "RealTime",
+                                            "AverageBitRate", "ExpectedFrameRate", "MaxKeyFrameIntervalDuration"};
+        constexpr int most = sizeof names / sizeof names[0];
+        const char *const *listed = tiles ? names : names + 3;
+        const int count = tiles ? 8 : most - 3;
         const int status = p->string("ReadWriteStatus"), access = p->string("ReadWrite"), entry = p->dict(&status, &access, 1);
-        int keys[count + 1], entries[count + 1];
+        int keys[most + 1], entries[most + 1];
         for (int i = 0; i < count; ++i) { keys[i] = p->string(listed[i]); entries[i] = entry; }
         keys[count] = p->string("UsingHardwareAcceleratedVideoEncoder");
         const int readOnly = p->string("ReadOnly");
@@ -3207,11 +3264,11 @@ void decoderList(Client *c, const Header &h) {
     if (buffer) IOFree(buffer, 4096);
 }
 
-// What the encoder is offered for: vt-encode=1 photos alone (the default), 2 video alone, 3 both, 0 nothing.
+// What the encoder is offered for: vt-encode=1 photos alone, 2 video alone, 3 both (the default), 0 nothing.
 bool encodes(int what) {
     static int offered = -1;
     if (offered < 0) {
-        int value = 1;
+        int value = 3;
         PE_parse_boot_argn("vt-encode", &value, sizeof value);
         offered = value & 3;
     }
@@ -3968,7 +4025,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         replyStatus(c, h, 0);
         break;
     case cc("emul"):
-        if (s && s->tiles) setEncoderProperty(s, m, n);
+        setEncoderProperty(s, m, n);
         replyStatus(c, h, 0);
         break;
     case cc("epfr"):
@@ -4007,7 +4064,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             s->finishWanted = true;
             s->finishRequest = h.request;
             s->encFinishType = h.type;
-            clock_interval_to_deadline(2000, kMillisecondScale, &s->finishDeadline);
+            finishProgress(s);
             IOLockUnlock(s->lock);
             IOLockWakeup(s->lock, &s->events, false);
         } else {
@@ -4055,7 +4112,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     }
     case cc("dsup"): case cc("esup"):
-        supportedProperties(c, h, s && tileSession(s));
+        supportedProperties(c, h, s && s->encoder, s && tileSession(s));
         break;
     case cc("dcop"): case cc("ecop"): {
         // Properties the session asks of the codec. The one it has is that it runs on hardware; anything else (an HEVC encoder

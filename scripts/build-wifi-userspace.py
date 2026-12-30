@@ -8,6 +8,7 @@ WPSS image and board data are read from the firmware partition in place), so not
 UNIXNU_WIFI_JOIN names a local file (the network name on the first line, its key on the second) that goes to wifi-test/join.txt, which
 the board joins with wifi-aj=1. Never set for a release: the file holds a network key.
 UNIXNU_VIDEO_TEST_CLIP (stage-video-firmware.py) adds package/VtPlay.m, which decodes those clips through VideoToolbox. Test images only.
+UNIXNU_VIDEO_RECORD_TEST=1 adds package/VtRecord.m, which codes video as a recording does; wants video=5. Test images only.
 UNIXNU_LIVE_ACCESS names an ssh-ed25519 public key and adds the live access (build-live-access.py): a root shell over Wi-Fi for the
 holder of the private key. Off when unset, and never set for a release.
 
@@ -93,6 +94,21 @@ if os.environ.get("UNIXNU_VIDEO_TEST_CLIP"):
         "Label": "org.unixnu.video-test", "ProgramArguments": ["/usr/libexec/unixnu-vt-play"], "RunAtLoad": True, "LaunchOnlyOnce": True,
         "UserName": "root", "ProcessType": "Interactive"}))
     print("TEST IMAGE: decodes the video test clips through VideoToolbox (package/VtPlay.m); do not release this build")
+if os.environ.get("UNIXNU_VIDEO_RECORD_TEST"):
+    recorder = out / "bin/unixnu-vt-record"
+    subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-O2", "-Wall", "-Werror", "-fobjc-arc",
+                    *(x for name in ("Foundation", "IOKit", "VideoToolbox", "CoreMedia", "CoreVideo") for x in ("-framework", name)),
+                    "-o", recorder, root / "package/VtRecord.m"], check=True)
+    record_access = out / "record-test-entitlements.plist"
+    record_access.write_bytes(plistlib.dumps({"com.apple.private.security.no-container": True,   # the user clients as cameracaptured has them
+        "com.apple.videotoolbox.encode-in-process": True, "com.apple.private.memorystatus": True,
+        "com.apple.security.iokit-user-client-class": ["IOSurfaceRootUserClient", "AppleVideoToolboxParavirtualizationUserClient"]}))
+    subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", SIGN_PAGE_SIZE, "--identifier", "org.unixnu.record-test",
+                    "--entitlements", record_access, recorder], check=True)
+    (out / "daemons/org.unixnu.record-test.plist").write_bytes(plistlib.dumps({
+        "Label": "org.unixnu.record-test", "ProgramArguments": ["/usr/libexec/unixnu-vt-record"], "RunAtLoad": True, "LaunchOnlyOnce": True,
+        "UserName": "root", "ProcessType": "Interactive"}))
+    print("TEST IMAGE: codes and decodes drawn pictures through VideoToolbox (package/VtRecord.m); do not release this build")
 if os.environ.get("UNIXNU_COLOR_TEST"):
     probe = out / "bin/unixnu-color-test"
     subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-O2", "-Wall", "-Werror", "-fobjc-arc",
