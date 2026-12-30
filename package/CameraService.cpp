@@ -22,11 +22,13 @@ class AsteroidsCameraClient : public IOUserClient {
 public:
     bool start(IOService *provider) override {return OSDynamicCast(AppleCamera, provider) && IOUserClient::start(provider);}
     IOReturn clientClose() override {       // also when the process ends
+        asteroids_camera_light(this, 0, 0);
         asteroids_camera_stop(this);
         terminate();
         return kIOReturnSuccess;
     }
     void stop(IOService *provider) override {
+        asteroids_camera_light(this, 0, 0);
         asteroids_camera_stop(this);
         IOUserClient::stop(provider);
     }
@@ -39,8 +41,8 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) override {
-        static const struct {uint8_t in, out;} shape[] = {{3, 5}, {0, 0}, {2, 5}, {1, 0}, {0, 0}, {1, 0}, {0, 4}};
-        if (selector > AppleCameraDraw || args->scalarInputCount != shape[selector].in || args->scalarOutputCount < shape[selector].out) return kIOReturnBadArgument;
+        static const struct {uint8_t in, out;} shape[] = {{3, 5}, {0, 0}, {2, 5}, {1, 0}, {0, 0}, {1, 0}, {0, 4}, {2, 0}};
+        if (selector > AppleCameraLight || args->scalarInputCount != shape[selector].in || args->scalarOutputCount < shape[selector].out) return kIOReturnBadArgument;
         int rc = 0;
         switch (selector) {
         case AppleCameraStart:
@@ -50,6 +52,7 @@ public:
         case AppleCameraNext: rc = asteroids_camera_next(this, args->scalarInput[0], (unsigned)(args->scalarInput[1] & 0xffff), args->scalarOutput); break;
         case AppleCameraExpose: rc = asteroids_camera_expose(this, args->scalarInput[0]); break;
         case AppleCameraFocus: rc = asteroids_camera_focus(this, args->scalarInput[0]); break;
+        case AppleCameraLight: rc = asteroids_camera_light(this, args->scalarInput[0], args->scalarInput[1]); break;
         case AppleCameraDraw:
             if (!args->structureInput || args->structureInputSize != sizeof(asteroids_camera_drawing)) return kIOReturnBadArgument;
             rc = asteroids_camera_draw(this, static_cast<const asteroids_camera_drawing *>(args->structureInput), args->scalarOutput);

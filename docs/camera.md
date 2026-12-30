@@ -45,7 +45,7 @@ Go up one number at a time and look at the `[camera]` rows first:
   chip). 512 of 0 to 1023 is where the lens is without current.
 
 Voltages, pins and order come from the phone's stock devicetree; a voltage is read back before it is switched on. Never written: the
-calibration memories (EEPROM) and the stabiliser. The flash LED is not touched.
+calibration memories (EEPROM) and the stabiliser. For the lights see "Flash and torch".
 
 The ultrawide camera's settings are in `package/CameraHw.c`. Those of the other three sensors are the phone maker's and not in this repository.
 They are listed in `proprietary-files.txt` and come with the board's other firmware files, from the same public mirror:
@@ -275,6 +275,27 @@ frame, for eight seconds at most. In the next run the steps were timed, and no p
   in 0.5 to 0.6 seconds from the picture to the closed file, but the first three took 2 to 4.4. With it all six of a run took 0.4 to 0.85 seconds, also
   right after the start.
 
+### Flash and torch
+
+On the phone (2026-12-30) the torch took each of Control Center's levels, up to 150 mA, and seven photos in a row, at 1x and 2x, were lit by one flash each;
+the first exposure worked out for the bright light was right each time. The chip reported no heat, low battery or fault. **Not seen yet**: the automatic
+mode choosing not to fire, and the light during a video. In the dark one search for the focus found nothing in spite of the light.
+
+The two lights beside the rear cameras hang on outputs 0 and 3 of the flash driver in the power chip PM7550 (SPMI SID 1, 0xee00) and always shine
+together. The stock device tree allows 500 mA for each for good and 1500 mA for 1.28 s. `package/CameraLight.h` allows 150 mA for good and 600 mA
+for 0.64 s, once a second; the chip's own timer ends a flash. It reads the chip's state each time: nothing when the battery is too low or the chip too hot,
+half when it is warm. The lights go off when cameracaptured ends. The first `[camera]` row says what they do.
+
+- `flash = 1` in `board.toml` makes iOS offer the button in the app and the torch in Control Center. iOS sets the torch with the stream's
+  property `TorchLevel`, from 0 to 1, also when no camera runs. The plug-in asks the driver again every two seconds, so that it looks at the heat.
+- For a photo with the light iOS sends `FlashMode` = `ForceFlashOn` and expects one picture. The plug-in (`hal/CameraFlash.h`) first shines a little, until the
+  exposure is right and, if the lens is not where it should be, a search has ended (three seconds at most). From what that light added it works out the exposure
+  for the bright one, corrects it up to three times by what the sensor sees, and takes the first frame that is right, with its own white balance.
+- `GlobalShutterFlag` = 1 in that frame's metadata makes CMCapture write into the photo that the flash fired.
+- In automatic mode iOS fires when `NormalizedSNR` is below 16. The plug-in says 10 when the exposure is above 60% of the longest one, until it is below
+  35%, else 25. That is a guess at some 40 lux.
+- The temperature sensor beside the lights is not read.
+
 ## The image processor
 
 The phone has hardware that turns raw pictures into finished ones (IPE and BPS, which Linux's clock driver calls OPE and BPS). A processor of its
@@ -348,4 +369,4 @@ detail is left.
 
 ## Missing
 
-The microphones (so videos are silent), the flash, the sensors' full resolution, and the image processor's own means against grain and the lens's shadows.
+The microphones (so videos are silent), the sensors' full resolution, and the image processor's own means against grain and the lens's shadows.

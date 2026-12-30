@@ -19,6 +19,8 @@ enum {
     AppleCameraDraw,      /* in: asteroids_camera_drawing (structure); out: where the picture's brightness and colour begin in memory type 1, bytes from
                            * row to row, milliseconds. Memory type 1, for reading and writing, is there only with the image processor (icp=7): the picture to draw
                            * from lies at its start. Not possible just now: another error than these, and nothing is lost. */
+    AppleCameraLight,     /* in: mA for each of the two lights beside the rear cameras, and for how many milliseconds; 0: until it is changed. No camera has to
+                           * run. The limits are in package/CameraLight.h; an error means that they are off now, or, for a flash too soon after another one, as they were. */
 };
 /* A picture in 12 bits (one value in 16), red first, black 0, without a gap between its rows; to NV12. What of it, in 1/256 of a value. With curve,
  * through hal/CameraPicture.h's picture_curve() after the first matrix. The matrices are in 1/1024, for red, green and blue; the second one's rows are
@@ -44,6 +46,7 @@ int asteroids_camera_expose(const void *owner, uint64_t exposure);
 int asteroids_camera_focus(const void *owner, uint64_t position);
 void asteroids_camera_log(const char *text, size_t length);
 int asteroids_camera_draw(const void *owner, const struct asteroids_camera_drawing *ask, uint64_t out[4]);
+int asteroids_camera_light(const void *owner, uint64_t ma, uint64_t ms);
 void *asteroids_camera_memory(void);      /* an IOMemoryDescriptor, or null */
 /* IcpProbe.cpp, or nothing (LegacyDisplayStubs.c): the image processor beside the cameras. join: a camera is open now, so it may start, on a thread of its
  * own; leave: the cameras' clocks go off as soon as this comes back. */

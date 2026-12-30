@@ -82,10 +82,10 @@ static void furnish(int which) {
     });
 }
 /* With lamp_ the picture is as bright as the exposure makes it: 1 is scene[] as it is at the longest one of the main camera. The others get less light. */
-static float lamp_; static const float gets_[4] = { .87f, 110 / 70.f / 2.4f /* furnish() has it darker already */, 1, 1 };
+static _Atomic int shine_, shone_[4] /* off, the torch, before a photo, for it */, refuse_; static float ours_; static float lamp_; static const float gets_[4] = { .87f, 110 / 70.f / 2.4f /* furnish() has it darker already */, 1, 1 };
 static void expose(int buffer) {
     static float made[3]; static int of[3]; static uint32_t starts_[3];
-    const int which = camera_; const float by = lamp_ * gets_[which] * (float)exposure_ / (float)PICTURE_EXPOSURE_MAX;
+    const int which = camera_; const float by = (lamp_ + ours_ * (float)shine_ / 600) * gets_[which] * (float)exposure_ / (float)PICTURE_EXPOSURE_MAX;
     if (!(lamp_ > 0) || (made[buffer] == by && of[buffer] == which && starts_[buffer] == (uint32_t)used[which])) return;
     made[buffer] = by, of[buffer] = which, starts_[buffer] = (uint32_t)used[which];
     uint8_t to[256]; for (int i = 0; i < 256; i++) to[i] = (uint8_t)(i <= 16 ? i : fminf(255, 16.5f + (float)(i - 16) * by));
@@ -183,6 +183,9 @@ kern_return_t test_scalar(mach_port_t c, uint32_t sel, const uint64_t *in, uint3
     case AppleCameraExpose: CHECK(n == 1 && in[0] >= PICTURE_EXPOSURE_MIN && in[0] <= PICTURE_EXPOSURE_MAX, "exposure %llu", in[0]); exposure_ = in[0]; if (camera_ != 3) rear_ = in[0]; exposed++; lit_ = number_; return 0;
     case AppleCameraFocus: CHECK(n == 1 && on && (camera_ == 1 || camera_ == 2) && in[0] >= 208 && in[0] <= 960, "focus %llu of %d", in[0], camera_);
         CHECK(sought_ || number_ >= lit_ + 3 || number_ >= begun_ + 30, "a search %llu frames after a change of the exposure", number_ - lit_); sought_ = true; aim_ = (int)in[0]; return 0;
+    case AppleCameraLight: CHECK(n == 2 && in[0] <= 600 && (in[0] > 150) == (in[1] != 0) && in[1] <= 640, "light %llu %llu", in[0], in[1]);
+        if (refuse_ && in[0]) { shine_ = 0; return kIOReturnError; }
+        shine_ = (int)in[0]; shone_[!in[0] ? 0 : in[0] < 150 ? 1 : in[0] == 150 ? 2 : 3]++; return 0;
     case AppleCameraNext:
         CHECK(n == 2 && *m == 5 && on, "next %u %u", n, *m);
         if (camera_ == silent) { usleep((useconds_t)in[1] * 1000); return kIOReturnTimeout; }
@@ -262,7 +265,7 @@ int main(int argc, char **argv) {
             CHECK([get(o, @"VideoOutputConfigurations", 0)[@"Metadata"][@"SkyMaskConfiguration"][@"Width"] intValue] == 256, "defaults");
         }
         /* A preview from two cameras at a time, a pool each. */
-        static _Atomic int seen[3], wrong; static double level, corner[3], centre[3], zoomed[3]; static _Atomic int status[3], stable[3], ended[3], place[3], command, early; static CMTime before[3];
+        static _Atomic int seen[3], wrong; static double level, corner[3], centre[3], zoomed[3]; static _Atomic int dim_; static _Atomic int status[3], stable[3], ended[3], place[3], command, early; static CMTime before[3];
         static const uint32_t formats[] = { PICTURE_420F, PICTURE_420V, PICTURE_BGRA };
         void (^taker)(CVPixelBufferRef, CMTime) = nil;
         NSMutableArray *pools = [NSMutableArray array];
@@ -415,6 +418,36 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 2; i++) { RUN(a, stop); RUN(b, start); SHOWS(0, "0.5x for the colours"); usleep(200000); RUN(b, stop); RUN(a, start); SHOWS(2, "1x for the colours"); FRAMES(12); }
         CHECK(tinted >= learned + 3 && [tint_[1] intValue] >= 3, "0.5x: colours learned %d", tinted - learned);
         printf("from 1x to 2x the picture jumped by %.1f%%, then %.1f%% and %.1f%%; back %.1f%%\n", jumped[0] / 4.8, jumped[1] / 4.8, jumped[2] / 4.8, jumped[3] / 4.8);
+        /* A photo in the dark with the light, and one without; then with the torch on, and when the lights refuse. */
+        CHECK(get(a, @"SupportedPropertiesDictionary", 0)[@"TorchLevel"] && get(b, @"SupportedPropertiesDictionary", 0)[@"TorchLevel"] && !get(front, @"SupportedPropertiesDictionary", 0)[@"TorchLevel"], "a torch in front");
+        set(a, @"VideoOutputHandlers", @{ @"PrimaryScaler": @{ @"PixelBufferHandler": ^(CVPixelBufferRef p, CMTime t) { NSDictionary *m = CFBridgingRelease(CVBufferCopyAttachment(p, CFSTR("MetadataDictionary"), NULL)); dim_ = [m[@"NormalizedSNR"] intValue]; taker(p, t); } } });
+        set(a, @"StillImageBufferQueue", (__bridge id)queue);
+        set(a, @"VideoOutputConfigurations", @{ @"StillImage": @{ @"Width": @4032, @"Height": @3024, @"PixelFormat": @(PICTURE_420F) } });
+        lamp_ = 4; FRAMES(60); CHECK(dim_ == 25, "iOS thinks it is dark: %d", dim_);
+        lamp_ = .02f, ours_ = 3; FRAMES(60); CHECK(dim_ == 10, "iOS does not know that it is dark: %d", dim_);
+        const uint64_t usual = exposure_; const int first = shone_[3];
+        for (int i = 0; i < 4; i++) {
+            const bool light = i != 1; refuse_ = i == 3;
+            if (i == 2) { set(a, @"TorchLevel", @.5); CHECK(shine_ == 80, "torch %d", shine_); FRAMES(40); }
+            const int torch = shine_, photos_ = shone_[3];
+            set(a, @"StillImageCaptureNow", @{ @"SettingsID": @(50 + i), @"FlashMode": light ? @"ForceFlashOn" : @"ForceFlashOff" });
+            int left = 800; while (!(still = (CMSampleBufferRef)CMBufferQueueDequeueAndRetain(queue)) && left--) usleep(5000);
+            CHECK(still, "photo %d never came", i); if (!still) continue;
+            NSDictionary *m = (__bridge NSDictionary *)CMGetAttachment(still, CFSTR("MetadataDictionary"), NULL); CVPixelBufferRef p = CMSampleBufferGetImageBuffer(still);
+            CVPixelBufferLockBaseAddress(p, 1); double sum = 0; const uint8_t *at = CVPixelBufferGetBaseAddressOfPlane(p, 0); const size_t row = CVPixelBufferGetBytesPerRowOfPlane(p, 0);
+            for (size_t y = 0; y < 100; y++) for (size_t x = 0; x < 100; x++) sum += at[(y * 30 + 12) * row + x * 40 + 20] / 10000.;
+            CVPixelBufferUnlockBaseAddress(p, 1);
+            printf("photo %d: brightness %.0f after %.2f s, exposure %.4f s\n", i, sum, (800 - left) * .005, [m[@"ExposureTime"] doubleValue] * [m[@"Gain"] doubleValue]);
+            CHECK([m[@"SettingsID"] intValue] == 50 + i && [m[@"GlobalShutterFlag"] intValue] == (light && !refuse_) && shone_[3] == photos_ + (light && !refuse_), "photo %d: %d, light %d", i, [m[@"GlobalShutterFlag"] intValue], shone_[3] - photos_);
+            if (light && !refuse_) CHECK(sum > 70 && sum < 190, "photo %d: brightness %.0f", i, sum);
+            CFRelease(still); FRAMES(6); CHECK(shine_ == (refuse_ ? 0 : torch), "afterwards %d, not %d", shine_, torch);
+            camera_photo_done();
+        }
+        refuse_ = 0; set(a, @"TorchLevel", @0); FRAMES(60); CHECK(shone_[3] == first + 2 && exposure_ > usual / 2 && exposure_ < usual * 2, "afterwards the exposure is %llu, not %llu", exposure_, usual);
+        set(a, @"TorchLevel", @1); CHECK(shine_ == 150, "torch %d", shine_); set(a, @"TorchLevel", @0); CHECK(!shine_, "torch %d", shine_);
+        /* The camera stops in the middle of it. */
+        set(a, @"StillImageCaptureNow", @{ @"SettingsID": @60, @"FlashMode": @"ForceFlashOn" }); FRAMES(3); CHECK(shine_ == 150, "before the photo %d", shine_); RUN(a, stop); usleep(200000); CHECK(!shine_ && !on, "left on: %d", shine_);
+        set(a, @"VideoOutputHandlers", @{ @"PrimaryScaler": @{ @"PixelBufferHandler": taker } }); ours_ = 0, lamp_ = .8f; RUN(a, start); FRAMES(20);
         RUN(a, stop); usleep(100000); lamp_ = 0; fill(scene[0], 0, 60), fill(scene[1], 1, 60), fill(scene[2], 2, 60); RUN(a, start);
         /* A tele camera that does not work, then no main one: the next best. */
         dead = 1; set(a, @"ZoomFactor", @3); SHOWS(2, "3x without the tele camera"); CHECK(!zoomed[0], "a label for the main one"); RUN(a, stop); usleep(200000);

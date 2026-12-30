@@ -745,7 +745,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp', hid_source, hid_probe, *gmu_sources, *smmu_sources, *vote_sources,
            KITS / 'AsteroidsWifi.cpp', KITS / 'AsteroidsWifiFiles.c',
            KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.c', KITS / 'BluetoothFirmware.h', KITS / 'WcnPower.h',
-           KITS / 'CameraProbe.cpp', KITS / 'CameraService.cpp', KITS / 'CameraService.h', KITS / 'CameraHw.c', KITS / 'CameraHw.h', KITS / 'QcomCamCci.c', KITS / 'QcomCamCci.h',
+           KITS / 'CameraProbe.cpp', KITS / 'CameraService.cpp', KITS / 'CameraService.h', KITS / 'CameraHw.c', KITS / 'CameraHw.h', KITS / 'CameraLight.h', KITS / 'QcomCamCci.c', KITS / 'QcomCamCci.h',
            KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', KITS / 'VideoEncodeTest.cpp', KITS / 'VideoEncodeTest.h', KITS / 'Sm7635VideoCc.c', KITS / 'Sm8550AppsSmmu.c', KITS / 'ShengScm.h',
            KITS / 'AppsSmmuLock.h', KITS / 'AsteroidsGeniUart.c', KITS / 'AsteroidsGeniUart.h',
            *kit_sources, *[KITS / (stem + '.cpp') for stem in ('CpuFreqProbe', 'CpuTopProbe', 'PanelProbe', 'AdspProbe', 'WpssProbe', 'BatteryProbe', 'ButtonProbe',

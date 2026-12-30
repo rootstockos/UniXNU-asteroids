@@ -15,6 +15,11 @@ void store64(volatile uint8_t *at, uint64_t value);
 void clean(const volatile void *start, size_t length);
 static inline void barrier() {}
 int pmicGpio(unsigned gpio, bool high);
+struct Pmic {                       // the chip with the lights
+    int open(uint32_t peripheral);
+    int read(uint8_t at, uint8_t *value);
+    int write(uint8_t at, uint8_t value);
+};
 
 void IOLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void IOSleep(unsigned ms);
