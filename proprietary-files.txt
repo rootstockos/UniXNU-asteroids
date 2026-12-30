@@ -15,6 +15,9 @@ tfa98xx.cnt|f25b729d1d361cd70d30f61d571dd3c4afc5709312911eacf89ac40bb06681ef
 # Video (Iris2 VPU, two pipes)
 vpu20_2v.mbn|1d1b7cf1120fe292be2688ae38079fabc61cd68da406fc104ee3d72306c13362
 
+# Image processor (ICP: it runs IPE and BPS for the cameras; without it the CPU draws the preview)
+-CAMERA_ICP.mbn|4ddf32ec1e8d79783035f72846ed168aea35214d9e4bc0f581aca931ebf1e286
+
 # Cameras (sensormodule: the settings of the main, the tele and the front sensor, scripts/camera_sensors.py, without them only the ultrawide camera works; tuned: how the four see white, scripts/camera_tuning.py)
 @fetch https://gitlab.com/NullDebris/proprietary_vendor_nothing_asteroids/-/raw/7d498e06705f7de4ecbe6fb932ac19ce0995e148/proprietary/vendor/lib64/camera/
 -com.qti.sensormodule.arcanine_shinetech_s5kgn9_main.bin|a24f22ad462264673964491c1bbde3617fd5e18c48e7a569609fc86e4df5ba0c

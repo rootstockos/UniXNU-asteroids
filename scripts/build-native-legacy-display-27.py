@@ -719,8 +719,8 @@ compile_cpp(KITS / 'CameraService.cpp', board_dir / 'CameraService.o', ('-I', st
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_CameraService.cpp',
      board_dir / 'CameraService.o', board_dir / 'CameraService.late.o'])
 board_objects.append(board_dir / 'CameraService.late.o')
-# The image processor's start-up test (icp=N), only with its firmware at hand: UNIXNU_ICP_FIRMWARE (stage-video-firmware.py).
-if os.environ.get('UNIXNU_ICP_FIRMWARE'):
+# The cameras' image processor (icp=N, board.toml has 7), for iOS as the encoder is: a kernel with one of the video tests has no room for it.
+if by_default:
     for name in ('IcpWire', 'IcpPicture', 'IcpColour'): compile_c(KITS / f'{name}.c', board_dir / f'{name}.board.o', extra=('-I', str(KITS), '-Oz'))
     compile_cpp(KITS / 'IcpProbe.cpp', board_dir / 'IcpProbe.o', ('-I', str(KITS), '-I', str(smmu4k), '-Oz'))
     board_objects += [board_dir / 'IcpWire.board.o', board_dir / 'IcpPicture.board.o', board_dir / 'IcpColour.board.o', board_dir / 'IcpProbe.o']
