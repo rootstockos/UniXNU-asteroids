@@ -32,6 +32,12 @@ trees.update({name: ['-I', str(module / 'out' / name)] for name in ('mac80211', 
 trees['generated'] = trees['cfg80211']
 trees['crypto'] = ['-I', str(module / 'shim/crypto'), '-I', str(module / 'out/crypto')]
 
+# The kernel's code window is full (the prelink step says "Native code would collide with collection data"). These files only scan, join, set and
+# report, and no data packet goes through them: they are built for size. The packets' way (tx, rx, dp, sta_info, util, ath11k_mac) keeps -O2.
+FOR_SIZE = {'mac80211': {'mlme.c', 'cfg.c', 'chan.c', 'scan.c', 'iface.c', 'main.c', 'offchannel.c', 'spectmgmt.c'},
+            'ath11k': {'wmi.c', 'reg.c', 'qmi.c'}}
+FOR_SIZE_TREES = {'cfg80211', 'generated'}
+
 jobs = []
 for line in (module / 'tools/sources.txt').read_text().splitlines():
     line = line.strip()
@@ -55,14 +61,15 @@ for line in (module / 'tools/sources.txt').read_text().splitlines():
     if name == 'src/nw_crypto_mac80211.c': extra = trees['crypto'] + trees['mac80211']
     if tree == 'crypto' and name == 'aes-siv.c':
         extra = [*extra, '-Daes_siv_encrypt=nw_aes_siv_encrypt', '-Daes_siv_decrypt=nw_aes_siv_decrypt']
-    jobs.append((src, obj, extra))
+    size = ['-Os'] if tree in FOR_SIZE_TREES and name != 'util.c' or Path(name).name in FOR_SIZE.get(tree, ()) else []
+    jobs.append((src, obj, extra, size))
 
 def build(job):
-    src, obj, extra = job
+    src, obj, extra, size = job
     raw_obj = raw / obj.name
     dependencies = raw_obj.with_suffix('.d')
     identity = raw_obj.with_suffix('.inputs.json')
-    command = [clang, '-c', *extra, *flags, '-MD', '-MF', str(dependencies), str(src), '-o', str(raw_obj)]
+    command = [clang, '-c', *extra, *flags, *size, '-MD', '-MF', str(dependencies), str(src), '-o', str(raw_obj)]
     if raw_obj.exists() and identity.exists():
         record = json.loads(identity.read_text())
         if record.get('schema') == 1 and record.get('command') == command and record.get('object_sha256') == hashlib.sha256(raw_obj.read_bytes()).hexdigest() and all(
@@ -85,7 +92,7 @@ with ThreadPoolExecutor(8) as pool:
 # The module's global names (sock_release, kernel_sendmsg, ...) are common in a kernel: give every one the prefix nwk_ except the entry points the board uses.
 from wifi_entry_points import KEEP
 keep = set(KEEP)
-objs = [o for _, o, _ in jobs]
+objs = [o for _, o, *_ in jobs]
 names = set()
 llvm = Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'
 for o in raw_objects:
@@ -102,9 +109,9 @@ for o in objs:
 (out / 'build-report.json').write_text(json.dumps({
     'runtime': 'mainline', 'driver': 'ath11k_ahb', 'legacy_station_linked': False, 'hardware_verified': False,
     'objects': [{'path': str(obj), 'source': str(src), 'source_sha256': hashlib.sha256(src.read_bytes()).hexdigest(),
-                 'object_sha256': hashlib.sha256(obj.read_bytes()).hexdigest()} for src, obj, _ in jobs],
+                 'object_sha256': hashlib.sha256(obj.read_bytes()).hexdigest()} for src, obj, *_ in jobs],
     'source_identity': json.loads((module / 'out/source-identity.json').read_text()),
-    'flags': flags,
+    'flags': flags, 'for_size': sorted(obj.name for _, obj, _, size in jobs if size),
 }, indent=2) + '\n')
 for o in objs:
     print(f'OBJ {o}')

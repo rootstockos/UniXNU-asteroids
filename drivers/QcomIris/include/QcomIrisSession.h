@@ -105,6 +105,17 @@ struct qcom_iris_subscription {
     uint32_t bitstream_resolution, crop_offsets[2], bit_depth, coded_frames, fw_min_count, pic_order_cnt, color_info, profile, level,
         tier, film_grain, super_block;
 };
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+/* asteroids: what the vendor's driver sets up for an encoder beyond the pinned one, for the sessions opened next: the pipes the firmware
+ * may use; a reference buffer for each picture it keeps instead of one for all; the quality mode. For tests: one stage instead of two;
+ * the core's power kept on between its stages (a system property, sent as the core resumes); one pipe. */
+enum {QcomIrisEncodePipes = 1, QcomIrisEncodeReferences = 2, QcomIrisEncodeQuality = 4, QcomIrisEncodeSetupAll = 7,
+      QcomIrisEncodeOneStage = 8, QcomIrisEncodeKeepPower = 16, QcomIrisEncodeOnePipe = 32};
+extern uint32_t qcom_iris_encoder_setup;
+/* For the encode test's log: the packet that failed a session (type, flags, port, payload type), the flags of the last answer to a drain
+ * (top bit: there was one). */
+extern uint32_t qcom_iris_encoder_failed[4], qcom_iris_encoder_drained;
+#endif
 enum {QcomIrisInternalMax = 64};
 struct qcom_iris_internal {
     uint32_t type;                   /* enum qcom_iris_buffer */
@@ -130,6 +141,9 @@ struct qcom_iris_session {
     uint32_t frame_rate, operating_rate;
     uint32_t color_primaries, transfer, matrix, full_range;   /* HFI values; 0 reserved: none given */
     bool color_described;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    bool color_range_set;
+#endif
     struct qcom_iris_cap_value caps[QcomIrisCapMax];
     uint32_t hfi_rc_type, hfi_layer_type, hfi_layer_count;
     struct qcom_iris_subscription src_subcr, dst_subcr;
@@ -163,6 +177,12 @@ int qcom_iris_decoder_resume(struct qcom_iris_session *);
 /* Encoder: the raw input format (NV12, stride and scanlines of the surface), the coded size and frame rate. */
 int qcom_iris_encoder_set_format(struct qcom_iris_session *, uint32_t width, uint32_t height, uint32_t stride, uint32_t scanline,
                                  uint32_t frame_rate);
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+/* Encoder: signal explicit full-range (true, '420f') or limited-range (false, '420v') via HFI_PROP_SIGNAL_COLOR_INFO before input start. */
+int qcom_iris_encoder_set_color_range(struct qcom_iris_session *, bool full_range);
+/* Encoder: the HFI matrix coefficients to signal with it (primaries and transfer unspecified), 0 for none. */
+void qcom_iris_encoder_set_matrix(struct qcom_iris_session *, uint32_t matrix);
+#endif
 int qcom_iris_encoder_start_input(struct qcom_iris_session *);
 int qcom_iris_encoder_start_output(struct qcom_iris_session *);
 int qcom_iris_encoder_drain(struct qcom_iris_session *);

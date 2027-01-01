@@ -55,3 +55,7 @@ zzzzzzzzzn-board-small-memlimits.patch
 zzzzzzzzzs-board-rtc-second-offset.patch
 # SpringBoard's thread group is no longer ahead of all others for good: its score follows Apple's rule, so a waiting thread gets its turn.
 zzzzzzzzzt-board-no-ui-floor.patch
+# The capture plug-in and its settings (camera=6).
+zzzzzzzzzr-board-camera-plugin-mount.patch
+# iOS's camera service sees hardware, not a virtual machine (camera=6).
+zzzzzzzzzs-board-camera-not-virtual.patch

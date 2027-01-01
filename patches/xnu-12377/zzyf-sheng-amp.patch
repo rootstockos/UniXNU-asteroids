@@ -1,8 +1,8 @@
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
-index 768efa7f..b27d2913 100644
+index 9d423cf..89d2c99 100644
 --- a/osfmk/kern/sched_clutch.c
 +++ b/osfmk/kern/sched_clutch.c
-@@ -1379,6 +1379,39 @@ sched_clutch_bucket_init(
+@@ -1380,6 +1380,41 @@ sched_clutch_bucket_init(
  	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
  }
  
@@ -31,6 +31,8 @@ index 768efa7f..b27d2913 100644
 + * sheng: fixed priority, UI and user-initiated threads that prefer the P cluster neither migrate nor get stolen to the E cluster.
 + * The A510 cores run at a fraction of the P cores' speed and no performance controller raises their clock for a frame, so
 + * such a thread waits for (or preempts lower work on) a P core instead.
++ * Normal and lower threads may go there: an idle E core takes them, also from behind the ones that stay.
++ * All of this needs the matrix, which is filled in only when the CPU driver reports its cores (armcpu-edge=1).
 + */
 +static bool
 +sched_edge_ui_bucket_stays_on_p(pset_type_t from, pset_type_t to, sched_bucket_t bucket)
@@ -42,7 +44,7 @@ index 768efa7f..b27d2913 100644
  /*
   * sched_clutch_bucket_group_init()
   *
-@@ -1401,7 +1434,11 @@ sched_clutch_bucket_group_init(
+@@ -1402,7 +1437,11 @@ sched_clutch_bucket_group_init(
  
  	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
  	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
@@ -54,7 +56,7 @@ index 768efa7f..b27d2913 100644
  	/*
  	 * All thread groups should be initialized to be interactive; this allows the newly launched
  	 * thread groups to fairly compete with already running thread groups.
-@@ -1473,7 +1510,12 @@ sched_clutch_destroy(
+@@ -1474,7 +1513,12 @@ sched_clutch_destroy(
  static pset_id_t
  sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
  {
@@ -68,7 +70,45 @@ index 768efa7f..b27d2913 100644
  }
  
  static pset_id_t
-@@ -6359,8 +6401,8 @@ sched_edge_cpu_init_completed(void)
+@@ -4270,6 +4314,10 @@ sched_edge_config_final_push(void)
+ 			bitmap_t updated_steal_map[BITMAP_LEN(MAX_PSETS)] = {0};
+ 			for (pset_id_t src_id = 0; src_id < sched_num_psets; src_id++) {
+ 				sched_clutch_edge edge = sched_edge_config_get(src_id, dst_id, bucket);
++				/* sheng: the steal paths ask the highest bucket for all, so a bucket's map holds what any lower one allows */
++				for (sched_bucket_t lower = bucket + 1; lower < TH_BUCKET_SCHED_MAX && !edge.sce_migration_allowed; lower++) {
++					edge = sched_edge_config_get(src_id, dst_id, lower);
++				}
+ 				if ((dst_id == src_id) || edge.sce_migration_allowed) {
+ 					bitmap_set(updated_steal_map, src_id);
+ 				}
+@@ -4796,10 +4844,9 @@ sched_edge_pset_peek_steal_possible(
+ 		sched_edge_steal_silo_t steal_silo =
+ 		    sched_edge_steal_silo_from_pset_id((pset_id_t)silo_id, &steal_from_pset->pset_clutch_root);
+ 		bitmap_t populated_queues = os_atomic_load(steal_silo->sess_populated_steal_queues, relaxed);
+-		int highest_populated_bucket = lsb_first(populated_queues);
+-		if (highest_populated_bucket != -1) {
+-			sched_clutch_edge silo_edge =
+-			    sched_edge_config_get(silo_id, idle_pset->pset_id, highest_populated_bucket);
++		/* sheng: the highest bucket may be one that stays on P, with others below it that may leave */
++		for (int bucket = lsb_first(populated_queues); bucket >= 0; bucket = lsb_next(populated_queues, bucket)) {
++			sched_clutch_edge silo_edge = sched_edge_config_get(silo_id, idle_pset->pset_id, bucket);
+ 			if (silo_edge.sce_steal_allowed || (silo_id == idle_pset->pset_id)) {
+ 				/* Found eligible candidate */
+ 				return true;
+@@ -4874,10 +4921,9 @@ sched_edge_pset_steal_thread(
+ 				/*
+ 				 * Stealing not allowed to the idle_pset for threads of this QoS and
+ 				 * recommended to this silo.
+-				 * Assume that a higher QoS disallowing steal implies the same for
+-				 * all lower QoSes.
++				 * sheng: a lower QoS may still allow it (sched_edge_ui_bucket_stays_on_p()).
+ 				 */
+-				break;
++				continue;
+ 			}
+ 			if (steal_options & SCHED_EDGE_STEAL_OPTIONS_ONLY_EXCESS_LOAD) {
+ 				if (silo_edge.sce_migration_weight != 0) {
+@@ -6496,8 +6542,8 @@ sched_edge_cpu_init_completed(void)
  	edge_config_defaults[PSET_AMP_E][PSET_AMP_E] = free_spill;
  	/* P -> E */
  	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
@@ -79,7 +119,7 @@ index 768efa7f..b27d2913 100644
  #if HAS_MCORE
  	/* M -> M */
  	edge_config_defaults[PSET_AMP_M][PSET_AMP_M] = free_spill;
-@@ -6444,6 +6486,9 @@ sched_edge_cpu_init_completed(void)
+@@ -6581,6 +6627,9 @@ sched_edge_cpu_init_completed(void)
  				 * values when deciding to enforce performance islands for certain buckets.
  				 */
  #endif /* CONFIG_SCHED_PERF_ISLANDS */

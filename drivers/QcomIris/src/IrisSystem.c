@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "QcomIrisSystem.h"
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+#include "QcomIrisSession.h"
+#endif
 
 /* qcom_ubwc_cfg_data ubwc_4_0_hbb16 (SM8550) through the ubwc.h helpers */
 #define UBWC_MAX_CHANNELS 8u        /* macrotile mode: UBWC 3.1 and later */
@@ -59,7 +62,11 @@ uint32_t qcom_iris_system_interframe_powercollapse(uint8_t *buffer, uint32_t cap
 {
     struct qcom_iris_hfi_writer w;
     qcom_iris_hfi_begin(&w, buffer, capacity, 0, (*header_id)++);
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    const uint32_t v = qcom_iris_encoder_setup & QcomIrisEncodeKeepPower ? 0 : 1;
+#else
     const uint32_t v = 1;
+#endif
     qcom_iris_hfi_add(&w, HFI_PROP_INTRA_FRAME_POWER_COLLAPSE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_NONE, (*packet_id)++, &v, 4);
     return qcom_iris_hfi_size(&w);
 }

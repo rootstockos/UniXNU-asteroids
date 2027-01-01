@@ -674,31 +674,57 @@ bluetooth_objects = [Path(line.split(' ', 1)[1]) for line in bluetooth_build.spl
 require(bluetooth_objects, 'build-qca-bluetooth.py built no objects')
 board_objects += bluetooth_objects
 print(f'Bluetooth (QcaBluetooth, WCN6750): {len(bluetooth_objects)} objects')
-# asteroids: the VPU (video=N, off by default): the Iris core of QcomIris (drivers/QcomIris, sheng's component with this board's VPU 2
+# asteroids: the VPU (video=N, board.toml has 5 for iOS): the Iris core of QcomIris (drivers/QcomIris, sheng's component with this board's VPU 2
 # variant), its platform (VideoProbe.cpp), the video clock controller and the apps SMMU domain. QCOM_IRIS_DIR names another checkout.
 IRIS = Path(os.environ.get('QCOM_IRIS_DIR') or KITS.resolve().parent / 'drivers/QcomIris')
 require((IRIS / 'include/QcomIrisCore.h').is_file(), f'{IRIS}: the QcomIris module is missing')
 for name in ('Sm7635VideoCc', 'Sm8550AppsSmmu'):
     compile_c(KITS / (name + '.c'), board_dir / (name + '.board.o'), extra=('-I', str(KITS), '-Os'))
     board_objects.append(board_dir / (name + '.board.o'))
+# The encoder, iOS's HEIC photos through the VPU (VtHost.cpp, vt-encode=), is built for iOS; UNIXNU_VIDEO_ENCODER=0 leaves it out, 1 builds it
+# elsewhere. UNIXNU_VIDEO_ENCODE_TEST=1 builds only the device and its test (VideoEncodeTest.cpp, video=4 video-encode=1), and iOS is told of no
+# encoder. Either is built for size and takes the place of the kernel's decode test: the code window has no room for all. Test clips bring that back.
+encode_test = os.environ.get('UNIXNU_VIDEO_ENCODE_TEST') == '1'
+by_default = os.environ['UNIXNU_OS_PROFILE'].startswith('ios-') and not encode_test and not os.environ.get('UNIXNU_VIDEO_TEST_CLIP')
+encoder = os.environ.get('UNIXNU_VIDEO_ENCODER', '1' if by_default else '0') == '1'
+require(not (encoder and encode_test), 'UNIXNU_VIDEO_ENCODER and UNIXNU_VIDEO_ENCODE_TEST do not fit one kernel')
+os.environ['UNIXNU_VIDEO_ENCODER'] = '1' if encoder else '0'   # for build-qcom-iris.py
 iris_build = subprocess.check_output(['python3', str(KITS.resolve().parent / 'scripts/build-qcom-iris.py'), str(IRIS),
                                       str(board_dir / 'qcom-iris'), '--tree', str(ROOT)], timeout=1800, text=True)
 iris_objects = [Path(line.split(' ', 1)[1]) for line in iris_build.splitlines() if line.startswith('OBJ ')]
 require(iris_objects, 'build-qcom-iris.py built no objects')
 # After the build above, which fetches the HFI constants. The decoder device's tables are allocated at the first session. VtHost and
 # VtParavirt: VideoToolbox's paravirtualized codecs over it (video=5), the transport's classes registered late.
-for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp',
-            IRIS / 'kernel/VtParavirt.cpp'):
+for src in (KITS / 'VideoProbe.cpp', *([KITS / 'VideoEncodeTest.cpp'] if encode_test else [] if encoder else [KITS / 'VideoDecodeTest.cpp']),
+            IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp', IRIS / 'kernel/VtParavirt.cpp'):
     compile_cpp(src, board_dir / (src.stem + '.o'),
                 ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'),
                  '-I', str(IRIS / 'shim'), '-I', str(smmu4k), '-I', str(KITS), '-DQCOM_IRIS_HEAP_TABLES=1',
-                 '-DQCOM_IRIS_VPU2=1', '-Os'))
+                 '-DQCOM_IRIS_VPU2=1', '-Oz' if encoder or encode_test and src.parent == KITS else '-Os',
+                 *(['-DVIDEO_TEST_ENCODER=1'] if encode_test else []),
+                 *(['-DQCOM_IRIS_ENABLE_ENCODER=1'] if encoder or encode_test and src.stem not in ('VtHost', 'VtParavirt') else [])))
     if src.stem != 'VtParavirt': board_objects.append(board_dir / (src.stem + '.o'))
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
      board_dir / 'VtParavirt.o', board_dir / 'VtParavirt.late.o'])
 board_objects.append(board_dir / 'VtParavirt.late.o')
 board_objects += iris_objects
-print(f'VPU (QcomIris): {len(iris_objects)} objects')
+# The cameras' bring-up (camera=N, board.toml has 6 for iOS): steps in CameraHw.c, the kernel's side in CameraProbe.cpp, the camera's I2C from QcomCamera.
+for name in ('QcomCamCci', 'CameraHw'):
+    compile_c(KITS / (name + '.c'), board_dir / (name + '.board.o'), extra=('-I', str(KITS), '-Oz'))
+    board_objects.append(board_dir / (name + '.board.o'))
+compile_cpp(KITS / 'CameraProbe.cpp', board_dir / 'CameraProbe.o', ('-I', str(KITS), '-I', str(smmu4k), '-Oz'))
+board_objects.append(board_dir / 'CameraProbe.o')
+# Its service for iOS's capture plug-in (camera=6), whose classes are registered late.
+compile_cpp(KITS / 'CameraService.cpp', board_dir / 'CameraService.o', ('-I', str(KITS), '-Oz'))
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_CameraService.cpp',
+     board_dir / 'CameraService.o', board_dir / 'CameraService.late.o'])
+board_objects.append(board_dir / 'CameraService.late.o')
+# The cameras' image processor (icp=N, board.toml has 7), for iOS as the encoder is: a kernel with one of the video tests has no room for it.
+if by_default:
+    for name in ('IcpWire', 'IcpPicture', 'IcpColour'): compile_c(KITS / f'{name}.c', board_dir / f'{name}.board.o', extra=('-I', str(KITS), '-Oz'))
+    compile_cpp(KITS / 'IcpProbe.cpp', board_dir / 'IcpProbe.o', ('-I', str(KITS), '-I', str(smmu4k), '-Oz'))
+    board_objects += [board_dir / 'IcpWire.board.o', board_dir / 'IcpPicture.board.o', board_dir / 'IcpColour.board.o', board_dir / 'IcpProbe.o']
+print(f'VPU (QcomIris): {len(iris_objects)} objects' + (', with the encoder and its test' if encode_test else ', with the encoder' if encoder else ''))
 # The audio DSP firmware reader (sheng_fw_*, which AdspProbe uses): a VFS reader, so with kern_exec's BSD flags, as iPadOS 17's
 # boot progress kit builds it (build-boot-progress.py).
 compile_c(KITS / 'AdspFirmware.c', board_dir / 'AdspFirmware.bsd.o', recipe='bsd/DEVELOPMENT/kern_exec.o.json',
@@ -719,7 +745,8 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp', hid_source, hid_probe, *gmu_sources, *smmu_sources, *vote_sources,
            KITS / 'AsteroidsWifi.cpp', KITS / 'AsteroidsWifiFiles.c',
            KITS / 'BluetoothProbe.cpp', KITS / 'BluetoothFirmware.c', KITS / 'BluetoothFirmware.h', KITS / 'WcnPower.h',
-           KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', KITS / 'Sm7635VideoCc.c', KITS / 'Sm8550AppsSmmu.c', KITS / 'ShengScm.h',
+           KITS / 'CameraProbe.cpp', KITS / 'CameraService.cpp', KITS / 'CameraService.h', KITS / 'CameraHw.c', KITS / 'CameraHw.h', KITS / 'CameraLight.h', KITS / 'QcomCamCci.c', KITS / 'QcomCamCci.h',
+           KITS / 'VideoProbe.cpp', KITS / 'VideoDecodeTest.cpp', KITS / 'VideoEncodeTest.cpp', KITS / 'VideoEncodeTest.h', KITS / 'Sm7635VideoCc.c', KITS / 'Sm8550AppsSmmu.c', KITS / 'ShengScm.h',
            KITS / 'AppsSmmuLock.h', KITS / 'AsteroidsGeniUart.c', KITS / 'AsteroidsGeniUart.h',
            *kit_sources, *[KITS / (stem + '.cpp') for stem in ('CpuFreqProbe', 'CpuTopProbe', 'PanelProbe', 'AdspProbe', 'WpssProbe', 'BatteryProbe', 'ButtonProbe',
                                                                'TouchState', 'AsteroidsAudioProbe', 'AsteroidsTouchProbe', 'GpuPowerProbe',
