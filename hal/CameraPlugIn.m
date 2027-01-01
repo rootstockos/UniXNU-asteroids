@@ -155,9 +155,10 @@ static kern_return_t lamp_shine(void) {     /* locked */
     if (rc) camera_log("light, %u mA: 0x%x", ma, rc);
     return rc;
 }
-/* The driver looks after the chip's heat and the battery whenever it is asked for light: so it is asked every two seconds. */
+/* The driver looks after the chip's heat and the battery whenever it is asked for light: so it is asked every two seconds. After ten without it the
+ * kernel takes the light for forgotten; so this is not left to a queue that a busy phone may keep waiting. */
 static void lamp_watch(uint64_t turn) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         os_unfair_lock_lock(&lamp.lock);
         const bool on = lamp.torch && lamp.turn == turn;
         if (on && !lamp.photo && lamp_shine()) lamp.torch = 0;
