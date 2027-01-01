@@ -92,7 +92,9 @@ struct Service {
     uint64_t soon;                              // later than this, and the next frame but one is one of them
     int error;
     struct camera_state last;                   // of the last failure
-    const void *lit;                            // who switched the lights on
+    const void *lit;                            // who switched the lights on; the service itself: whoever did before the start
+    uint64_t until;                             // the lights go off then, unless they are asked for again
+    unsigned tries;                             // so often they did not
     struct camera_light light;
     uint64_t flashed;                           // when the last flash began
     uint32_t flashes;
@@ -536,10 +538,37 @@ int asteroids_camera_light(const void *owner, uint64_t ma, uint64_t ms) {
             ++s->flashes;
         }
         if (ma || !rc) s->lit = ma ? owner : nullptr;      // until they are off for certain
+        s->until = s->tries = 0;
+        if (!rc) clock_interval_to_deadline(LightForgotten, 1000000, &s->until);
+        IOLockWakeup(s->lock, &s->lit, false);
     } else rc = 0;
     IOLockUnlock(s->lock);
     return rc;
 }
+// The torch has no timer in the chip, and its heat is looked at only when it is asked for again, which the plug-in does every two seconds. So when
+// nobody asks any more (the program hangs), when the lights did not go off as they should, and after a start with the lights on, they are switched
+// off here. Locked. How many milliseconds until the next look; 0: they are off.
+static unsigned darken(Service *s) {
+    if (!s->lit) return 0;
+    if (mach_absolute_time() < s->until) return 1000;
+    const int rc = s->dark = light(s, 0, 0);
+    if (rc && rc != LightNoChip) return ++s->tries < 10 ? 1000 : 60000;
+    s->lit = nullptr;
+    return 0;
+}
+#ifdef KERNEL
+static void darkness(void *, wait_result_t) {
+    Service &s = *gService;
+    IOLockLock(s.lock);
+    for (;;) {
+        const unsigned ms = darken(&s);
+        uint64_t end = 0;
+        clock_interval_to_deadline(ms, 1000000, &end);
+        if (ms) IOLockSleepDeadline(s.lock, &s.lit, end, THREAD_UNINT);
+        else IOLockSleep(s.lock, &s.lit, THREAD_UNINT);
+    }
+}
+#endif
 void *asteroids_camera_memory(void) {return gCamera ? gCamera->memory : nullptr;}
 // The plug-in's messages: a ring that the boot log empties. A line that is overwritten while it is read is lost, and no more.
 void asteroids_camera_log(const char *text, size_t length) {
@@ -570,10 +599,13 @@ static bool beginService() {
     Service *s = IOMallocType(Service);
     if (!s || !(s->line = IONewZero(Line, kLines)) || !(s->lock = IOLockAlloc()) || !(allocate(CAMERA_MOST) || allocate(kSmall))) return false;
     s->latest = s->held = kNone;
+    s->lit = s;
     __atomic_store_n(&gService, s, __ATOMIC_RELEASE);
 #ifdef KERNEL
     thread_t thread = nullptr;
     if (kernel_thread_start(serve, nullptr, &thread) != KERN_SUCCESS) return false;
+    thread_deallocate(thread);
+    if (kernel_thread_start(darkness, nullptr, &thread) != KERN_SUCCESS) return false;
     thread_deallocate(thread);
     if (OSKextRegisterBoardClasses(g_kernel_kmod_info.name, asteroids_camera_static_init)) return false;
     asteroids_camera_publish();
@@ -609,4 +641,5 @@ int asteroids_camera_row(unsigned index, char *out, size_t cap) {
 }
 #ifndef KERNEL
 unsigned asteroids_camera_turn(void) {return turn();}
+unsigned asteroids_camera_darken(void) {return darken(gService);}
 #endif
