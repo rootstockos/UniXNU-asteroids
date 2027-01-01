@@ -52,6 +52,11 @@ Notes on iOS 27:
   slider work (2026-12-23); the lock and keyboard clicks were silent when last checked;
   capture runs, but what the microphone records is unchecked. Since the add-on's `audio/` mount, the Bluetooth HAL plug-in's
   XPC listeners fail in a loop in the audio server. Tested on iOS 27 only.
+  Since 2026-12-23 Safari's videos have sound: the audio server's thread with their long buffers was refused by the kernel's
+  real-time limit, which counts in ticks of a slower timer than Apple's.
+- Video (2026-12-23): `video=5` lets VideoToolbox decode H.264 and HEVC on the VPU (`drivers/QcomIris`), checked picture by
+  picture up to 1080p. Off by default: VP9, 10-bit, sleep and recovery after errors are untested. The firmware `vpu20_2v.mbn` is
+  in `proprietary-files.txt`.
 - Bluetooth (2026-11-14): the WCN6750 through sheng's QcaBluetooth (`drivers/QcaBluetooth`), firmware read from the
   `bluetooth_a/b` partition, iOS 27 only: the controller starts and scanning works. Pairing, Bluetooth audio and sleep/wake
   are untested.

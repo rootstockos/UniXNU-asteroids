@@ -33,6 +33,7 @@ extern "C" {
 #include "QcomQmp.h"
 #include "QcomRpmh.h"
 #include "QcomScm.h"
+#include "ShengScm.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "ShengAdsp.h"
@@ -266,7 +267,7 @@ int voteResources(const QcomRpmhResource &ra, const QcomRpmhResource &rb, uint32
     }
     const uint32_t addresses[2] = {ra.address, rb.address}, values[2] = {va, vb};
     QcomRpmhWrite writes[16];
-    const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, addresses, values, 2, writes, 16);
+    const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, addresses, values, ra.address == rb.address ? 1 : 2, writes, 16);
     if (!n) return -22;
     __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
     for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
@@ -282,12 +283,27 @@ int voteResources(const QcomRpmhResource &ra, const QcomRpmhResource &rb, uint32
 }
 
 // ---- secure world calls ----
+// asteroids: one yielding call at a time (ShengScm.h); the VPU's firmware calls (VideoProbe.cpp) take it too.
+IOLock *gScmLock;
+}  // namespace
+extern "C" void sheng_scm_lock(void) {
+    IOLock *lock = __atomic_load_n(&gScmLock, __ATOMIC_ACQUIRE);
+    if (!lock) {
+        IOLock *made = IOLockAlloc();
+        if (__atomic_compare_exchange_n(&gScmLock, &lock, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) lock = made;
+        else IOLockFree(made);
+    }
+    IOLockLock(lock);
+}
+extern "C" void sheng_scm_unlock(void) {IOLockUnlock(gScmLock);}
+namespace {
 struct ScmResult {int64_t x0; uint64_t x1;};
 ScmResult scm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
     ScmResult result = {-1, 0};
     for (unsigned busy = 0; busy < 20; ++busy) {
         uint64_t function = qcom_scm_fn(QCOM_SCM_SVC_PIL, command), session = 0;
         unsigned resumes = 0;
+        sheng_scm_lock();
         for (;;) {
             register uint64_t x0 __asm__("x0") = function, x1 __asm__("x1") = arginfo, x2 __asm__("x2") = a, x3 __asm__("x3") = b,
                               x4 __asm__("x4") = c, x5 __asm__("x5") = 0, x6 __asm__("x6") = session, x7 __asm__("x7") = 0;
@@ -298,6 +314,7 @@ ScmResult scm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64
             function = QCOM_SCM_INTERRUPTED;  // resume the interrupted call in its session
             session = x6;
         }
+        sheng_scm_unlock();
         if (result.x0 != QCOM_SCM_V2_EBUSY) break;
         IOSleep(30);
     }
@@ -641,6 +658,22 @@ bool startGlink() {
     return true;
 }
 
+// asteroids: the VPU's rails (asteroids_video_rails), voted here because this thread owns the TCS and the WPSS's votes of cx and mx. The
+// MM1 bus clock goes with them: a BCM with an enable mask (Linux milos.c bcm_mm1): commit, valid, vote 1.
+uint32_t gVideoRails, gWpssRails[2];
+volatile uint32_t gVideoAsk;      // the level asked for; 0: nothing asked
+volatile int32_t gVideoAnswer;    // 1: none yet
+void voteVideo() {
+    const uint32_t level = __atomic_exchange_n(&gVideoAsk, 0, __ATOMIC_ACQ_REL);
+    if (!level) return;
+    QcomRpmhResource mm1;
+    gVideoRails = level;   // voteRails reads it
+    int rc = asteroids_remote::voteRails("cx.lvl", "mx.lvl", gWpssRails[0], gWpssRails[1]);
+    if (!rc) rc = qcom_cmd_db_find(gDb, kCmdDbSize, "MM1", &mm1) ? -2 : voteResources(mm1, mm1, 1u << 30 | 1u << 29 | 1u, 1u << 30 | 1u << 29 | 1u, nullptr);
+    if (rc) gVideoRails = 0;   // asked again at the next power-on
+    __atomic_store_n(&gVideoAnswer, rc, __ATOMIC_RELEASE);
+}
+
 void adspThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "sheng-adsp");
     unsigned mode = 2;   // T40d: the DSP and GLINK start by default (battery); sheng-adsp=1 surveys only, 0 skips the DSP
@@ -661,6 +694,7 @@ void adspThread(void *, wait_result_t) {
     // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
     // a send waits for an intent or FIFO room (then it looks again every second).
     for (;;) {
+        voteVideo();
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
         pending |= asteroids_wpss_pending() != 0;
@@ -699,6 +733,12 @@ int voteRails(const char *a, const char *b, uint32_t level_a, uint32_t level_b) 
     uint32_t ia = 0, ib = 0;
     if (!gDb || !gDbRead) return -19;
     if (qcom_cmd_db_find(gDb, kCmdDbSize, a, &ra) || qcom_cmd_db_find(gDb, kCmdDbSize, b, &rb)) return -2;
+    // asteroids: the VPU (VideoProbe.cpp) needs cx and mx too, and a vote replaces the processor's last one: the higher of the two goes out.
+    if (!strcmp(a, "cx.lvl") && !strcmp(b, "mx.lvl")) {
+        gWpssRails[0] = level_a; gWpssRails[1] = level_b;
+        if (level_a < gVideoRails) level_a = gVideoRails;
+        if (level_b < gVideoRails) level_b = gVideoRails;
+    }
     if (qcom_rpmh_level_index(&ra, level_a, &ia) || qcom_rpmh_level_index(&rb, level_b, &ib)) return -22;
     return voteResources(ra, rb, ia, ib, nullptr);
 }
@@ -731,6 +771,20 @@ int pasBoot(const char *path, uint32_t pas, uint64_t base, uint64_t size, int32_
 void pasShutdown(uint32_t pas) {scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), pas, 0, 0);}
 void wakeWpss() {wake(kEvWpss);}
 }  // namespace asteroids_remote
+
+// asteroids: from the VPU's thread; 0 once voted, an error, or -60 when this thread is not serving (no DSP).
+extern "C" int asteroids_video_rails(uint32_t level) {
+    if (gVideoRails >= level) return 0;   // one caller at a time: the VPU core's lock
+    __atomic_store_n(&gVideoAnswer, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&gVideoAsk, level, __ATOMIC_RELEASE);
+    wake(kEvSend);
+    for (unsigned waited = 0; waited < 3000; waited += 5) {
+        const int32_t answer = __atomic_load_n(&gVideoAnswer, __ATOMIC_ACQUIRE);
+        if (answer <= 0) return answer;
+        IOSleep(5);
+    }
+    return -60;
+}
 
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t intent_size, uint32_t intent_count, int initiator,
                                                 const ShengAdspClient *client, void *context) {

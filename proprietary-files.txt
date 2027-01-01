@@ -11,3 +11,6 @@ gen80300_zap.mbn|c236c61cb64c3340c7003df5e580769fc4ab1fd054ee016469197bfdbb0b3ed
 
 # Speaker amplifiers (2x NXP TFA9873, I2C 0x34/0x35): the settings container scripts/prepare-asteroids-tfa.py reads
 tfa98xx.cnt|f25b729d1d361cd70d30f61d571dd3c4afc5709312911eacf89ac40bb06681ef
+
+# Video (Iris2 VPU, two pipes)
+vpu20_2v.mbn|1d1b7cf1120fe292be2688ae38079fabc61cd68da406fc104ee3d72306c13362

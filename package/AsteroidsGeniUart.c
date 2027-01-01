@@ -47,8 +47,8 @@ static IOLock *get_lock(IOLock **slot) {
     }
     return lock;
 }
-/* AppsSmmuLock.h's provider (sheng's names): the Bluetooth DMA's bypass slot is planned under it. Touch and Wi-Fi plan theirs
- * earlier in boot without it. */
+/* AppsSmmuLock.h's provider (sheng's names): Bluetooth, touch, Wi-Fi, audio and the VPU choose and set up
+ * their stream slots under it. */
 bool sm8550_apps_smmu_lock(void) {
     IOLock *lock=get_lock(&smmu_lock);if(!lock)return false;
     IOLockLock(lock);return true;

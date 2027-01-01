@@ -755,6 +755,7 @@ extern "C" void sheng_audio_probe(void);
 extern "C" void asteroids_touch_probe(void);
 extern "C" void asteroids_wifi_probe(void);
 extern "C" void sheng_bluetooth_probe(void);
+extern "C" void asteroids_video_probe(void);
 // The panel's dots per inch, a board value (/chosen display-dot-pitch): NativeLegacyDisplay::getDotPitch reads it from its provider. iOS lays
 // out the keyboard's lower row and the home gesture's distances in millimetres and takes 0 for them when the display names no pitch.
 static void publishDotPitch(IOService *nub) {
@@ -777,6 +778,7 @@ void native_legacy_display_late_probe(void) {
     native_late_probe_step=9;sheng_audio_probe();       // asteroids T41: speakers (package/AsteroidsAudioProbe.cpp); nothing without sheng-audio
     native_late_probe_step=16;asteroids_wifi_probe();   // asteroids: the WiFi module on the WPSS (package/AsteroidsWifi.cpp); nothing without wifi=5
     native_late_probe_step=17;sheng_bluetooth_probe();  // asteroids: the WCN6750's Bluetooth (package/BluetoothProbe.cpp); nothing without bluetooth=1
+    native_late_probe_step=18;asteroids_video_probe();  // asteroids: the VPU (package/VideoProbe.cpp); nothing without video=1..3
     native_late_probe_step=10;native_hid_input_probe();
     native_late_probe_step=11;
     IOService *display=pendingLegacyDisplay;if(!display){native_late_probe_step=14;return;}pendingLegacyDisplay=nullptr;
