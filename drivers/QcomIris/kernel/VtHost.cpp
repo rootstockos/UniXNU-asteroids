@@ -1616,6 +1616,17 @@ void workerMain(void *argument, wait_result_t) {
             IOLockUnlock(s->lock);
         }
     }
+    // A dfin that came while the device session closed: nobody else answers it, and every frame is handed over.
+    while (s->finishWanted) {
+        Header h;
+        h.type = cc("dfin");
+        memcpy(h.uuid, s->uuid, 16);
+        h.request = s->finishRequest;
+        s->finishWanted = false;
+        IOLockUnlock(s->lock);
+        replyStatus(s->client, h, 0);
+        IOLockLock(s->lock);
+    }
     s->workerRunning = false;
     IOLockUnlock(s->lock);
     IOLockWakeup(s->lock, &s->workerRunning, false);
@@ -3573,19 +3584,22 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         sendToGuest(c, w, buffer);
         break;
     }
-    case cc("dfin"):
-        if (s && s->workerRunning) {
-            IOLockLock(s->lock);
-            s->finishWanted = true;
-            s->finishRequest = h.request;
-            clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
-            s->pendingAtDeadline = s->pendingFrames;
+    case cc("dfin"): {
+        bool running = false;
+        if (s) {
+            IOLockLock(s->lock);   // the worker may be on its way out: with the lock it still sees the dfin, or is gone
+            if ((running = s->workerRunning)) {
+                s->finishWanted = true;
+                s->finishRequest = h.request;
+                clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+                s->pendingAtDeadline = s->pendingFrames;
+            }
             IOLockUnlock(s->lock);
-            IOLockWakeup(s->lock, &s->events, false);
-        } else {
-            replyStatus(c, h, 0);
         }
+        if (running) IOLockWakeup(s->lock, &s->events, false);
+        else replyStatus(c, h, 0);
         break;
+    }
     case cc("dinv"):
         if (s) logEnd(s, "dinv");
         if (s) teardown(s);
