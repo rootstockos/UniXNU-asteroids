@@ -12,6 +12,25 @@
 #define KERNEL_CAMERA 1
 #include "CameraService.h"
 
+// Who asks: iOS's camera server, by the place of its program on the system volume. Its name alone is no proof: any program may be called that, and
+// any process may give itself a name (sysctl kern.procname). NativeSandboxGrantProcess below goes by the name and lets such a process past its
+// sandbox, and pictures from here need neither iOS's permission nor its sign that the camera is in use.
+extern "C" {
+struct proc *current_proc(void);
+struct vnode *proc_getexecutablevnode(struct proc *);
+int vn_getpath(struct vnode *, char *, int *);
+int vnode_put(struct vnode *);
+}
+static bool cameraServer() {
+    char path[128] = "";
+    int length = sizeof path;
+    struct vnode *program = proc_getexecutablevnode(current_proc());
+    const bool is = program && !vn_getpath(program, path, &length) && !strcmp(path, "/usr/libexec/cameracaptured");
+    if (program) vnode_put(program);
+    if (!is) IOLog("[camera] service refused to %s\n", path[0] ? path : "a program without a path");
+    return is;
+}
+
 class AppleCamera : public IOService {
     OSDeclareDefaultStructors(AppleCamera)
 };
@@ -20,6 +39,10 @@ OSDefineMetaClassAndStructors(AppleCamera, IOService)
 class AsteroidsCameraClient : public IOUserClient {
     OSDeclareDefaultStructors(AsteroidsCameraClient)
 public:
+    using IOUserClient::initWithTask;
+    bool initWithTask(task_t task, void *security, UInt32 type) override {
+        return task == current_task() && cameraServer() && IOUserClient::initWithTask(task, security, type);
+    }
     bool start(IOService *provider) override {return OSDynamicCast(AppleCamera, provider) && IOUserClient::start(provider);}
     IOReturn clientClose() override {       // also when the process ends
         asteroids_camera_light(this, 0, 0);
@@ -42,6 +65,7 @@ public:
     }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) override {
         static const struct {uint8_t in, out;} shape[] = {{3, 5}, {0, 0}, {2, 5}, {1, 0}, {0, 0}, {1, 0}, {0, 4}, {2, 0}};
+        if (isInactive()) return kIOReturnNotOpen;       // closed by another thread of the same process
         if (selector > AppleCameraLight || args->scalarInputCount != shape[selector].in || args->scalarOutputCount < shape[selector].out) return kIOReturnBadArgument;
         int rc = 0;
         switch (selector) {
