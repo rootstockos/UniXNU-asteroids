@@ -284,7 +284,7 @@ mode choosing not to fire, and the light during a video. In the dark one search 
 The two lights beside the rear cameras hang on outputs 0 and 3 of the flash driver in the power chip PM7550 (SPMI SID 1, 0xee00) and always shine
 together. The stock device tree allows 500 mA for each for good and 1500 mA for 1.28 s. `package/CameraLight.h` allows 150 mA for good and 600 mA
 for 0.64 s, once a second; the chip's own timer ends a flash. It reads the chip's state each time: nothing when the battery is too low or the chip too hot,
-half when it is warm. The lights go off when cameracaptured ends. The first `[camera]` row says what they do.
+half when it is warm. The lights go off when cameracaptured ends, when it has not asked for them for ten seconds, and at the start of the kernel. The first `[camera]` row says what they do.
 
 - `flash = 1` in `board.toml` makes iOS offer the button in the app and the torch in Control Center. iOS sets the torch with the stream's
   property `TorchLevel`, from 0 to 1, also when no camera runs. The plug-in asks the driver again every two seconds, so that it looks at the heat.

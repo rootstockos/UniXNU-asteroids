@@ -12,6 +12,7 @@ enum {
     LightSteadyMost = 150, LightFlashMost = 600,    /* mA for each of the two */
     LightLongest = 640,         /* ms of a flash */
     LightPause = 1000,          /* ms from the start of one flash to the next */
+    LightForgotten = 10000,     /* ms: nobody has asked for the light again since then, so it goes off */
     LightType = 0x04, LightFaults = 0x06, LightState = 0x07, LightTimer = 0x3e, LightCurrent = 0x42, LightModule = 0x46, LightStep = 0x49, LightStrobe = 0x4a, LightOn = 0x4e, LightClamp = 0xed,
     LightBoth = 1 << 0 | 1 << 3,
     LightShort = 1 << 0 | 1 << 6,                   /* of LightFaults, two bits for each output */
@@ -32,10 +33,11 @@ static inline int camera_light_off(struct camera_light *l) {
     const int a = l->write(l->context, LightOn, 0), b = l->write(l->context, LightModule, 0);
     return a || b ? LightNoAnswer : LightOk;
 }
-/* mA for each of the two, and for how many milliseconds; 0: until it is changed. The same again looks after its state, too. */
+/* mA for each of the two, and for how many milliseconds; 0: until it is changed. The same again looks after its state, too. Off is tried even when
+ * the chip does not say what it is. */
 static inline int camera_light_set(struct camera_light *l, unsigned ma, unsigned ms) {
     uint8_t type[2] = { 0, 0 };
-    if (l->read(l->context, LightType, &type[0]) || l->read(l->context, LightType + 1, &type[1])) return LightNoAnswer;
+    if (l->read(l->context, LightType, &type[0]) || l->read(l->context, LightType + 1, &type[1])) return ma ? LightNoAnswer : camera_light_off(l);
     if (type[0] != 0x18 || type[1] != 0x07) return LightNoChip;
     if (!ma) return camera_light_off(l);
     if (l->read(l->context, LightState, &l->state)) return camera_light_off(l), LightNoAnswer;

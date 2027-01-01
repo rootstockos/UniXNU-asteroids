@@ -169,7 +169,7 @@ int pmicGpio(unsigned gpio, bool high) {
     return 0;
 }
 // ---- the lights' chip ----
-static struct {uint8_t reg[256]; uint64_t since; bool gone, silent, shorted; unsigned opened, gaps;} lamp;
+static struct {uint8_t reg[256]; uint64_t since; bool gone, silent, mute, shorted; unsigned opened, gaps;} lamp;
 static bool shining(unsigned i) {
     const uint8_t timer = lamp.reg[LightTimer + i];
     return lamp.reg[LightModule] & 0x80 && lamp.reg[LightOn] >> i & 1 && (!(timer & 0x80) || now_us - lamp.since < (timer & 0x7f) * 10000u);
@@ -180,7 +180,7 @@ int Pmic::read(uint8_t at, uint8_t *value) {
     CHECK(at == LightType || at == LightType + 1 || at == LightFaults || at == LightState);
     lamp.reg[LightFaults] = lamp.shorted && milliamps(3) > 0 ? 1 << 6 : 0;
     *value = lamp.reg[at];
-    return lamp.silent ? -EIO : 0;
+    return lamp.silent || lamp.mute ? -EIO : 0;
 }
 int Pmic::write(uint8_t at, uint8_t value) {
     const bool was = shining(0);
@@ -936,13 +936,18 @@ int main(int argc, char **argv) {
     });
     test("the lights", [] {is.level = 6; lamp.reg[LightType] = 0x18; lamp.reg[LightType + 1] = 7;}, [&](Result) {
         const auto both = [](double ma) {return milliamps(0) == ma && milliamps(3) == ma;};
-        CHECK(!asteroids_camera_light(&me, 0, 0) && !lamp.opened);                     // they were never on
+        CHECK(!asteroids_camera_light(&me, 0, 0) && !lamp.opened);                     // he never switched them on
+        lamp.reg[LightStep] = LightBoth, lamp.reg[LightCurrent] = lamp.reg[LightCurrent + 3] = 29, lamp.reg[LightModule] = 0x80, lamp.reg[LightOn] = LightBoth;
+        CHECK(both(150) && !asteroids_camera_darken() && both(0));                     // but somebody did before a restart
+        lamp.gaps = 0;
         CHECK(!asteroids_camera_light(&me, 50, 0) && both(50));
         CHECK(!asteroids_camera_light(&me, 100, 0) && both(100) && !lamp.gaps);        // brighter without a gap
         CHECK(!asteroids_camera_light(&me, 5000, 0) && both(150) && !lamp.gaps);
         CHECK(!asteroids_camera_light(&me, 1, 0) && both(5) && !lamp.gaps);
-        now_us += 60000000;
-        CHECK(both(5));
+        for (int i = 0; i < 30; i++) {
+            now_us += 2000000;
+            CHECK(!asteroids_camera_light(&me, 1, 0) && asteroids_camera_darken() == 1000 && both(5));   // as the plug-in asks
+        }
         CHECK(!asteroids_camera_light(&other, 0, 0) && both(5));                       // not his
         pictures(0, 3);
         leave(&me);
@@ -987,6 +992,27 @@ int main(int argc, char **argv) {
         CHECK(asteroids_camera_light(&me, 0, 0) == LightNoAnswer && both(100));        // it did not go off,
         lamp.silent = false;
         CHECK(!asteroids_camera_light(&me, 0, 0) && both(0));                          // so the next one tries again
+        CHECK(!asteroids_camera_darken());
+        CHECK(!asteroids_camera_light(&me, 100, 0));                                   // the program hangs
+        now_us += 9999000;
+        CHECK(asteroids_camera_darken() == 1000 && both(100));
+        now_us += 2000;
+        CHECK(!asteroids_camera_darken() && both(0) && !lamp.reg[LightModule]);
+        CHECK(!asteroids_camera_light(&me, 100, 0) && both(100));
+        lamp.silent = true;
+        CHECK(asteroids_camera_light(&me, 0, 0) == LightNoAnswer && both(100));        // it ended, and they did not go off
+        for (int i = 1; i <= 12; i++) CHECK(asteroids_camera_darken() == (i < 10 ? 1000 : 60000) && both(100));
+        lamp.silent = false;
+        CHECK(!asteroids_camera_darken() && both(0));
+        CHECK(!asteroids_camera_light(&me, 100, 0) && both(100));
+        lamp.mute = true;                                                              // the chip can be written, but not read
+        CHECK(!asteroids_camera_light(&me, 0, 0) && both(0));
+        lamp.mute = false;
+        CHECK(!asteroids_camera_light(&me, 100, 0) && both(100));
+        lamp.silent = true;
+        CHECK(asteroids_camera_light(&me, 100, 0) == LightNoAnswer && both(100));      // nor does one that fails stay on
+        lamp.silent = false;
+        CHECK(!asteroids_camera_darken() && both(0));
         lamp.silent = true;
         CHECK(asteroids_camera_light(&me, 100, 0) == LightNoAnswer);
         lamp.gone = true;
