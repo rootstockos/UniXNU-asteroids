@@ -3013,14 +3013,16 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     Param props;
     if (param(m, n, cc(",prp"), props)) (void)plistDictBool(props.value, props.size, "ForceKeyFrame", forceKey);
     IOLockLock(s->lock);
-    if (s->frameHead - s->frameTail >= 64) {
+    // Looked at again with the lock the tile goes in under: one that came in while failTiles hands the others back would get no answer.
+    const bool late = s->tiles && s->tilesFailed;
+    if (late || s->frameHead - s->frameTail >= 64) {
         IOLockUnlock(s->lock);
         if (releaseAfterFeed) {
             IOLockLock(s->surfaceLock);
             releaseSurface(s->surfaces, view.id);
             IOLockUnlock(s->surfaceLock);
         }
-        failed(98, 0);
+        if (!late) failed(98, 0);
         return -12911;
     }
     Session::Frame &f = s->frames[s->frameHead++ % 64];

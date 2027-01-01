@@ -498,6 +498,7 @@ static pthread_t gFwThread;
 
 static void fwHandleCmd(const void *message, uint32_t size);
 
+static bool gFwBusy = false;   /* a command taken from the queue, and not worked on yet */
 static void *fwThreadMain(void *) {
     for (;;) {
         std::vector<uint8_t> cmd;
@@ -507,10 +508,13 @@ static void *fwThreadMain(void *) {
             if (gFwThreadStop && gFwCmdQueue.empty()) break;
             cmd = std::move(gFwCmdQueue.front());
             gFwCmdQueue.erase(gFwCmdQueue.begin());
+            gFwBusy = true;
         }
         IOLockLock(&gDeviceLock);
         fwHandleCmd(cmd.data(), uint32_t(cmd.size()));
         IOLockUnlock(&gDeviceLock);
+        std::lock_guard<std::mutex> lk(gFwCmdMu);
+        gFwBusy = false;
     }
     return nullptr;
 }
@@ -1264,7 +1268,31 @@ static void testVtDecode(GuestHarness &g, uint32_t codec, uint16_t w, uint16_t h
 }
 
 /* ---- Full VtHost encode test (H.264 and HEVC) ---- */
+/* Every command sent to the device has been worked on. */
+static void deviceIdle() {
+    for (int i = 0; i < 2000; ++i) {
+        {
+            std::lock_guard<std::mutex> lk(gFwCmdMu);
+            if (gFwCmdQueue.empty() && !gFwBusy) return;
+        }
+        usleep(1000);
+    }
+    CHECK(!"the device is idle");
+}
+/* A session closes behind its last answer: the next test starts when the device has none left. */
+static void sessionsGone() {
+    bool gone = false;
+    for (int i = 0; i < 2000 && !gone; ++i) {
+        IOLockLock(&gDeviceLock);
+        gone = gFwSessions.empty();
+        IOLockUnlock(&gDeviceLock);
+        if (!gone) usleep(5000);
+    }
+    CHECK(gone);
+}
+
 static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h, uint32_t finishFourcc) {
+    sessionsGone();
     g.resetStats();
     gNextLargeEnc = false;
 
@@ -1398,6 +1426,7 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
 
     /* As VideoToolbox has it: the properties after esta. The device has not started yet, so they hold from the first frame. */
     {
+        deviceIdle();
         IOLockLock(&gDeviceLock);
         CHECK(gFwSessions.size() == 1 && !gFwSessions.begin()->second.outputStarted);
         IOLockUnlock(&gDeviceLock);
@@ -1691,6 +1720,7 @@ static void testPlistBounds() {
 
 /* A HEIC photo as VideoToolbox's guest half has it coded (the messages recorded from macOS's): tiles of 512x512 out of one surface. */
 static void testVtTiles(GuestHarness &g) {
+    sessionsGone();
     const uint8_t uuid[16] = {0x71};
     constexpr uint32_t W = 1300, H = 900;   /* 3 by 2 tiles; the last column 276 wide, the last row 388 high */
     g.resetStats();
@@ -1771,7 +1801,10 @@ static void testVtTiles(GuestHarness &g) {
         send(m, nullptr);
         CHECK(errorOf(g.waitReply(cc("emul"), req)) == 0);
     }
-    CHECK(prepare(1) != 0 && prepare(0) == 0 && gFwSessions.size() == 1);
+    CHECK(prepare(1) != 0 && prepare(0) == 0);
+    /* The device gets its properties one after another, behind the answer: the colours' is the last one looked at here. */
+    deviceIdle();
+    CHECK(gFwSessions.size() == 1);
     CHECK((gFwQp & 0xff) == 18 && (gFwQp >> 8 & 0xff) == 18);
     CHECK(gFwSessions.begin()->second.sawSignalColorInfo == 0x37020206u);   /* full range, BT.601, described */
     FakeSurface *photo = createSurface(801, cc("420f"), W, H);
