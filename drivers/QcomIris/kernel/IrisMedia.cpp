@@ -264,8 +264,14 @@ void outputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fra
     slot.queued = false;
     uint32_t flags = 0;
     const bool noshowOnly = f->noshow && !f->error;
-    const uint32_t dataSize = noshowOnly ? 0 : f->data_size;
-    if (f->error) flags |= BufFlagError;
+    // The length is the firmware's word: one past the buffer is a failed frame, or its reader would go on behind the mapping.
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+    const bool tooLong = !noshowOnly && m->encoder && f->data_size > slot.length;
+#else
+    const bool tooLong = false;
+#endif
+    const uint32_t dataSize = noshowOnly || tooLong ? 0 : f->data_size;
+    if (f->error || tooLong) flags |= BufFlagError;
     if (f->keyframe) flags |= BufFlagKeyframe;
     if (f->last) flags |= BufFlagLast;
     if (dataSize) iris_media_stats[11] = iris_media_stats[11] + 1;

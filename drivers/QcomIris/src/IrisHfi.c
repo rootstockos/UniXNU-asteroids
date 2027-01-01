@@ -167,7 +167,7 @@ bool qcom_iris_hfi_valid(const void *message, uint32_t size)
     for (uint32_t i = 0; i < h->num_packets; ++i) {
         if (at + sizeof(struct qcom_iris_hfi_packet) > h->size) return false;
         const struct qcom_iris_hfi_packet *p = (const struct qcom_iris_hfi_packet *)((const uint8_t *)message + at);
-        if (!p->size || p->size < sizeof *p || (p->size & 3) || at + p->size > h->size) return false;
+        if (!p->size || p->size < sizeof *p || (p->size & 3) || p->size > h->size - at) return false;
         at += p->size;
     }
     return true;
@@ -179,7 +179,10 @@ const struct qcom_iris_hfi_packet *qcom_iris_hfi_next(const void *message, const
     const uint8_t *start = (const uint8_t *)message + sizeof *h, *end = (const uint8_t *)message + h->size;
     const uint8_t *at = previous ? (const uint8_t *)previous + previous->size : start;
     if (!h->num_packets || at + sizeof(struct qcom_iris_hfi_packet) > end) return NULL;
-    return (const struct qcom_iris_hfi_packet *)at;
+    /* Behind the last counted packet nothing was checked: a size of 0 there would have the reader stand still. */
+    const struct qcom_iris_hfi_packet *p = (const struct qcom_iris_hfi_packet *)at;
+    if (p->size < sizeof *p || (p->size & 3) || p->size > (uint32_t)(end - at)) return NULL;
+    return p;
 }
 
 bool qcom_iris_hfi_payload_valid(const struct qcom_iris_hfi_packet *p)
