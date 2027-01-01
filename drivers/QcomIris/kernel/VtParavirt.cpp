@@ -246,7 +246,10 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
         return kIOReturnNoMemory;
     }
     memcpy(bytes, send->getBytesNoCopy(), length);
-    const uint32_t seq = vt_paravirt_messages;
+    uint32_t ids[MaxSurfaces], found = 0;
+    for (unsigned i = 0; i < count && i < MaxSurfaces && surfaces[i]; ++i) ids[found++] = uint32_t(surfaces[i]);
+    // The record is for the log alone: other programs' calls write it at the same time, so nothing is taken from it again.
+    const uint32_t seq = __atomic_fetch_add(&vt_paravirt_messages, 1, __ATOMIC_RELAXED);
     vt_paravirt_record &r = vt_paravirt_log[seq % LogEntries];
     r.seq = seq;
     r.pid = uint32_t(proc_selfpid());
@@ -255,15 +258,12 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     r.flags = big32(bytes + 12);
     memcpy(r.uuid, bytes + 16, sizeof r.uuid);
     r.request = big64(bytes + 32);
-    r.surface_count = 0;
-    for (unsigned i = 0; i < count && i < MaxSurfaces && surfaces[i]; ++i) r.surfaces[r.surface_count++] = uint32_t(surfaces[i]);
+    r.surface_count = found;
+    memcpy(r.surfaces, ids, found * sizeof ids[0]);
     memset(r.payload, 0, sizeof r.payload);
     memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
     captureMessage(bytes, uint32_t(length), 0);
-    vt_paravirt_messages = seq + 1;
-    uint32_t ids[MaxSurfaces];
-    for (unsigned i = 0; i < r.surface_count; ++i) ids[i] = r.surfaces[i];
-    if (host) vt_host_message(host, bytes, uint32_t(length), ids, r.surface_count);
+    if (host) vt_host_message(host, bytes, uint32_t(length), ids, found);
     IOFree(bytes, length);
     *status = 0;
     return kIOReturnSuccess;
