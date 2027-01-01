@@ -77,7 +77,7 @@ iOS shows the app only on a phone that says it has a camera. `board.toml` descri
 Without `camera=6` the app opens black. With it, and with `disable-jobs=com.apple.none` (iOS's camera service, cameracaptured, is off
 otherwise: `package/BootWatchdogPolicy.c`), both the default for iOS 27, these parts work together:
 
-1. The kernel has a service named `AppleCamera` (`package/CameraService.cpp`), for cameracaptured only. A thread in `package/CameraProbe.cpp`
+1. The kernel has a service named `AppleCamera` (`package/CameraService.cpp`), for the program `/usr/libexec/cameracaptured` only. A thread in `package/CameraProbe.cpp`
    keeps the camera that is wanted running, with three buffers: one is written, one is the latest, one is being read.
 2. Because of that name cameracaptured loads the capture plug-in `/System/Library/MediaCapture/ISP.mediacapture`: `hal/CameraPlugIn.m`. It takes
    the raw frames, makes pictures of them on the CPU (`hal/CameraPicture.h`: colours, white balance, exposure) and hands them to iOS.
